@@ -164,7 +164,7 @@ static void load_model(void) {
 static hd_kernel k_embed, k_rmsnorm, k_mix, k_control, k_mv_bf16, k_mv_f32, k_conv, k_prep, k_attn, k_gate, k_add,
                  k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax,
                  k_embed_b, k_rmsnorm_b, k_mix_b, k_control_b, k_gemm_bf16, k_mv_f32_b, k_conv_b, k_prep_b, k_attn_b, k_gate_b,
-                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf;
+                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b;
 // INK_PROF: per-kernel GPU time (timestamp after every dispatch)
 static uint64_t *prof_ts; static const char *prof_nm[65536]; static int prof_n = -1;
 static void D(hd_kernel *k, uint32_t gx, uint32_t gy, uint32_t blk, const void *a, uint32_t n) {
@@ -414,9 +414,12 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
       { P_Q, P_K, P_V, P_R, P_S, y->qclip, y->relclip, y->relbias, P_qo, P_tab, kc[slot], vc[slot], pos0, (uint32_t)!swa, INK_QD, INK_NREL * INK_NH, INK_NH };
     D(&k_prep_b, INK_NH, T, 128, &a, sizeof a);
   }
-  {
+  if (getenv("INK_ATTN_OLD")) {
     struct { const float *q, *table; const _Float16 *kc, *vc; float *out; uint32_t pos0, swa; } a = { P_qo, P_tab, kc[slot], vc[slot], P_o, pos0, (uint32_t)swa };
     D(&k_attn_b, INK_NH, T, 256, &a, sizeof a);
+  } else {
+    struct { const float *q, *table; const _Float16 *kc, *vc; float *out; uint32_t pos0, t, swa; } a = { P_qo, P_tab, kc[slot], vc[slot], P_o, pos0, T, (uint32_t)swa };
+    D(&k_fa_b, (T + 15) / 16, INK_NKV, 96, &a, sizeof a);
   }
   { struct { float *o; const float *g; uint32_t ldg; } a = { P_o, P_G, INK_QD }; D(&k_gate_b, INK_QD / 256, T, 256, &a, sizeof a); }
   gemm(P_o, INK_QD, y->wo, P_a, INK_D, T, INK_D, INK_QD);
@@ -571,7 +574,7 @@ int main(int argc, char **argv) {
     { &k_embed_b, "k_embed_b" }, { &k_rmsnorm_b, "k_rmsnorm_b" }, { &k_mix_b, "k_mix_b" }, { &k_control_b, "k_control_b" },
     { &k_gemm_bf16, "k_gemm_bf16" }, { &k_mv_f32_b, "k_mv_f32_b" }, { &k_conv_b, "k_conv_b" }, { &k_prep_b, "k_prep_b" },
     { &k_attn_b, "k_attn_b" }, { &k_gate_b, "k_gate_b" }, { &k_router_b, "k_router_b" }, { &k_moe_sort, "k_moe_sort" },
-    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" } };
+    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
 
   if (getenv("INK_PP")) {   // prefill benchmark: INK_PP=n tokens (+ INK_PROF for per-kernel time)
@@ -586,6 +589,16 @@ int main(int argc, char **argv) {
       fprintf(stderr, "prefill %u tok: %.1f ms -> %.1f tok/s\n", n, (t2 - t1) * 1e3, n / (t2 - t1));
       if (prof) { prof_report(); prof_n = -1; }
     }
+    return 0;
+  }
+  if (getenv("INK_TG")) {   // decode profile: INK_TG=n tokens after a short prompt
+    hd_buf pb; if (hd_alloc(dev, 65536 * 8, HD_MEM_UNCACHED, &pb)) DIE("prof"); prof_ts = pb.ptr;
+    reset_state();
+    uint32_t pos = 0;
+    for (int i = 0; i < 8; i++) { forward(1000 + i, pos++); hd_finish(q); }
+    prof_n = 0; hd_timestamp(q, &prof_ts[0]);
+    forward(outtok[0], pos++); hd_finish(q);
+    prof_report(); prof_n = -1;
     return 0;
   }
   const int n_gen = atoi(argv[3]);

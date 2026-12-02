@@ -926,3 +926,91 @@ HD_DEV void moe_mm(const moemm_args &a) {
 }
 HD_KERNEL HD_BLOCK(256) void k_moe_mm_nv(moemm_args a) { moe_mm<1>(a); }
 HD_KERNEL HD_BLOCK(256) void k_moe_mm_bf(moemm_args a) { moe_mm<0>(a); }
+
+// ======================================================================== flash attention (prefill), WMMA f16
+// grid (ceil(T/16), 8 kv groups), 96 threads = 3 waves = the 3 query heads of the group, 16 queries each.
+// score = scale*q.k + table[q][h][min(dist, EXT)] (table holds -sink), causal, SWA window; the zero sink logit is the
+// initial state of the online softmax (m = 0, l = 1).
+struct fab_args { const f32 *q, *table; const f16 *kc, *vc; f32 *out; u32 pos0, T, swa; };
+HD_KERNEL HD_BLOCK(96) void k_fa_b(fab_args a) {
+  constexpr u32 BQ = 16, BK = 32, D = INK_HD, LDQ = D + 8, LDK = D + 8, LDV = BK + 8, LDP = BK + 8;
+  HD_SHARED u16 Qs[3][BQ * LDQ];
+  HD_SHARED u16 Ks[BK * LDK];
+  HD_SHARED u16 VTs[D * LDV];
+  HD_SHARED u16 Ps[3][BQ * LDP];
+  const u32 g = bidy(), t = tid(), w = t / 32, l = lane(), h = g * 3 + w;
+  const u32 q0 = bid() * BQ;
+  const u32 qlast = (q0 + BQ < a.T ? q0 + BQ : a.T) - 1;
+  // Q -> f16
+  for (u32 e = l; e < BQ * D / 4; e += 32) {
+    const u32 r = e / (D / 4), c = (e % (D / 4)) * 4;
+    f32x4 v = {0, 0, 0, 0};
+    if (q0 + r < a.T) v = *(const f32x4 *)(a.q + (u64)(q0 + r) * INK_QD + h * D + c);
+    u16 *d = Qs[w] + r * LDQ + c;
+    d[0] = __builtin_bit_cast(u16, (f16)v.x); d[1] = __builtin_bit_cast(u16, (f16)v.y);
+    d[2] = __builtin_bit_cast(u16, (f16)v.z); d[3] = __builtin_bit_cast(u16, (f16)v.w);
+  }
+  v8f o[8];
+  for (u32 i = 0; i < 8; i++) o[i] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
+  f32 m[8], ls[8];
+  for (u32 v = 0; v < 8; v++) { m[v] = 0.0f; ls[v] = 1.0f; }   // zero sink logit
+  const u32 pfirst = a.pos0 + q0, plast = a.pos0 + qlast;
+  const u32 klo = a.swa && pfirst >= INK_SWA ? pfirst - (INK_SWA - 1) : 0;
+  const u32 khi = plast + 1;
+  const f32 scale = 0.08838834764831845f;
+  for (u32 k0 = klo; k0 < khi; k0 += BK) {
+    sync();
+    for (u32 e = t; e < BK * (D / 8); e += 96) {   // K rows and V^T
+      const u32 kr = e % BK, c = (e / BK) * 8, kp = k0 + kr;
+      u32x4 kv = {0, 0, 0, 0}, vv = {0, 0, 0, 0};
+      if (kp < khi) { kv = *(const u32x4 *)(a.kc + (u64)kp * INK_KVD + g * D + c); vv = *(const u32x4 *)(a.vc + (u64)kp * INK_KVD + g * D + c); }
+      *(u32x4 *)(Ks + kr * LDK + c) = kv;
+      const u16 *vs = (const u16 *)&vv;
+      for (u32 i = 0; i < 8; i++) VTs[(c + i) * LDV + kr] = vs[i];
+    }
+    sync();
+    v8f sc[2] = {(v8f){0, 0, 0, 0, 0, 0, 0, 0}, (v8f){0, 0, 0, 0, 0, 0, 0, 0}};
+    for (u32 d0 = 0; d0 < D; d0 += 16) {
+      const i32x8 fa = *(const i32x8 *)(Qs[w] + (l & 15) * LDQ + d0);
+      for (u32 j = 0; j < 2; j++) sc[j] = wmma_f16(fa, *(const i32x8 *)(Ks + (j * 16 + (l & 15)) * LDK + d0), sc[j]);
+    }
+    f32 al[8];
+    for (u32 v = 0; v < 8; v++) {
+      const u32 r = 2 * v + (l >> 4), qi = q0 + r, pq = a.pos0 + qi;
+      const f32 *tb = a.table + ((u64)(qi < a.T ? qi : 0) * INK_NH + h) * (INK_EXT + 1);
+      f32 s2[2];
+      for (u32 j = 0; j < 2; j++) {
+        const u32 kp = k0 + j * 16 + (l & 15);
+        const bool ok = qi < a.T && kp <= pq && !(a.swa && pq - kp >= INK_SWA);
+        const u32 dist = pq - kp;
+        s2[j] = ok ? sc[j][v] * scale + tb[dist < INK_EXT ? dist : INK_EXT] : -3.0e38f;
+      }
+      f32 mx = __builtin_fmaxf(s2[0], s2[1]);
+      mx = __builtin_fmaxf(mx, shfl_xor(mx, 1)); mx = __builtin_fmaxf(mx, shfl_xor(mx, 2));
+      mx = __builtin_fmaxf(mx, shfl_xor(mx, 4)); mx = __builtin_fmaxf(mx, shfl_xor(mx, 8));
+      const f32 mn = __builtin_fmaxf(m[v], mx);
+      al[v] = exp_(m[v] - mn);
+      const f32 p0 = exp_(s2[0] - mn), p1 = exp_(s2[1] - mn);
+      f32 rs = p0 + p1;
+      rs += shfl_xor(rs, 1); rs += shfl_xor(rs, 2); rs += shfl_xor(rs, 4); rs += shfl_xor(rs, 8);
+      ls[v] = ls[v] * al[v] + rs;
+      m[v] = mn;
+      Ps[w][r * LDP + (l & 15)] = __builtin_bit_cast(u16, (f16)p0);
+      Ps[w][r * LDP + 16 + (l & 15)] = __builtin_bit_cast(u16, (f16)p1);
+    }
+    for (u32 v = 0; v < 8; v++) for (u32 dt = 0; dt < 8; dt++) o[dt][v] *= al[v];
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+    for (u32 kc2 = 0; kc2 < 2; kc2++) {
+      const i32x8 pa = *(const i32x8 *)(Ps[w] + (l & 15) * LDP + kc2 * 16);
+      for (u32 dt = 0; dt < 8; dt++) o[dt] = wmma_f16(pa, *(const i32x8 *)(VTs + (dt * 16 + (l & 15)) * LDV + kc2 * 16), o[dt]);
+    }
+  }
+  for (u32 v = 0; v < 8; v++) {
+    const u32 r = 2 * v + (l >> 4), qi = q0 + r;
+    if (qi >= a.T) continue;
+    const f32 il = 1.0f / ls[v];
+    for (u32 dt = 0; dt < 8; dt++) a.out[(u64)qi * INK_QD + h * D + dt * 16 + (l & 15)] = o[dt][v] * il;
+  }
+}
