@@ -87,7 +87,9 @@ static const void *W(int type, uint64_t n0, uint64_t n1, uint64_t n2, const char
   return wbase + t->off;
 }
 
+typedef struct { uint8_t *P; uint32_t *rb; uint8_t *ovf; } pk12;   // lossless 12-bit packed BF16 matrix (see ink.hip)
 typedef struct {
+  pk12 pq, pkk, pv, po, pgate, prel, pgu, pdn;
   const float *attn_norm, *q_norm, *k_norm, *v_norm, *ffn_norm, *attn_res_q, *ffn_res_q;
   const uint16_t *wq, *wk, *wv, *wo, *wgate, *wrel, *wsink, *kconvp, *vconvp;
   const float *qclip, *relclip, *relbias, *kconv, *vconv, *aconv, *fconv;
@@ -163,7 +165,7 @@ static void load_model(void) {
 
 // ============================================================ kernels
 static hd_kernel k_embed, k_rmsnorm, k_mix, k_control, k_mv_bf16, k_mv_f32, k_conv, k_prep, k_attn, k_gate, k_add,
-                 k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax, k_ctl_h, k_ctl_o, k_head_q, k_head_s, k_head_t, k_head_x,
+                 k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax, k_ctl_h, k_ctl_o, k_head_q, k_head_s, k_head_t, k_head_x, k_mv_p12, k_mv_p12x,
                  k_embed_b, k_rmsnorm_b, k_mix_b, k_control_b, k_gemm_bf16, k_mv_f32_b, k_conv_b, k_prep_b, k_attn_b, k_gate_b,
                  k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b;
 // INK_PROF: per-kernel GPU time (timestamp after every dispatch)
@@ -198,9 +200,57 @@ static float *rlog, *ew, *gub, *actb, *dnb, *moe, *msgs, *logits;
 static uint32_t *sel, *tokb, *outtok;
 static int8_t *xq; static float *xd;
 
+// pack rows x K BF16 into 12-bit groups. strided = 0: groups of 8 contiguous weights (k_mv_p12);
+// strided = 1: group (j, l) = weights l + 32 (8 j + m) (k_mv_p12x).
+static pk12 pack12(const uint16_t *w, size_t rows, size_t K, int strided) {
+  const size_t per = K / 32, G = strided ? 32 * ((per + 7) / 8) : K / 8, rowb = G * 12;
+  pk12 p; p.P = dalloc(rows * rowb + 64); p.rb = dalloc(rows * 4);
+  const size_t cap = rows * G / 48 + 4096;
+  p.ovf = dalloc(cap * 16);
+  size_t novf = 0;
+  #pragma omp parallel for schedule(static)
+  for (size_t r = 0; r < rows; r++) {
+    const uint16_t *row = w + r * K;
+    int rmax = 16;
+    for (size_t k = 0; k < K; k++) { const int e = (row[k] >> 7) & 0xff; if (e > rmax) rmax = e; }
+    const int lo = rmax - 15;
+    p.rb[r] = (uint32_t)lo << 23;
+    uint8_t *out = p.P + r * rowb;
+    for (size_t g = 0; g < G; g++) {
+      uint16_t v[8]; uint32_t c[8]; int ok = 1;
+      for (int m = 0; m < 8; m++) {
+        const size_t k = strided ? (g % 32) + 32 * (8 * (g / 32) + (size_t)m) : g * 8 + (size_t)m;
+        if (k >= K) { v[m] = 0; c[m] = 1u << 7; continue; }   // padding: any valid code, never read
+        v[m] = row[k];
+        const int e4 = (int)((v[m] >> 7) & 0xff) - lo;
+        if (e4 < 1 || e4 > 15) ok = 0;
+        c[m] = ((uint32_t)(v[m] >> 15) << 11) | ((uint32_t)(e4 & 15) << 7) | (v[m] & 0x7f);
+      }
+      uint32_t ww[3];
+      if (ok) {
+        ww[0] = c[0] | (c[1] << 12) | (c[2] << 24);
+        ww[1] = (c[2] >> 8) | (c[3] << 4) | (c[4] << 16) | (c[5] << 28);
+        ww[2] = (c[5] >> 4) | (c[6] << 8) | (c[7] << 20);
+      } else {
+        const size_t id = __atomic_fetch_add(&novf, 1, __ATOMIC_RELAXED);
+        if (id >= cap) DIE("pack12: overflow area full");
+        memcpy(p.ovf + id * 16, v, 16);
+        ww[0] = 0; ww[1] = (uint32_t)id; ww[2] = 0;
+      }
+      memcpy(out + g * 12, ww, 12);
+    }
+  }
+  return p;
+}
+static void mvp(const pk12 *p, const void *w, const float *x, float *y, uint32_t N, uint32_t K);
 static void mv(const void *w, const float *x, float *y, uint32_t N, uint32_t K) {
   struct { const void *w; const float *x; float *y; uint32_t n, k; } a = { w, x, y, N, K };
   D(&k_mv_bf16, (N + 7) / 8, 1, 256, &a, sizeof a);
+}
+static void mvp(const pk12 *p, const void *w, const float *x, float *y, uint32_t N, uint32_t K) {
+  if (!p->P) { mv(w, x, y, N, K); return; }
+  struct { const uint8_t *P; const uint32_t *rb; const uint8_t *ovf; const float *x; float *y; uint32_t n, k; } a = { p->P, p->rb, p->ovf, x, y, N, K };
+  D(&k_mv_p12, (N + 7) / 8, 1, 256, &a, sizeof a);
 }
 static void rms(const float *x, const float *w, float *y) {
   struct { const float *x, *w; float *y; } a = { x, w, y };
@@ -277,12 +327,12 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
 
   dsum("norm", slot, in[0], INK_D);
   GB();
-  mv(y->wq, in[0], Qb, INK_QD, INK_D);
-  mv(y->wk, in[1], Kp, INK_KVD, INK_D);
-  mv(y->wv, in[2], Vp, INK_KVD, INK_D);
-  mv(y->wrel, in[0], Rb, INK_NREL * INK_NH, INK_D);
+  mvp(&y->pq, y->wq, in[0], Qb, INK_QD, INK_D);
+  mvp(&y->pkk, y->wk, in[1], Kp, INK_KVD, INK_D);
+  mvp(&y->pv, y->wv, in[2], Vp, INK_KVD, INK_D);
+  mvp(&y->prel, y->wrel, in[0], Rb, INK_NREL * INK_NH, INK_D);
   mv(y->wsink, in[0], Sb, INK_NH, INK_D);
-  mv(y->wgate, in[0], Gb, INK_QD, INK_D);
+  mvp(&y->pgate, y->wgate, in[0], Gb, INK_QD, INK_D);
   if (!swa) { mv(y->kconvp, in[1], dynk, INK_NCONV * INK_NKV, INK_D); mv(y->vconvp, in[2], dynv, INK_NCONV * INK_NKV, INK_D); }
   GE(); GB();
   conv(Kp, y->kconv, swa ? NULL : dynk, cs[slot] + INK_CS_K * 3, Kb, INK_KVD, INK_NKV);
@@ -306,7 +356,7 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
   }
   dsum("kqv_out", slot, ob, INK_QD);
   { struct { float *o; const float *g; uint32_t n; } a = { ob, Gb, INK_QD }; D(&k_gate, INK_QD / 256, 1, 256, &a, sizeof a); }
-  mv(y->wo, ob, ab, INK_D, INK_QD);
+  mvp(&y->po, y->wo, ob, ab, INK_D, INK_QD);
   conv(ab, y->aconv, NULL, cs[slot] + INK_CS_A * 3, ab, INK_D, 1);
   dsum("attn_out", slot, ab, INK_D);
 
@@ -327,10 +377,14 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
   GE();
   { struct { const float *l, *b; uint32_t *sel; float *w; } a = { rlog, y->probs_b, sel, ew }; D(&k_router, 1, 1, 256, &a, sizeof a); }
   if (y->exp_bf16) {
-    { struct { const void *w; const uint32_t *sel; const float *x; float *out; uint32_t n, k, xs; } a = { y->gu, sel, mn, gub, 2 * INK_FF, INK_D, 0 };
+    if (y->pgu.P) { struct { const uint8_t *P; const uint32_t *rb; const uint8_t *ovf; const uint32_t *sel; const float *x; float *out; uint32_t n, k, xs; } a =
+        { y->pgu.P, y->pgu.rb, y->pgu.ovf, sel, mn, gub, 2 * INK_FF, INK_D, 0 }; D(&k_mv_p12x, 2 * INK_FF / 8, INK_TOPK, 256, &a, sizeof a); }
+    else { struct { const void *w; const uint32_t *sel; const float *x; float *out; uint32_t n, k, xs; } a = { y->gu, sel, mn, gub, 2 * INK_FF, INK_D, 0 };
       D(&k_mv_bf16x, 2 * INK_FF / 8, INK_TOPK, 256, &a, sizeof a); }
     { struct { const float *gu; float *act; } a = { gub, actb }; D(&k_situ, INK_FF / 256 + (INK_FF % 256 != 0), INK_TOPK, 256, &a, sizeof a); }
-    { struct { const void *w; const uint32_t *sel; const float *x; float *out; uint32_t n, k, xs; } a = { y->dn, sel, actb, dnb, INK_D, INK_FF, INK_FF };
+    if (y->pdn.P) { struct { const uint8_t *P; const uint32_t *rb; const uint8_t *ovf; const uint32_t *sel; const float *x; float *out; uint32_t n, k, xs; } a =
+        { y->pdn.P, y->pdn.rb, y->pdn.ovf, sel, actb, dnb, INK_D, INK_FF, INK_FF }; D(&k_mv_p12x, INK_D / 8, INK_TOPK, 256, &a, sizeof a); }
+    else { struct { const void *w; const uint32_t *sel; const float *x; float *out; uint32_t n, k, xs; } a = { y->dn, sel, actb, dnb, INK_D, INK_FF, INK_FF };
       D(&k_mv_bf16x, INK_D / 8, INK_TOPK, 256, &a, sizeof a); }
   } else {
     { struct { const void *w; const uint32_t *sel; const float *s; const int8_t *xq; const float *xd; float *out; uint32_t n, k, xs; } a =
@@ -731,7 +785,7 @@ int main(int argc, char **argv) {
   dev = hd_open();
   q = hd_queue_create(dev);
   const size_t wbytes = G.size - G.data_off;
-  const size_t extra = (size_t)INK_NSLOT * INK_MAXCTX * INK_KVD * 2 * 2 + ((size_t)1024 << 20) + (size_t)INK_V * INK_D + ((size_t)16 << 20);
+  const size_t extra = (size_t)INK_NSLOT * INK_MAXCTX * INK_KVD * 2 * 2 + ((size_t)1024 << 20) + (size_t)INK_V * INK_D + ((size_t)16 << 20) + ((size_t)9 << 30);
   if (hd_alloc(dev, wbytes + extra, HD_MEM_CACHED, &arena)) DIE("arena alloc (%zu MiB)", (wbytes + extra) >> 20);
   double t0 = now();
   wbase = dalloc(wbytes);
@@ -747,6 +801,16 @@ int main(int argc, char **argv) {
   }
   fprintf(stderr, "load: %.1f s (%.1f GiB)\n", now() - t0, wbytes / 1073741824.0);
   load_model();
+  if (!getenv("INK_NO_P12")) {   // lossless 12-bit copies of the BF16 matrices read by decode
+    const double tpk = now(); const size_t a0 = arena_off;
+    for (uint32_t l = 0; l < INK_NPHYS; l++) {
+      layer *y = &L[l];
+      y->pq = pack12(y->wq, INK_QD, INK_D, 0); y->pgate = pack12(y->wgate, INK_QD, INK_D, 0); y->po = pack12(y->wo, INK_D, INK_QD, 0);
+      y->pkk = pack12(y->wk, INK_KVD, INK_D, 0); y->pv = pack12(y->wv, INK_KVD, INK_D, 0); y->prel = pack12(y->wrel, INK_NREL * INK_NH, INK_D, 0);
+      if (y->exp_bf16) { y->pgu = pack12(y->gu, (size_t)INK_NE * 2 * INK_FF, INK_D, 1); y->pdn = pack12(y->dn, (size_t)INK_NE * INK_D, INK_FF, 1); }
+    }
+    fprintf(stderr, "pack12: %.1f s (%.2f GiB)\n", now() - tpk, (arena_off - a0) / 1073741824.0);
+  }
   if (getenv("INK_EXPSTAT")) {
     for (int l = 0; l < 24; l += 11) {
       char nm[32];
@@ -787,7 +851,7 @@ int main(int argc, char **argv) {
     { &k_embed, "k_embed" }, { &k_rmsnorm, "k_rmsnorm" }, { &k_mix, "k_mix" }, { &k_control, "k_control" }, { &k_mv_bf16, "k_mv_bf16" },
     { &k_mv_f32, "k_mv_f32" }, { &k_conv, "k_conv" }, { &k_prep, "k_prep" }, { &k_attn, "k_attn" }, { &k_gate, "k_gate" }, { &k_add, "k_add" },
     { &k_router, "k_router" }, { &k_q8, "k_q8" }, { &k_mv_nvfp4, "k_mv_nvfp4" }, { &k_mv_bf16x, "k_mv_bf16x" }, { &k_situ, "k_situ" },
-    { &k_combine, "k_combine" }, { &k_argmax, "k_argmax" }, { &k_ctl_h, "k_ctl_h" }, { &k_ctl_o, "k_ctl_o" }, { &k_head_q, "k_head_q" }, { &k_head_s, "k_head_s" }, { &k_head_t, "k_head_t" }, { &k_head_x, "k_head_x" },
+    { &k_combine, "k_combine" }, { &k_argmax, "k_argmax" }, { &k_ctl_h, "k_ctl_h" }, { &k_ctl_o, "k_ctl_o" }, { &k_head_q, "k_head_q" }, { &k_head_s, "k_head_s" }, { &k_head_t, "k_head_t" }, { &k_head_x, "k_head_x" }, { &k_mv_p12, "k_mv_p12" }, { &k_mv_p12x, "k_mv_p12x" },
     { &k_embed_b, "k_embed_b" }, { &k_rmsnorm_b, "k_rmsnorm_b" }, { &k_mix_b, "k_mix_b" }, { &k_control_b, "k_control_b" },
     { &k_gemm_bf16, "k_gemm_bf16" }, { &k_mv_f32_b, "k_mv_f32_b" }, { &k_conv_b, "k_conv_b" }, { &k_prep_b, "k_prep_b" },
     { &k_attn_b, "k_attn_b" }, { &k_gate_b, "k_gate_b" }, { &k_router_b, "k_router_b" }, { &k_moe_sort, "k_moe_sort" },

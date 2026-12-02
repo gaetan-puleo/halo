@@ -1195,3 +1195,62 @@ HD_KERNEL HD_BLOCK(256) void k_head_x(const bf16 *W, const f32 *x, const f32 *ap
   acc = wave_sum(acc);
   if (l == 0) y[n] = acc;
 }
+
+// ======================================================================== lossless 12-bit BF16 (decode matvecs)
+// A BF16 weight is sign(1) exp(8) mant(7). Within a row the exponents span < 15 binades for 99.9 % of the weights, so a
+// weight is stored as c = [sign | e4 = exp - (rowmax - 15) | mant] on 12 bits, 8 weights per 12-byte group: 25 % fewer
+// bytes from DRAM, the decoded f32 is bit-identical. A group holding a weight that does not fit (e4 outside 1..15, zero)
+// has e4 == 0 in its first code and the index of its 16 raw bytes (overflow array) in its second word.
+typedef u32 u32x3 __attribute__((ext_vector_type(3)));
+struct g8 { u32 b[8]; };
+HD_DEV g8 p12_decode(const u8 *grp, u32 base, const u8 *ovf) {
+  const u32x3 w = *(const u32x3 *)grp;
+  g8 r;
+  u32 t[8];
+  t[0] = w.x << 16; t[1] = w.x << 4; t[2] = (w.x >> 8) | (w.y << 24); t[3] = w.y << 12;
+  t[4] = w.y; t[5] = (w.y >> 12) | (w.z << 20); t[6] = w.z << 8; t[7] = w.z >> 4;
+  for (u32 i = 0; i < 8; i++) r.b[i] = (((t[i] & 0x07ff0000u) + base) | ((t[i] << 4) & 0x80000000u));
+  if ((w.x & 0x780u) == 0) {   // rare: raw group
+    const u32x4 v = *(const u32x4 *)(ovf + (u64)w.y * 16);
+    r.b[0] = v.x << 16; r.b[1] = v.x & 0xffff0000u; r.b[2] = v.y << 16; r.b[3] = v.y & 0xffff0000u;
+    r.b[4] = v.z << 16; r.b[5] = v.z & 0xffff0000u; r.b[6] = v.w << 16; r.b[7] = v.w & 0xffff0000u;
+  }
+  return r;
+}
+// dense: same lane/element mapping and fma chain as k_mv_bf16 (lane l: 8 contiguous weights at l*8 + 256 i)
+HD_KERNEL HD_BLOCK(256) void k_mv_p12(const u8 *P, const u32 *rb, const u8 *ovf, const f32 *x, f32 *y, u32 N, u32 K) {
+  const u32 n = bid() * 8 + tid() / 32, l = lane();
+  if (n >= N) return;
+  const u8 *row = P + (u64)n * (K / 8 * 12);
+  const u32 base = rb[n];
+  f32 acc = 0;
+  for (u32 k = l * 8; k < K; k += 256) {
+    const g8 g = p12_decode(row + (k / 8) * 12, base, ovf);
+    const f32x4 x0 = *(const f32x4 *)(x + k), x1 = *(const f32x4 *)(x + k + 4);
+    acc = __builtin_fmaf(x0.x, __builtin_bit_cast(f32, g.b[0]), acc); acc = __builtin_fmaf(x0.y, __builtin_bit_cast(f32, g.b[1]), acc);
+    acc = __builtin_fmaf(x0.z, __builtin_bit_cast(f32, g.b[2]), acc); acc = __builtin_fmaf(x0.w, __builtin_bit_cast(f32, g.b[3]), acc);
+    acc = __builtin_fmaf(x1.x, __builtin_bit_cast(f32, g.b[4]), acc); acc = __builtin_fmaf(x1.y, __builtin_bit_cast(f32, g.b[5]), acc);
+    acc = __builtin_fmaf(x1.z, __builtin_bit_cast(f32, g.b[6]), acc); acc = __builtin_fmaf(x1.w, __builtin_bit_cast(f32, g.b[7]), acc);
+  }
+  acc = wave_sum(acc);
+  if (l == 0) y[n] = acc;
+}
+// experts: same mapping and chain as k_mv_bf16x (lane l: weights l + 32 i, ascending). Groups are stored lane-strided:
+// group (j, l) at (j * 32 + l) * 12 holds the weights l + 32 * (8 j + m), m = 0..7 (padded past K).
+struct mvp_args { const u8 *P; const u32 *rb; const u8 *ovf; const u32 *sel; const f32 *x; f32 *out; u32 N, K, xs; };
+HD_KERNEL HD_BLOCK(256) void k_mv_p12x(mvp_args a) {
+  const u32 n = bid() * 8 + tid() / 32, l = lane(), e = bidy();
+  if (n >= a.N) return;
+  const u32 per = a.K / 32, G = (per + 7) / 8;
+  const u64 r = (u64)a.sel[e] * a.N + n;
+  const u8 *row = a.P + r * (G * 32 * 12);
+  const u32 base = a.rb[r];
+  const f32 *x = a.x + (u64)e * a.xs;
+  f32 acc = 0;
+  for (u32 j = 0; j < G; j++) {
+    const g8 g = p12_decode(row + (j * 32 + l) * 12, base, a.ovf);
+    for (u32 m = 0; m < 8; m++) if (8 * j + m < per) acc = __builtin_fmaf(x[l + 32 * (8 * j + m)], __builtin_bit_cast(f32, g.b[m]), acc);
+  }
+  acc = wave_sum(acc);
+  if (l == 0) a.out[(u64)e * a.N + n] = acc;
+}

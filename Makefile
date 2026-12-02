@@ -57,7 +57,7 @@ $(B)/ref: engine/ref.cpp | $(B)
 ink: $(B)/ink $(B)/ink.hsaco $(B)/ref_up
 
 $(B)/ink: engine/ink.c engine/ink.h $(B)/libhalo.a
-	$(CC) $(CFLAGS) -Iengine -I$(LLAMA_UP)/include -I$(LLAMA_UP)/ggml/include $< -L$(B) -lhalo -lm -L$(LLAMA_UP)/build/bin -lllama -Wl,-rpath,$(LLAMA_UP)/build/bin -o $@
+	$(CC) $(CFLAGS) -fopenmp -Iengine -I$(LLAMA_UP)/include -I$(LLAMA_UP)/ggml/include $< -L$(B) -lhalo -lm -L$(LLAMA_UP)/build/bin -lllama -Wl,-rpath,$(LLAMA_UP)/build/bin -o $@
 
 $(B)/ink.hsaco: engine/ink.hip engine/ink.h kernels/halo_dev.h | $(B)
 	$(GPUCC) $(GPUFLAGS) $< -o $@
