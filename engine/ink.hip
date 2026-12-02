@@ -349,8 +349,15 @@ HD_KERNEL HD_BLOCK(256) void k_attn(attn_args a) {
   sum = block_sum256(sum, red) + exp_(0.0f - mx);
   // output: 2 halves of keys x 128 dims
   const u32 d = t % INK_HD, hf = t / INK_HD;
+  // same serial fma chain as before, but 16 loads issued together: one 2-byte load per step made it latency-bound
   f32 o = 0;
-  for (u32 j = hf; j < n; j += 2) o += s[j] * (f32)a.vc[(u64)(lo + j) * INK_KVD + g * INK_HD + d];
+  u32 j = hf;
+  for (; j + 30 < n; j += 32) {
+    f32 sv[16]; f16 vv[16];
+    for (u32 i = 0; i < 16; i++) { sv[i] = s[j + 2 * i]; vv[i] = a.vc[(u64)(lo + j + 2 * i) * INK_KVD + g * INK_HD + d]; }
+    for (u32 i = 0; i < 16; i++) o = __builtin_fmaf(sv[i], (f32)vv[i], o);
+  }
+  for (; j < n; j += 2) o = __builtin_fmaf(s[j], (f32)a.vc[(u64)(lo + j) * INK_KVD + g * INK_HD + d], o);
   part[hf][d] = o;
   sync();
   if (t < INK_HD) a.out[h * INK_HD + t] = (part[0][t] + part[1][t]) / sum;
@@ -1111,21 +1118,21 @@ HD_KERNEL HD_BLOCK(96) void k_fa_b(fab_args a) {
 // window. Every row that matters gets the bit-exact logit; the others are provably below the window.
 // build (once at load): grid ceil(V/8), wave per row. q = round(w / s), s = amax / 127;
 // bd = 1.02 * ||w - q s||_2 + 1e-3 * ||w||_2  (quantization error + float accumulation slack of both dot products)
-HD_KERNEL HD_BLOCK(256) void k_head_q(const bf16 *W, i8 *Q, f32 *sc, f32 *bd) {
+HD_KERNEL HD_BLOCK(256) void k_head_q(const bf16 *W, i8 *Q, f32 *sc, f32 *bd, f32 QL) {
   const u32 n = bid() * 8 + tid() / 32, l = lane();
   if (n >= INK_V) return;
   const bf16 *row = W + (u64)n * INK_D;
   f32 am = 0;
   for (u32 k = l * 8; k < INK_D; k += 256) for (u32 i = 0; i < 8; i++) am = __builtin_fmaxf(am, __builtin_fabsf(bf(row[k + i])));
   am = wave_max(am);
-  const f32 s = am / 127.0f, inv = am > 0 ? 127.0f / am : 0.0f;
+  const f32 s = am / QL, inv = am > 0 ? QL / am : 0.0f;
   f32 e2 = 0, w2 = 0;
   for (u32 k = l * 8; k < INK_D; k += 256) {
     u32 pk[2] = {0, 0};
     for (u32 i = 0; i < 8; i++) {
       const f32 w = bf(row[k + i]);
       f32 qf = __builtin_roundf(w * inv);
-      qf = __builtin_fminf(__builtin_fmaxf(qf, -127.0f), 127.0f);
+      qf = __builtin_fminf(__builtin_fmaxf(qf, -QL), QL);
       const f32 d = w - qf * s;
       e2 += d * d; w2 += w * w;
       pk[i / 4] |= ((u32)(i32)qf & 0xffu) << (8 * (i % 4));

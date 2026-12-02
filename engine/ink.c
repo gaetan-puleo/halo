@@ -187,6 +187,10 @@ static void prof_report(void) {
     if (j == nn) { nm[nn] = prof_nm[i]; tt[nn] = 0; cnt[nn] = 0; nn++; }
     tt[j] += us; cnt[j]++; tot += us;
   }
+  if (getenv("INK_PROFK")) {   // per-call times of one kernel
+    for (int i = 0; i < prof_n; i++) if (!strcmp(prof_nm[i], getenv("INK_PROFK"))) fprintf(stderr, "%.0f ", (prof_ts[i + 1] - prof_ts[i]) / hd_gpu_ticks_per_us());
+    fprintf(stderr, "\n");
+  }
   for (int a = 0; a < nn; a++) for (int b = a + 1; b < nn; b++) if (tt[b] > tt[a]) {
     double x = tt[a]; tt[a] = tt[b]; tt[b] = x; int c = cnt[a]; cnt[a] = cnt[b]; cnt[b] = c; const char *s2 = nm[a]; nm[a] = nm[b]; nm[b] = s2; }
   for (int a = 0; a < nn; a++) fprintf(stderr, "  %-16s x%-5d %9.1f us %5.1f%%\n", nm[a], cnt[a], tt[a], 100 * tt[a] / tot);
@@ -392,6 +396,8 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
       D(&k_mv_nvfp4, 2 * INK_FF / 8, INK_TOPK, 256, &a, sizeof a); }
     { struct { const float *gu; float *act; } a = { gub, actb }; D(&k_situ, INK_FF / 256 + (INK_FF % 256 != 0), INK_TOPK, 256, &a, sizeof a); }
     { struct { const float *x; int8_t *q; float *d; uint32_t n; } a = { actb, xq, xd, INK_TOPK * INK_FF }; D(&k_q8, INK_TOPK * INK_FF / 256, 1, 256, &a, sizeof a); }
+    if (getenv("INK_XQSTAT")) { hd_finish(q); uint32_t z = 0, z1 = 0; for (uint32_t i = 0; i < INK_TOPK * INK_FF; i++) { z += xq[i] == 0; z1 += xq[i] >= -1 && xq[i] <= 1; }
+      static uint64_t tz, tz1, tn; tz += z; tz1 += z1; tn += INK_TOPK * INK_FF; if (slot == 43) fprintf(stderr, "xq(act) zeros %.3f, |q|<=1 %.3f\n", (double)tz / tn, (double)tz1 / tn); }
     { struct { const void *w; const uint32_t *sel; const float *s; const int8_t *xq; const float *xd; float *out; uint32_t n, k, xs; } a =
         { y->dn, sel, y->dn_s, xq, xd, dnb, INK_D, INK_FF, INK_FF };
       D(&k_mv_nvfp4, INK_D / 8, INK_TOPK, 256, &a, sizeof a); }
@@ -858,7 +864,7 @@ int main(int argc, char **argv) {
     { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
   if (!getenv("INK_HEAD_FULL")) {   // int8 screening copy of the lm_head
-    struct { const void *w; int8_t *q; float *sc, *bd; } a = { lm_head, head_q, head_sc, head_bd };
+    struct { const void *w; int8_t *q; float *sc, *bd; float ql; } a = { lm_head, head_q, head_sc, head_bd, getenv("INK_HQ") ? (float)atof(getenv("INK_HQ")) : 127.0f };
     D(&k_head_q, (INK_V + 7) / 8, 1, 256, &a, sizeof a); hd_finish(q);
   }
   if (getenv("INK_MARGINS")) head_delta = -1.0f;
@@ -881,6 +887,11 @@ int main(int argc, char **argv) {
     hd_buf pb; if (hd_alloc(dev, 65536 * 8, HD_MEM_UNCACHED, &pb)) DIE("prof"); prof_ts = pb.ptr;
     reset_state();
     uint32_t pos = 0;
+    if (getenv("INK_TGCTX")) {   // profile after a context of n tokens
+      const uint32_t n = (uint32_t)atoi(getenv("INK_TGCTX"));
+      static uint32_t tk[INK_MAXCTX]; for (uint32_t i = 0; i < n; i++) tk[i] = 1000 + (i * 7919) % 150000;
+      prefill(tk, n, 0); hd_finish(q); pos = n;
+    }
     for (int i = 0; i < 8; i++) { forward(1000 + i, pos++); hd_finish(q); }
     prof_n = 0; hd_timestamp(q, &prof_ts[0]);
     forward(outtok[0], pos++); hd_finish(q);

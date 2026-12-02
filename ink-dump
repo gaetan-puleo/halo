@@ -1,5 +1,5 @@
 #!/bin/sh
-# bit-level check of the first-token dump against the reference tree (~/dev/halo_base)
+# bit-level check against the reference tree (~/dev/halo_base): first-token dump, and the last token after a long prompt
 cd "$(dirname "$(readlink -f "$0")")"
 M=${HALO_INK_MODEL:-$HOME/models/inkling-2-mini/Inkling-2-Mini-UD-Q8_K_XL.gguf}
 make ink 2>&1 | grep -E "error" | head
@@ -7,3 +7,8 @@ P=$(grep ^prompt: /tmp/iref3.txt | cut -d: -f2)
 [ -f /tmp/dump_halo_base.txt ] || (cd ~/dev/halo_base && INK_DUMP=1 flock ~/gpu.lock ./build/ink $M build/ink.hsaco 1 $P 2>/dev/null > /tmp/dump_halo_base.txt)
 INK_DUMP=1 flock ~/gpu.lock ./build/ink $M build/ink.hsaco 1 $P 2>/dev/null > /tmp/dump_halo.txt
 diff /tmp/dump_halo_base.txt /tmp/dump_halo.txt > /tmp/dump_diff.txt && echo "DUMP BIT-IDENTICAL ($(wc -l < /tmp/dump_halo.txt) lines)" || { echo "DUMP DIFFERS"; head -5 /tmp/dump_diff.txt; }
+[ -n "$SHORT" ] && exit 0
+P=$(cat /tmp/p2241.txt)
+[ -f /tmp/dumpl_halo_base.txt ] || (cd ~/dev/halo_base && INK_DUMPLAST=1 flock ~/gpu.lock ./build/ink $M build/ink.hsaco 1 $P 2>/dev/null > /tmp/dumpl_halo_base.txt)
+INK_DUMPLAST=1 flock ~/gpu.lock ./build/ink $M build/ink.hsaco 1 $P 2>/dev/null > /tmp/dumpl_halo.txt
+diff /tmp/dumpl_halo_base.txt /tmp/dumpl_halo.txt > /tmp/dumpl_diff.txt && echo "LONG-CONTEXT DUMP BIT-IDENTICAL ($(wc -l < /tmp/dumpl_halo.txt) lines)" || { echo "LONG-CONTEXT DUMP DIFFERS"; head -5 /tmp/dumpl_diff.txt; }
