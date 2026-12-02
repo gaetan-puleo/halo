@@ -2,11 +2,21 @@
 #include "../kernels/halo_dev.h"
 #include "q35.h"
 
+#define Q35_CONV_STRIDE (3u * Q35_GQKV)
+#define Q35_S_STRIDE    (Q35_GH * Q35_GHD * Q35_GHD)
+#define Q35_KV_STRIDE   (Q35_MAXCTX * Q35_AKV * Q35_AHD)
+
 typedef _Float16 v16h __attribute__((ext_vector_type(16)));
 typedef _Float16 v8h __attribute__((ext_vector_type(8)));
 typedef f32 v8f __attribute__((ext_vector_type(8)));
 typedef i32 i32x4 __attribute__((ext_vector_type(4)));
 typedef i32 i32x2 __attribute__((ext_vector_type(2)));
+typedef i32 i32x8 __attribute__((ext_vector_type(8)));
+// 16 halves from LDS as a WMMA operand without per-element shuffles
+HD_DEV v16h lds16(const f16 *p) {
+  const i32x4 a = *(const i32x4 *)p, b = *(const i32x4 *)(p + 8);
+  return __builtin_bit_cast(v16h, (i32x8){a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w});
+}
 
 HD_DEV f32 shfl_xor(f32 v, u32 m) {
   return __builtin_bit_cast(f32, __builtin_amdgcn_ds_bpermute((i32)((lane() ^ m) << 2), __builtin_bit_cast(i32, v)));
@@ -93,12 +103,12 @@ HD_DEV void gemm(const f16 *HD_RESTRICT A, const i8 *HD_RESTRICT qs, const f16 *
 #pragma unroll
       for (u32 i = 0; i < 2; i++) {
         const f16 *p = As + (wm * 32 + i * 16 + (l & 15)) * LD + kk;
-        a[i].lo = *(const v8h *)p; a[i].hi = *(const v8h *)(p + 8);
+        a[i] = lds16(p);
       }
 #pragma unroll
       for (u32 j = 0; j < TN; j++) {
         const f16 *p = Bs + (wn * WN + j * 16 + (l & 15)) * LD + kk;
-        b[j].lo = *(const v8h *)p; b[j].hi = *(const v8h *)(p + 8);
+        b[j] = lds16(p);
       }
 #pragma unroll
       for (u32 i = 0; i < 2; i++)
@@ -148,10 +158,10 @@ HD_KERNEL HD_BLOCK(256) void g_test(const f16 *A, const i8 *qs, const f16 *sc, f
 
 // ======================================================================== GEMM v2: BM x BN tiles, BK = 64 (two Q8 blocks per step)
 // 8 waves as 2 (M) x 4 (N); wave tile (BM/2) x (BN/4) -> TM x TN WMMA 16x16 tiles.
-template <u32 K, u32 BM, u32 BN, int EPI>
+template <u32 K, u32 BM, u32 BN, int EPI, u32 BK_ = 64>
 HD_DEV void gemm2(const f16 *HD_RESTRICT A, const i8 *HD_RESTRICT qs, const f16 *HD_RESTRICT sc, void *HD_RESTRICT Yv,
                   u32 M, u32 N) {
-  constexpr u32 BK = 64, LD = BK + 8, NB = K / 32, NK = K / BK;
+  constexpr u32 BK = BK_, LD = BK + 8, NB = K / 32, NK = K / BK;
   constexpr u32 TM = BM / 32, TN = BN / 64;
   constexpr u32 EA = BM * BK / 256, EB = BN * BK / 256;     // halves / int8 per thread per step
   constexpr u32 RA = BK / EA, RB = BK / EB;                  // threads per row
@@ -179,22 +189,28 @@ HD_DEV void gemm2(const f16 *HD_RESTRICT A, const i8 *HD_RESTRICT qs, const f16 
 #pragma unroll
     for (u32 i = 0; i < EB / 16; i++) rb[i] = bvalid ? *(const i32x4 *)(bp + ks * BK + i * 16) : (i32x4){0, 0, 0, 0};
 #pragma unroll
-    for (u32 i = 0; i < (EB + 31) / 32; i++) rs[i] = bvalid ? sp[ks * 2 + i] : (f16)0;
+    for (u32 i = 0; i < (EB + 31) / 32; i++) rs[i] = bvalid ? sp[ks * (BK / 32) + i] : (f16)0;
   };
   auto sstore = [&]() {
 #pragma unroll
     for (u32 i = 0; i < EA / 8; i++) *(v8h *)(As + ar * LD + ac + i * 8) = ra[i];
 #pragma unroll
     for (u32 i = 0; i < EB / 16; i++) {
-      const f32 s = (f32)rs[(i * 16) / 32];
-      v8h o0, o1;
+      // int8 -> f16 via byte permute: 0x64XX (f16) == 1024 + XX, XX = q + 128; subtract 1152 (exact), scale (one rounding)
+      typedef f16 f16x2 __attribute__((ext_vector_type(2)));
+      const f16 sh = rs[(i * 16) / 32];
+      const f16x2 s2 = {sh, sh}, off = {(f16)1152.0f, (f16)1152.0f};
+      u32 o[8];
 #pragma unroll
-      for (u32 e = 0; e < 8; e++) {
-        o0[e] = (f16)((f32)(i8)(rb[i][e / 4] >> (8 * (e % 4))) * s);
-        o1[e] = (f16)((f32)(i8)(rb[i][2 + e / 4] >> (8 * (e % 4))) * s);
+      for (u32 wd = 0; wd < 4; wd++) {
+        const u32 u = (u32)rb[i][wd] ^ 0x80808080u;
+        const u32 lo = __builtin_amdgcn_perm(0x64646464u, u, 0x05010400u);
+        const u32 hi = __builtin_amdgcn_perm(0x64646464u, u, 0x05030402u);
+        const f16x2 a = (__builtin_bit_cast(f16x2, lo) - off) * s2, b = (__builtin_bit_cast(f16x2, hi) - off) * s2;
+        o[wd * 2] = __builtin_bit_cast(u32, a); o[wd * 2 + 1] = __builtin_bit_cast(u32, b);
       }
-      *(v8h *)(Bs + br * LD + bc + i * 16) = o0;
-      *(v8h *)(Bs + br * LD + bc + i * 16 + 8) = o1;
+      *(i32x4 *)(Bs + br * LD + bc + i * 16) = (i32x4){(i32)o[0], (i32)o[1], (i32)o[2], (i32)o[3]};
+      *(i32x4 *)(Bs + br * LD + bc + i * 16 + 8) = (i32x4){(i32)o[4], (i32)o[5], (i32)o[6], (i32)o[7]};
     }
   };
 
@@ -215,12 +231,12 @@ HD_DEV void gemm2(const f16 *HD_RESTRICT A, const i8 *HD_RESTRICT qs, const f16 
 #pragma unroll
       for (u32 i = 0; i < TM; i++) {
         const f16 *p = As + (wm * (BM / 2) + i * 16 + (l & 15)) * LD + kk;
-        a[i].lo = *(const v8h *)p; a[i].hi = *(const v8h *)(p + 8);
+        a[i] = lds16(p);
       }
 #pragma unroll
       for (u32 j = 0; j < TN; j++) {
         const f16 *p = Bs + (wn * (BN / 4) + j * 16 + (l & 15)) * LD + kk;
-        b[j].lo = *(const v8h *)p; b[j].hi = *(const v8h *)(p + 8);
+        b[j] = lds16(p);
       }
 #pragma unroll
       for (u32 i = 0; i < TM; i++)
@@ -253,11 +269,14 @@ HD_DEV void gemm2(const f16 *HD_RESTRICT A, const i8 *HD_RESTRICT qs, const f16 
 
 #define GB2(K, BM, BN) HD_KERNEL HD_BLOCK(256) void g2_##K##_##BM##_##BN(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M, u32 N) \
   { gemm2<K, BM, BN, EPI_NONE>(A, qs, sc, Y, M, N); }
+#define GB3(K, BM, BN) HD_KERNEL HD_BLOCK(256) void g3_##K##_##BM##_##BN(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M, u32 N) \
+  { gemm2<K, BM, BN, EPI_NONE, 32>(A, qs, sc, Y, M, N); }
+GB3(1024, 64, 128) GB3(1024, 128, 128) GB3(3584, 64, 128) GB3(3584, 128, 128)
 GB2(1024, 64, 64) GB2(1024, 64, 128) GB2(1024, 128, 64) GB2(1024, 128, 128)
-HD_KERNEL HD_BLOCK(256) void p_gdn_in(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<1024, 128, 64, EPI_STORE>(A, qs, sc, Y, M, Q35_GIN); }
+HD_KERNEL HD_BLOCK(256) void p_gdn_in(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<1024, 128, 128, EPI_STORE>(A, qs, sc, Y, M, Q35_GIN); }
 HD_KERNEL HD_BLOCK(256) void p_gdn_in_none(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<1024, 128, 64, EPI_NONE>(A, qs, sc, Y, M, Q35_GIN); }
-HD_KERNEL HD_BLOCK(256) void p_attn_in(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<1024, 128, 64, EPI_STORE>(A, qs, sc, Y, M, Q35_AIN); }
-HD_KERNEL HD_BLOCK(256) void p_gate_up(const f16 *A, const i8 *qs, const f16 *sc, f16 *Y, u32 M) { gemm2<1024, 128, 64, EPI_SWIGLU>(A, qs, sc, Y, M, 2 * Q35_FF); }
+HD_KERNEL HD_BLOCK(256) void p_attn_in(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<1024, 128, 128, EPI_STORE>(A, qs, sc, Y, M, Q35_AIN); }
+HD_KERNEL HD_BLOCK(256) void p_gate_up(const f16 *A, const i8 *qs, const f16 *sc, f16 *Y, u32 M) { gemm2<1024, 128, 128, EPI_SWIGLU>(A, qs, sc, Y, M, 2 * Q35_FF); }
 HD_KERNEL HD_BLOCK(256) void p_out(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<2048, 64, 64, EPI_ADD>(A, qs, sc, Y, M, Q35_D); }
 HD_KERNEL HD_BLOCK(256) void p_down(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<3584, 64, 64, EPI_ADD>(A, qs, sc, Y, M, Q35_D); }
 GB2(3584, 64, 64) GB2(3584, 64, 128) GB2(3584, 128, 64) GB2(3584, 128, 128)
@@ -439,14 +458,14 @@ HD_KERNEL HD_BLOCK(256) void attn_b(const f32 *HD_RESTRICT Qr, const f32 *HD_RES
 // Fused GDN for a chunk: per head (grid 16), 256 threads. Column j = t/2, rows split in halves of 64 (registers).
 // Per sub-chunk of TC tokens: l2-norm q/k, gate/beta, recurrence, gated rmsnorm -> A f16 [T][2048].
 #define TC 16
-HD_KERNEL HD_BLOCK(256) void gdn_fused_b(const f32 *HD_RESTRICT conv_w, f32 *HD_RESTRICT conv_s, const f32 *HD_RESTRICT Y,
+HD_DEV void gdn_fused_impl(u32 h, const f32 *HD_RESTRICT conv_w, f32 *HD_RESTRICT conv_s, const f32 *HD_RESTRICT Y,
                                          const f32 *HD_RESTRICT dt_bias, const f32 *HD_RESTRICT ssm_a, const f32 *HD_RESTRICT ssm_norm,
                                          f32 *HD_RESTRICT S, f16 *HD_RESTRICT A, u32 T) {
   HD_SHARED f32 qk[TC][256];      // raw q | k
   HD_SHARED f32 vz[TC][256];      // v | z
   HD_SHARED f32 ob[TC][128];
   HD_SHARED f32 sc[TC][4];        // rq, rk, eg, beta
-  const u32 h = bid(), t = tid(), w = t / 32, l = lane(), j = t >> 1, i0 = (t & 1) * 64;
+  const u32 t = tid(), w = t / 32, l = lane(), j = t >> 1, i0 = (t & 1) * 64;
   f32 *Sh = S + (u64)h * Q35_GHD * Q35_GHD + (u64)i0 * Q35_GHD + j;
   f32 st[64];
 #pragma unroll
@@ -533,6 +552,11 @@ HD_KERNEL HD_BLOCK(256) void gdn_fused_b(const f32 *HD_RESTRICT conv_w, f32 *HD_
   for (u32 i = 0; i < 64; i++) Sh[i * Q35_GHD] = st[i];
   conv_s[cA] = a0; conv_s[Q35_GQKV + cA] = a1; conv_s[2 * Q35_GQKV + cA] = a2;
   if (t < 128) { conv_s[cB] = b0; conv_s[Q35_GQKV + cB] = b1; conv_s[2 * Q35_GQKV + cB] = b2; }
+}
+HD_KERNEL HD_BLOCK(256) void gdn_fused_b(const f32 *HD_RESTRICT conv_w, f32 *HD_RESTRICT conv_s, const f32 *HD_RESTRICT Y,
+                                         const f32 *HD_RESTRICT dt_bias, const f32 *HD_RESTRICT ssm_a, const f32 *HD_RESTRICT ssm_norm,
+                                         f32 *HD_RESTRICT S, f16 *HD_RESTRICT A, u32 T) {
+  gdn_fused_impl(bid(), conv_w, conv_s, Y, dt_bias, ssm_a, ssm_norm, S, A, T);
 }
 
 // ======================================================================== GDN v3: parallel pre-pass + register scan + parallel gated norm
@@ -783,14 +807,14 @@ HD_KERNEL HD_BLOCK(32) void gdn_scan5_b(const f32 *HD_RESTRICT P, const f32 *HD_
 
 // ======================================================================== flash attention (prefill), WMMA f16
 // grid (ceil(T/32), 8 heads), 64 threads = 2 waves x 16 queries. Key tiles of 32 from the f16 KV cache.
-HD_KERNEL HD_BLOCK(64) void attn_fa_b(const f32 *HD_RESTRICT Qr, const f32 *HD_RESTRICT Y, const f16 *HD_RESTRICT kc,
+HD_DEV void attn_fa_impl(u32 qt, const f32 *HD_RESTRICT Qr, const f32 *HD_RESTRICT Y, const f16 *HD_RESTRICT kc,
                                       const f16 *HD_RESTRICT vc, f16 *HD_RESTRICT A, u32 pos0, u32 T) {
   constexpr u32 BQ = 32, BK = 32, D = Q35_AHD, LDQ = D + 8, LDK = D + 8, LDV = BK + 8, LDP = BK + 8;
   HD_SHARED f16 Qs[BQ * LDQ];
   HD_SHARED f16 Ks[BK * LDK];
   HD_SHARED f16 VTs[D * LDV];
   HD_SHARED f16 Ps[2][16 * LDP];
-  const u32 qt = bid(), h = bidy(), t = tid(), w = t / 32, l = lane(), g = h / (Q35_AQ / Q35_AKV);
+  const u32 h = bidy(), t = tid(), w = t / 32, l = lane(), g = h / (Q35_AQ / Q35_AKV);
   const u32 q0 = qt * BQ;
   for (u32 e = t; e < BQ * D / 4; e += 64) {
     const u32 row = e / (D / 4), c = (e % (D / 4)) * 4;
@@ -829,12 +853,12 @@ HD_KERNEL HD_BLOCK(64) void attn_fa_b(const f32 *HD_RESTRICT Qr, const f32 *HD_R
     for (u32 d0 = 0; d0 < D; d0 += 16) {
       v16h a;
       const f16 *pa = Qs + (w * 16 + (l & 15)) * LDQ + d0;
-      a.lo = *(const v8h *)pa; a.hi = *(const v8h *)(pa + 8);
+      a = lds16(pa);
 #pragma unroll
       for (u32 sub = 0; sub < 2; sub++) {
         v16h b;
         const f16 *pb = Ks + (sub * 16 + (l & 15)) * LDK + d0;
-        b.lo = *(const v8h *)pb; b.hi = *(const v8h *)(pb + 8);
+        b = lds16(pb);
         sc[sub] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, sc[sub]);
       }
     }
@@ -866,12 +890,12 @@ HD_KERNEL HD_BLOCK(64) void attn_fa_b(const f32 *HD_RESTRICT Qr, const f32 *HD_R
     for (u32 kc2 = 0; kc2 < 2; kc2++) {
       v16h a;
       const f16 *pa = Ps[w] + (l & 15) * LDP + kc2 * 16;
-      a.lo = *(const v8h *)pa; a.hi = *(const v8h *)(pa + 8);
+      a = lds16(pa);
 #pragma unroll
       for (u32 dt = 0; dt < 16; dt++) {
         v16h b;
         const f16 *pb = VTs + (dt * 16 + (l & 15)) * LDV + kc2 * 16;
-        b.lo = *(const v8h *)pb; b.hi = *(const v8h *)(pb + 8);
+        b = lds16(pb);
         o[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, o[dt]);
       }
     }
@@ -888,6 +912,18 @@ HD_KERNEL HD_BLOCK(64) void attn_fa_b(const f32 *HD_RESTRICT Qr, const f32 *HD_R
       A[(u64)qi * (Q35_AQ * Q35_AHD) + h * Q35_AHD + d] = (f16)(o[dt][v] * il * sigmoid(gate));
     }
   }
+}
+HD_KERNEL HD_BLOCK(64) void attn_fa_b(const f32 *HD_RESTRICT Qr, const f32 *HD_RESTRICT Y, const f16 *HD_RESTRICT kc,
+                                      const f16 *HD_RESTRICT vc, f16 *HD_RESTRICT A, u32 pos0, u32 T) {
+  attn_fa_impl(bid(), Qr, Y, kc, vc, A, pos0, T);
+}
+// grid (ntiles, 8 heads). tile[i] = (segment, query tile within segment); seg[s] = (row0, len, slot, pos0)
+HD_KERNEL HD_BLOCK(64) void attn_fa_r(const f32 *HD_RESTRICT Qr, const f32 *HD_RESTRICT Y, const f16 *HD_RESTRICT kc,
+                                      const f16 *HD_RESTRICT vc, f16 *HD_RESTRICT A, const u32 *HD_RESTRICT seg, const u32 *HD_RESTRICT tile) {
+  const u32 sg = tile[bid() * 2], qt = tile[bid() * 2 + 1];
+  const u32 r0 = seg[sg * 4], len = seg[sg * 4 + 1], slot = seg[sg * 4 + 2], pos0 = seg[sg * 4 + 3];
+  attn_fa_impl(qt, Qr + (u64)r0 * Q35_AQ * Q35_AHD, Y + (u64)r0 * Q35_AIN, kc + (u64)slot * Q35_KV_STRIDE,
+               vc + (u64)slot * Q35_KV_STRIDE, A + (u64)r0 * Q35_AQ * Q35_AHD, pos0, len);
 }
 
 // ======================================================================== chunked gated delta rule (C = 32)
@@ -1019,4 +1055,132 @@ HD_KERNEL HD_BLOCK(256) void gdn_chunk_scan(const f32 *HD_RESTRICT P, const f32 
       conv_s[c] = n0; conv_s[Q35_GQKV + c] = n1; conv_s[2 * Q35_GQKV + c] = n2;
     }
   }
+}
+
+// ======================================================================== ragged multi-session batch
+// rows: tokens of several sessions; segments: contiguous rows of one session (slot, start position).
+
+// grid (16 heads, nseg)
+HD_KERNEL HD_BLOCK(256) void gdn_fused_r(const f32 *HD_RESTRICT conv_w, f32 *HD_RESTRICT conv_s, const f32 *HD_RESTRICT Y,
+                                         const f32 *HD_RESTRICT dt_bias, const f32 *HD_RESTRICT ssm_a, const f32 *HD_RESTRICT ssm_norm,
+                                         f32 *HD_RESTRICT S, f16 *HD_RESTRICT A, const u32 *HD_RESTRICT seg) {
+  const u32 sg = bidy(), r0 = seg[sg * 4], len = seg[sg * 4 + 1], slot = seg[sg * 4 + 2];
+  gdn_fused_impl(bid(), conv_w, conv_s + (u64)slot * Q35_CONV_STRIDE, Y + (u64)r0 * Q35_GIN, dt_bias, ssm_a, ssm_norm,
+                 S + (u64)slot * Q35_S_STRIDE, A + (u64)r0 * Q35_GZ, len);
+}
+
+// grid (nrows, 10). rowinfo[r] = (slot, pos)
+HD_KERNEL HD_BLOCK(256) void attn_prep_r(const f32 *HD_RESTRICT Y, const f32 *HD_RESTRICT qn, const f32 *HD_RESTRICT kn,
+                                         f32 *HD_RESTRICT Qr, f16 *HD_RESTRICT kc, f16 *HD_RESTRICT vc, const u32 *HD_RESTRICT rowinfo) {
+  HD_SHARED f32 red[8];
+  HD_SHARED f32 buf[Q35_AHD];
+  const u32 tk = bid(), h = bidy(), t = tid(), slot = rowinfo[tk * 2], pos = rowinfo[tk * 2 + 1];
+  const f32 *ain = Y + (u64)tk * Q35_AIN;
+  const bool isq = h < Q35_AQ;
+  const u32 g = h - Q35_AQ;
+  f32 x = isq ? ain[h * 512 + t] : ain[4096 + g * Q35_AHD + t];
+  x *= rsqrt_(block_sum<8>(x * x, red) * (1.0f / Q35_AHD) + Q35_EPS) * (isq ? qn[t] : kn[t]);
+  buf[t] = x;
+  sync();
+  if (t < Q35_AROT) {
+    const u32 i = t & 31;
+    const f32 theta = (f32)pos * __builtin_powf(Q35_THETA, -2.0f * (f32)i / (f32)Q35_AROT);
+    const f32 c = __builtin_cosf(theta), s = __builtin_sinf(theta);
+    x = t < 32 ? buf[t] * c - buf[t + 32] * s : buf[t] * c + buf[t - 32] * s;
+  }
+  if (isq) Qr[((u64)tk * Q35_AQ + h) * Q35_AHD + t] = x;
+  else {
+    const u64 off = (u64)slot * Q35_KV_STRIDE + ((u64)pos * Q35_AKV + g) * Q35_AHD + t;
+    kc[off] = (f16)x;
+    vc[off] = (f16)ain[4096 + 512 + g * Q35_AHD + t];
+  }
+}
+
+// grid nsamp: A[i] = f16(rmsnorm(X[rows[i]]) * w)
+HD_KERNEL HD_BLOCK(256) void norm_rows_f16(const f32 *X, const f32 *w, f16 *A, const u32 *rows) {
+  HD_SHARED f32 red[8];
+  const u32 r = rows[bid()], i = tid() * 4;
+  const f32x4 v = *(const f32x4 *)(X + (u64)r * Q35_D + i);
+  const f32 rr = rsqrt_(block_sum<8>(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w, red) * (1.0f / Q35_D) + Q35_EPS);
+  const f32x4 g = *(const f32x4 *)(w + i);
+  f16 *o = A + (u64)bid() * Q35_D + i;
+  o[0] = (f16)(v.x * rr * g.x); o[1] = (f16)(v.y * rr * g.y); o[2] = (f16)(v.z * rr * g.z); o[3] = (f16)(v.w * rr * g.w);
+}
+HD_KERNEL HD_BLOCK(256) void p_lm(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<1024, 64, 64, EPI_STORE>(A, qs, sc, Y, M, Q35_V); }
+
+// sampling per sample row. sp[i] = (temp f32, min_p f32, seed u32, pos u32). grid (SB blocks, nsamp)
+#define SB ((Q35_V + 1023) / 1024)
+HD_DEV u64 shfl_xor64(u64 v, u32 m) {
+  const i32 a = (i32)((lane() ^ m) << 2);
+  return ((u64)(u32)__builtin_amdgcn_ds_bpermute(a, (i32)(v >> 32)) << 32) | (u32)__builtin_amdgcn_ds_bpermute(a, (i32)(u32)v);
+}
+HD_DEV u64 block_max64(u64 v, u64 *red) {
+  for (u32 o = 16; o; o >>= 1) { const u64 w = shfl_xor64(v, o); v = w > v ? w : v; }
+  if (lane() == 0) red[tid() / 32] = v;
+  sync();
+  u64 b = red[0];
+  for (u32 i = 1; i < 8; i++) b = red[i] > b ? red[i] : b;
+  sync();
+  return b;
+}
+HD_DEV u32 fkey(f32 f) { u32 u = __builtin_bit_cast(u32, f); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
+HD_DEV f32 funkey(u32 u) { return __builtin_bit_cast(f32, (u & 0x80000000u) ? (u & 0x7fffffffu) : ~u); }
+HD_DEV u32 hash3(u32 a, u32 b, u32 c) {
+  u32 h = a * 0x9E3779B1u ^ b * 0x85EBCA77u ^ c * 0xC2B2AE3Du;
+  h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12; h *= 0x297A2D39u; h ^= h >> 15;
+  return h;
+}
+// pass 1: argmax partials
+HD_KERNEL HD_BLOCK(256) void samp_max_r(const f32 *HD_RESTRICT logits, u64 *HD_RESTRICT part) {
+  HD_SHARED u64 red[8];
+  const u32 i = bidy();
+  const f32 *lg = logits + (u64)i * Q35_V;
+  u64 best = 0;
+  for (u32 e = 0; e < 4; e++) {
+    const u32 v = bid() * 1024 + e * 256 + tid();
+    if (v < Q35_V) { const u64 key = ((u64)fkey(lg[v]) << 32) | (0xffffffffu - v); best = key > best ? key : best; }
+  }
+  best = block_max64(best, red);
+  if (tid() == 0) part[(u64)i * SB + bid()] = best;
+}
+// pass 2 (temperature > 0): gumbel-max over tokens with p >= min_p * p_max
+HD_KERNEL HD_BLOCK(256) void samp_gumbel_r(const f32 *HD_RESTRICT logits, const u64 *HD_RESTRICT part, const u32 *HD_RESTRICT sp,
+                                           u64 *HD_RESTRICT part2) {
+  HD_SHARED u64 red[8];
+  HD_SHARED f32 lmax_s;
+  const u32 i = bidy();
+  const f32 temp = __builtin_bit_cast(f32, sp[i * 4]), minp = __builtin_bit_cast(f32, sp[i * 4 + 1]);
+  const u32 seed = sp[i * 4 + 2], pos = sp[i * 4 + 3];
+  if (temp <= 0.0f) return;
+  u64 m = 0;
+  for (u32 e = tid(); e < SB; e += 256) { const u64 v = part[(u64)i * SB + e]; m = v > m ? v : m; }
+  m = block_max64(m, red);
+  if (tid() == 0) lmax_s = funkey((u32)(m >> 32));
+  sync();
+  const f32 it = 1.0f / temp, cut = lmax_s + temp * __builtin_logf(minp > 0 ? minp : 1e-30f);
+  const f32 *lg = logits + (u64)i * Q35_V;
+  u64 best = 0;
+  for (u32 e = 0; e < 4; e++) {
+    const u32 v = bid() * 1024 + e * 256 + tid();
+    if (v >= Q35_V) break;
+    const f32 l = lg[v];
+    if (l < cut) continue;
+    const f32 u = ((f32)(hash3(seed, pos, v) >> 8) + 0.5f) * (1.0f / 16777216.0f);
+    const u64 key = ((u64)fkey(l * it - __builtin_logf(-__builtin_logf(u))) << 32) | (0xffffffffu - v);
+    best = key > best ? key : best;
+  }
+  best = block_max64(best, red);
+  if (tid() == 0) part2[(u64)i * SB + bid()] = best;
+}
+// pass 3: grid nsamp -> out[i]
+HD_KERNEL HD_BLOCK(256) void samp_final_r(const u64 *HD_RESTRICT part, const u64 *HD_RESTRICT part2, const u32 *HD_RESTRICT sp,
+                                          u32 *HD_RESTRICT out) {
+  HD_SHARED u64 red[8];
+  const u32 i = bid();
+  const bool greedy = __builtin_bit_cast(f32, sp[i * 4]) <= 0.0f;
+  const u64 *src = (greedy ? part : part2) + (u64)i * SB;
+  u64 b = 0;
+  for (u32 e = tid(); e < SB; e += 256) { const u64 v = src[e]; b = v > b ? v : b; }
+  b = block_max64(b, red);
+  if (tid() == 0) out[i] = 0xffffffffu - (u32)b;
 }

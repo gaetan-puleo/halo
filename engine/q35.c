@@ -182,12 +182,12 @@ static void prefill_chunk(const uint32_t *tk, uint32_t T, uint32_t pos0) {
     layer *y = &L[l];
     { struct { void *x; const void *w; void *a; } a = { Xb, y->attn_norm, Ab }; disp(&p_norm, T, 1, 256, &a, sizeof a); }
     if (q35_is_attn(l)) {
-      { struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab, y->in.qs, y->in.sc, Yb, T }; disp(&p_attn_in, (T + 127) / 128, (Q35_AIN + 63) / 64, 256, &a, 36); }
+      { struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab, y->in.qs, y->in.sc, Yb, T }; disp(&p_attn_in, (T + 127) / 128, (Q35_AIN + 127) / 128, 256, &a, 36); }
       { struct { void *y, *qn, *kn, *qr, *kc, *vc; uint32_t pos0; } a = { Yb, y->q_norm, y->k_norm, Qrb, y->kc, y->vc, pos0 }; disp(&p_aprep, T, Q35_AQ + Q35_AKV, 256, &a, 52); }
       { struct { void *qr, *y, *kc, *vc, *a; uint32_t pos0, t; } a = { Qrb, Yb, y->kc, y->vc, Ab, pos0, T };
         if (!getenv("Q35_NOFA")) disp(&p_fa, (T + 31) / 32, Q35_AQ, 64, &a, 48); else disp(&p_attn, (T + 31) / 32, Q35_AQ, 256, &a, 48); }
     } else {
-      { struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab, y->in.qs, y->in.sc, Yb, T }; disp(&p_gdn_in, (T + 127) / 128, (Q35_GIN + 63) / 64, 256, &a, 36);
+      { struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab, y->in.qs, y->in.sc, Yb, T }; disp(&p_gdn_in, (T + 127) / 128, (Q35_GIN + 127) / 128, 256, &a, 36);
         if (getenv("Q35_EXP_DOUBLE")) disp(&p_test2, (T + 127) / 128, (Q35_GIN + 63) / 64, 256, &a, 36); }
       { struct { void *cw, *cs, *y, *dt, *sa, *nw, *s, *a; uint32_t t; } a = { y->conv_w, y->conv_s, Yb, y->dt_bias, y->ssm_a, y->ssm_norm, y->S, Ab, T }; if (getenv("Q35_GDNC")) {   // chunked gated delta rule
           { struct { void *y, *cw, *cs, *dt, *sa, *p, *eg; } b = { Yb, y->conv_w, y->conv_s, y->dt_bias, y->ssm_a, Cb, EBb }; disp(&p_gpre4, T, Q35_GH, 128, &b, sizeof b); }
@@ -207,7 +207,7 @@ static void prefill_chunk(const uint32_t *tk, uint32_t T, uint32_t pos0) {
     }
     { struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab, y->out.qs, y->out.sc, Xb, T }; disp(&p_out, (T + 63) / 64, Q35_D / 64, 256, &a, 36); }
     { struct { void *x; const void *w; void *a; } a = { Xb, y->post_norm, Ab }; disp(&p_norm, T, 1, 256, &a, sizeof a); }
-    { struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab, y->gate_up.qs, y->gate_up.sc, Ab2, T }; disp(&p_gate_up, (T + 127) / 128, (2 * Q35_FF) / 64, 256, &a, 36); }
+    { struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab, y->gate_up.qs, y->gate_up.sc, Ab2, T }; disp(&p_gate_up, (T + 127) / 128, (2 * Q35_FF) / 128, 256, &a, 36); }
     { struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab2, y->down.qs, y->down.sc, Xb, T }; disp(&p_down, (T + 63) / 64, Q35_D / 64, 256, &a, 36); }
   }
 }
@@ -455,7 +455,7 @@ int main(int argc, char **argv) {
     if (getenv("Q35_GBENCH_RAND")) { uint32_t r = 12345; for (size_t i = 0; i < (size_t)PT * Q35_FF; i++) { r = r * 1664525u + 1013904223u; Ab[i] = (_Float16)(((float)(r >> 9) / 8388608.0f - 1.0f) * 3.0f); } }
     for (int shp = 0; shp < 3; shp++) for (int ci = 0; ci < 4; ci++) {
       const uint32_t K = shp == 1 ? 3584 : 1024, bm = cfg[ci][0], bn = cfg[ci][1], M = 512;
-      char kn[64]; snprintf(kn, sizeof kn, "g2_%u_%u_%u", K, bm, bn);
+      char kn[64]; snprintf(kn, sizeof kn, "%s_%u_%u_%u", getenv("Q35_GB3") ? "g3" : "g2", K, bm, bn);
       hd_kernel kk; if (hd_kernel_get(cp2, kn, &kk)) { printf("  %s missing\n", kn); continue; }
       double best = 1e30, fl = 0;
       for (int rep = 0; rep < 3; rep++) {
