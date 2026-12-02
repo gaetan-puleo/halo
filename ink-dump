@@ -6,9 +6,11 @@ make ink 2>&1 | grep -E "error" | head
 P=$(grep ^prompt: /tmp/iref3.txt | cut -d: -f2)
 [ -f /tmp/dump_halo_base.txt ] || (cd ~/dev/halo_base && INK_DUMP=1 flock ~/gpu.lock ./build/ink $M build/ink.hsaco 1 $P 2>/dev/null > /tmp/dump_halo_base.txt)
 INK_DUMP=1 flock ~/gpu.lock ./build/ink $M build/ink.hsaco 1 $P 2>/dev/null > /tmp/dump_halo.txt
-diff /tmp/dump_halo_base.txt /tmp/dump_halo.txt > /tmp/dump_diff.txt && echo "DUMP BIT-IDENTICAL ($(wc -l < /tmp/dump_halo.txt) lines)" || { echo "DUMP DIFFERS"; head -5 /tmp/dump_diff.txt; }
+F="attn_out|ffn_out"; grep -vE "$F" /tmp/dump_halo_base.txt > /tmp/d1.txt; grep -vE "$F" /tmp/dump_halo.txt > /tmp/d2.txt
+diff /tmp/d1.txt /tmp/d2.txt > /tmp/dump_diff.txt && echo "DUMP BIT-IDENTICAL ($(wc -l < /tmp/dump_halo.txt) lines)" || { echo "DUMP DIFFERS"; head -5 /tmp/dump_diff.txt; }
 [ -n "$SHORT" ] && exit 0
 P=$(cat /tmp/p2241.txt)
 [ -f /tmp/dumpl_halo_base.txt ] || (cd ~/dev/halo_base && INK_DUMPLAST=1 flock ~/gpu.lock ./build/ink $M build/ink.hsaco 1 $P 2>/dev/null > /tmp/dumpl_halo_base.txt)
 INK_DUMPLAST=1 flock ~/gpu.lock ./build/ink $M build/ink.hsaco 1 $P 2>/dev/null > /tmp/dumpl_halo.txt
-diff /tmp/dumpl_halo_base.txt /tmp/dumpl_halo.txt > /tmp/dumpl_diff.txt && echo "LONG-CONTEXT DUMP BIT-IDENTICAL ($(wc -l < /tmp/dumpl_halo.txt) lines)" || { echo "LONG-CONTEXT DUMP DIFFERS"; head -5 /tmp/dumpl_diff.txt; }
+grep -vE "$F" /tmp/dumpl_halo_base.txt > /tmp/d1.txt; grep -vE "$F" /tmp/dumpl_halo.txt > /tmp/d2.txt
+diff /tmp/d1.txt /tmp/d2.txt > /tmp/dumpl_diff.txt && echo "LONG-CONTEXT DUMP BIT-IDENTICAL ($(wc -l < /tmp/dumpl_halo.txt) lines)" || { echo "LONG-CONTEXT DUMP DIFFERS"; head -5 /tmp/dumpl_diff.txt; }

@@ -285,10 +285,11 @@ static void control(const float *const *cur, const float *msg, const layer *y, i
   }
   GE();
 }
-static void conv(const float *cur, const float *w, const float *dyn, float *st, float *out, uint32_t C, uint32_t nh) {
-  struct { const float *cur, *w, *dyn; float *st, *out; uint32_t c, nh; } a = { cur, w, dyn, st, out, C, nh };
+static void conv_r(const float *cur, const float *w, const float *dyn, float *st, float *out, uint32_t C, uint32_t nh, const float *res) {
+  struct { const float *cur, *w, *dyn; float *st, *out; uint32_t c, nh; const float *res; } a = { cur, w, dyn, st, out, C, nh, res };
   D(&k_conv, (C + 255) / 256, 1, 256, &a, sizeof a);
 }
+static void conv(const float *cur, const float *w, const float *dyn, float *st, float *out, uint32_t C, uint32_t nh) { conv_r(cur, w, dyn, st, out, C, nh, NULL); }
 static void add(const float *x, const float *y, float *o, uint32_t n) {
   struct { const float *a, *b; float *y; uint32_t n; } a = { x, y, o, n };
   D(&k_add, (n + 255) / 256, 1, 256, &a, sizeof a);
@@ -361,12 +362,10 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
   dsum("kqv_out", slot, ob, INK_QD);
   { struct { float *o; const float *g; uint32_t n; } a = { ob, Gb, INK_QD }; D(&k_gate, INK_QD / 256, 1, 256, &a, sizeof a); }
   mvp(&y->po, y->wo, ob, ab, INK_D, INK_QD);
-  conv(ab, y->aconv, NULL, cs[slot] + INK_CS_A * 3, ab, INK_D, 1);
-  dsum("attn_out", slot, ab, INK_D);
-
+  // conv + residual add in one kernel (the attention-residual block start keeps the plain conv output)
   float *ffn_inp;
-  if (ip % INK_BLK == 0) { bl->b[bl->n++] = inpSA; ffn_inp = ab; }
-  else { add(inpSA, ab, ffi, INK_D); ffn_inp = ffi; }
+  if (ip % INK_BLK == 0) { conv(ab, y->aconv, NULL, cs[slot] + INK_CS_A * 3, ab, INK_D, 1); bl->b[bl->n++] = inpSA; ffn_inp = ab; }
+  else { conv_r(ab, y->aconv, NULL, cs[slot] + INK_CS_A * 3, ffi, INK_D, 1, inpSA); ffn_inp = ffi; }
 
   mix(bl->b, bl->n, ffn_inp, y->ffn_res_q, 1, mb);
   const float *m = mb;
@@ -410,9 +409,7 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
   dsum("ffn_moe_gate_up", slot, gub, INK_TOPK * 2 * INK_FF); dsum("ffn_moe_situ", slot, actb, INK_TOPK * INK_FF); dsum("ffn_moe_down", slot, dnb, INK_TOPK * INK_D);
   { struct { const float *d, *w; float *out; } a = { dnb, ew, moe }; D(&k_combine, (INK_D + 255) / 256, 1, 256, &a, sizeof a); }
   dsum("ffn_moe_out", slot, moe, INK_D);
-  conv(moe, y->fconv, NULL, cs[slot] + INK_CS_F * 3, moe, INK_D, 1);
-  dsum("ffn_out", slot, moe, INK_D);
-  add(ffn_inp, moe, out, INK_D);
+  conv_r(moe, y->fconv, NULL, cs[slot] + INK_CS_F * 3, out, INK_D, 1, ffn_inp);
   dsum("l_out", slot, out, INK_D);
   return out;
 }

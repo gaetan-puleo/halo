@@ -192,7 +192,11 @@ HD_KERNEL HD_BLOCK(256) void k_ctl_h(const f32 *cur, const f32 *msg, const bf16 
   const u32 r = bid() * 8 + w;
   const bf16 *row = down + (u64)r * 2 * INK_D;
   f32 acc = 0;
-  for (u32 k = l; k < 2 * INK_D; k += 32) acc = __builtin_fmaf(bf(row[k]), g[k], acc);
+  for (u32 k0 = 0; k0 < 2 * INK_D / 32; k0 += 16) {   // 16 loads issued together, same ascending chain
+    u16 wv[16]; f32 gv[16];
+    for (u32 i = 0; i < 16; i++) { wv[i] = row[l + (k0 + i) * 32]; gv[i] = g[l + (k0 + i) * 32]; }
+    for (u32 i = 0; i < 16; i++) acc = __builtin_fmaf(bf(wv[i]), gv[i], acc);
+  }
   acc = wave_sum(acc);
   if (l == 0) h[r] = acc;
 }
@@ -205,10 +209,18 @@ HD_KERNEL HD_BLOCK(256) void k_ctl_o(const f32 *cur, const f32 *msg, const bf16 
   static constexpr u8 go[INK_RANK] = { 15, 7, 23, 31, 39, 47, 55, 63, 11, 3, 19, 27, 35, 43, 51, 59, 13, 5, 21, 29, 37, 45, 53, 61,
     9, 1, 17, 25, 33, 41, 49, 57, 14, 6, 22, 30, 38, 46, 54, 62, 10, 2, 18, 26, 34, 42, 50, 58, 12, 4, 20, 28, 36, 44, 52, 60,
     8, 0, 16, 24, 32, 40, 48, 56 };
+  u16 gw[INK_RANK], fw[INK_RANK]; f32 hv[INK_RANK];   // whole rows loaded up front (8 x 16-byte loads each)
+  for (u32 i = 0; i < INK_RANK / 8; i++) {
+    const u32x4 gg = *(const u32x4 *)(gain + (u64)n * INK_RANK + i * 8), ff = *(const u32x4 *)(forget + (u64)n * INK_RANK + i * 8);
+    const u32 gs[4] = { gg.x, gg.y, gg.z, gg.w }, fs[4] = { ff.x, ff.y, ff.z, ff.w };
+    for (u32 j = 0; j < 4; j++) { gw[i * 8 + 2 * j] = (u16)gs[j]; gw[i * 8 + 2 * j + 1] = (u16)(gs[j] >> 16);
+                                  fw[i * 8 + 2 * j] = (u16)fs[j]; fw[i * 8 + 2 * j + 1] = (u16)(fs[j] >> 16); }
+  }
+  for (u32 k = 0; k < INK_RANK; k++) hv[k] = hs[k];
   f32 a = 0, b = 0;
   for (u32 k = 0; k < INK_RANK; k++) {
-    a = __builtin_fmaf(bf(gain[(u64)n * INK_RANK + go[k]]), hs[go[k]], a);
-    b = __builtin_fmaf(bf(forget[(u64)n * INK_RANK + k]), hs[k], b);
+    a = __builtin_fmaf(bf(gw[go[k]]), hv[go[k]], a);
+    b = __builtin_fmaf(bf(fw[k]), hv[k], b);
   }
   const f32 ga = tanh_ctl(a), fo = tanh_ctl(b);
   const f32 c = cur[n], m = msg[n];
@@ -248,7 +260,7 @@ HD_KERNEL HD_BLOCK(256) void k_mv_f32(const f32 *W, const f32 *x, f32 *y, u32 N,
 
 // ---------------------------------------------------------------- short causal conv with residual
 // st: [C][3] past inputs (oldest first); dyn: [nh][4] taps (lag-major per head) or null
-HD_KERNEL HD_BLOCK(256) void k_conv(const f32 *cur, const f32 *w, const f32 *dyn, f32 *st, f32 *out, u32 C, u32 nh) {
+HD_KERNEL HD_BLOCK(256) void k_conv(const f32 *cur, const f32 *w, const f32 *dyn, f32 *st, f32 *out, u32 C, u32 nh, const f32 *res) {
   const u32 c = bid() * 256 + tid();
   if (c >= C) return;
   const f32 x0 = st[c * 3 + 0], x1 = st[c * 3 + 1], x2 = st[c * 3 + 2], x3 = cur[c];
@@ -260,7 +272,9 @@ HD_KERNEL HD_BLOCK(256) void k_conv(const f32 *cur, const f32 *w, const f32 *dyn
     o += x3 * dyn[h * 4 + 0]; o += x2 * dyn[h * 4 + 1]; o += x1 * dyn[h * 4 + 2]; o += x0 * dyn[h * 4 + 3];
     n = 9.0f;
   }
-  out[c] = (x3 + o) * (1.0f / __builtin_sqrtf(n));
+  f32 r = (x3 + o) * (1.0f / __builtin_sqrtf(n));
+  if (res) { f32 rv = res[c]; asm("" : "+v"(r)); r = rv + r; }   // fused residual add (opaque: the conv value is rounded first)
+  out[c] = r;
   st[c * 3 + 0] = x1; st[c * 3 + 1] = x2; st[c * 3 + 2] = x3;
 }
 
