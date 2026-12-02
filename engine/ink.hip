@@ -237,8 +237,11 @@ HD_KERNEL HD_BLOCK(256) void k_mv_f32(const f32 *W, const f32 *x, f32 *y, u32 N,
   const u32 n = bid() * 8 + tid() / 32, l = lane();
   if (n >= N) return;
   const f32 *row = W + (u64)n * K;
+  // all loads first (the serial chain was latency-bound on one DRAM load per step), then the same ascending fma chain
+  f32 wv[INK_D / 32], xv[INK_D / 32];
+  for (u32 i = 0; i < INK_D / 32; i++) { wv[i] = row[l + i * 32]; xv[i] = x[l + i * 32]; }
   f32 acc = 0;
-  for (u32 k = l; k < K; k += 32) acc += row[k] * x[k];
+  for (u32 i = 0; i < INK_D / 32; i++) acc = __builtin_fmaf(xv[i], wv[i], acc);
   acc = wave_sum(acc);
   if (l == 0) y[n] = acc;
 }
@@ -370,13 +373,18 @@ HD_KERNEL HD_BLOCK(256) void k_router(const f32 *logits, const f32 *bias, u32 *s
   const u32 t = tid();
   if (t < INK_NE) { const f32 p = sigmoid(logits[t]); pr[t] = p; sp[t] = p + bias[t]; }
   sync();
+  // rank of each expert = how many experts the serial "max, first index wins" scan would pick before it
+  HD_SHARED u32 idxs[INK_TOPK];
+  if (t < INK_NE) {
+    const f32 my = sp[t];
+    u32 rank = 0;
+    for (u32 e = 0; e < INK_NE; e++) { const f32 o = sp[e]; rank += (o > my || (o == my && e < t)) ? 1u : 0u; }
+    if (rank < INK_TOPK) idxs[rank] = t;
+  }
+  sync();
   if (t == 0) {
     u32 idx[INK_TOPK];
-    for (u32 k = 0; k < INK_TOPK; k++) {
-      u32 b = 0; f32 bv = -3.0e38f;
-      for (u32 e = 0; e < INK_NE; e++) if (sp[e] > bv) { bv = sp[e]; b = e; }
-      idx[k] = b; sp[b] = -3.0e38f;
-    }
+    for (u32 k = 0; k < INK_TOPK; k++) idx[k] = idxs[k];
     f32 sum = 0;
     for (u32 k = 0; k < INK_TOPK; k++) sum += pr[idx[k]];
     sum = sum * 1.0f + 1e-20f;

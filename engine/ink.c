@@ -699,6 +699,31 @@ static void chat(int argc, char **argv) {
   }
 }
 
+// INK_EXPSTAT: can the BF16 tensors be packed losslessly at 12 bits (sign, 4-bit exponent delta, 7-bit mantissa)?
+static void expstat(const char *nm, const uint16_t *w, size_t rows, size_t K) {
+  size_t nblk = 0, esc_row = 0, esc_blk = 0, esc_blk3 = 0, zeros = 0;
+  for (size_t r = 0; r < rows; r++) {
+    const uint16_t *row = w + r * K;
+    int rmax = 0;
+    for (size_t k = 0; k < K; k++) { const int e = (row[k] >> 7) & 0xff; if (e > rmax) rmax = e; }
+    for (size_t b = 0; b + 32 <= K; b += 32) {
+      int bmax = 0, er = 0, eb = 0, eb3 = 0;
+      for (int i = 0; i < 32; i++) { const int e = (row[b + i] >> 7) & 0xff; if (e > bmax) bmax = e; }
+      for (int i = 0; i < 32; i++) {
+        const uint16_t v = row[b + i]; const int e = (v >> 7) & 0xff;
+        if ((v & 0x7fff) == 0) { zeros++; continue; }
+        if (rmax - e > 14) er = 1;
+        if (bmax - e > 14) eb = 1;
+        if (bmax - e > 6) eb3 = 1;
+      }
+      nblk++; esc_row += er; esc_blk += eb; esc_blk3 += eb3;
+    }
+  }
+  const double fr = (double)esc_row / nblk, fb = (double)esc_blk / nblk, f3 = (double)esc_blk3 / nblk;
+  fprintf(stderr, "%-22s zeros %.1e | row-base 4b: esc %.4f -> %.2f bits | blk-base 4b: esc %.4f -> %.2f bits | blk-base 3b: esc %.3f -> %.2f bits\n", nm,
+          (double)zeros / (rows * K), fr, 12 * (1 - fr) + 16 * fr + 1.0 / 32, fb, 12.25 * (1 - fb) + 16.25 * fb, f3, 11.25 * (1 - f3) + 16.25 * f3);
+}
+
 int main(int argc, char **argv) {
   if (argc < 4) DIE("usage: ink model.gguf ink.hsaco chat [--temp T] [--min-p P] [--effort E] [--hide-think] [-n N] [-p prompt] [-s system]\n"
                     "       ink model.gguf ink.hsaco <n_gen> tok0 [tok1 ...]");
@@ -722,6 +747,20 @@ int main(int argc, char **argv) {
   }
   fprintf(stderr, "load: %.1f s (%.1f GiB)\n", now() - t0, wbytes / 1073741824.0);
   load_model();
+  if (getenv("INK_EXPSTAT")) {
+    for (int l = 0; l < 24; l += 11) {
+      char nm[32];
+      snprintf(nm, 32, "L%d wq", l); expstat(nm, L[l].wq, INK_QD, INK_D);
+      snprintf(nm, 32, "L%d wgate", l); expstat(nm, L[l].wgate, INK_QD, INK_D);
+      snprintf(nm, 32, "L%d wo", l); expstat(nm, L[l].wo, INK_D, INK_QD);
+      snprintf(nm, 32, "L%d wk", l); expstat(nm, L[l].wk, INK_KVD, INK_D);
+      snprintf(nm, 32, "L%d wv", l); expstat(nm, L[l].wv, INK_KVD, INK_D);
+    }
+    expstat("L22 gate_up (4 exp)", L[22].gu, 4 * 2 * INK_FF, INK_D);
+    expstat("L22 down (4 exp)", L[22].dn, 4 * INK_D, INK_FF);
+    expstat("lm_head (20k rows)", lm_head, 20000, INK_D);
+    return 0;
+  }
   for (uint32_t s = 0; s < INK_NSLOT; s++) {
     kc[s] = dalloc((size_t)INK_MAXCTX * INK_KVD * 2);
     vc[s] = dalloc((size_t)INK_MAXCTX * INK_KVD * 2);
