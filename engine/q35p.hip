@@ -168,11 +168,12 @@ HD_KERNEL HD_BLOCK(256) void g_test(const f16 *A, const i8 *qs, const f16 *sc, f
 #endif
 // ======================================================================== GEMM v2: BM x BN tiles, BK = 64 (two Q8 blocks per step)
 // 8 waves as 2 (M) x 4 (N); wave tile (BM/2) x (BN/4) -> TM x TN WMMA 16x16 tiles.
-template <u32 K, u32 BM, u32 BN, int EPI, u32 BK_ = 64>
+template <u32 K, u32 BM, u32 BN, int EPI, u32 BK_ = 64, u32 WGM = 2, u32 WGN = 4>
 HD_DEV void gemm2(const f16 *HD_RESTRICT A, const i8 *HD_RESTRICT qs, const f16 *HD_RESTRICT sc, void *HD_RESTRICT Yv,
                   u32 M, u32 N) {
   constexpr u32 BK = BK_, LD = BK + 8, NB = K / 32, NK = K / BK;
-  constexpr u32 TM = BM / 32, TN = BN / 64;
+  constexpr u32 TM = BM / WGM / 16, TN = BN / WGN / 16;
+  static_assert(WGM * WGN == 8, "8 waves");
   constexpr u32 EA = BM * BK / 256, EB = BN * BK / 256;     // halves / int8 per thread per step
   constexpr u32 RA = BK / EA, RB = BK / EB;                  // threads per row
   static_assert(K % BK == 0, "K");
@@ -181,7 +182,7 @@ HD_DEV void gemm2(const f16 *HD_RESTRICT A, const i8 *HD_RESTRICT qs, const f16 
   f32 *Y = (f32 *)Yv;
   const u32 t = tid(), w = t / 32, l = lane();
   const u32 m0 = bid() * BM, n0 = bidy() * BN;
-  const u32 wm = w / 4, wn = w % 4;
+  const u32 wm = w / WGN, wn = w % WGN;
 
   const u32 ar = t / RA, ac = (t % RA) * EA;
   const u32 br = t / RB, bc = (t % RB) * EB;
@@ -243,13 +244,13 @@ HD_DEV void gemm2(const f16 *HD_RESTRICT A, const i8 *HD_RESTRICT qs, const f16 
       if (GX != 6 || ks == 0)
 #pragma unroll
       for (u32 i = 0; i < TM; i++) {
-        const f16 *p = As + (wm * (BM / 2) + i * 16 + (l & 15)) * LD + kk;
+        const f16 *p = As + (wm * (BM / WGM) + i * 16 + (l & 15)) * LD + kk;
         a[i] = ldsi8(p);
       }
       if (GX != 6 || ks == 0)
 #pragma unroll
       for (u32 j = 0; j < TN; j++) {
-        const f16 *p = Bs + (wn * (BN / 4) + j * 16 + (l & 15)) * LD + kk;
+        const f16 *p = Bs + (wn * (BN / WGN) + j * 16 + (l & 15)) * LD + kk;
         b[j] = ldsi8(p);
       }
 #pragma unroll
@@ -266,10 +267,10 @@ HD_DEV void gemm2(const f16 *HD_RESTRICT A, const i8 *HD_RESTRICT qs, const f16 
   for (u32 i = 0; i < TM; i++)
 #pragma unroll
     for (u32 j = 0; j < TN; j++) {
-      const u32 n = n0 + wn * (BN / 4) + j * 16 + (l & 15);
+      const u32 n = n0 + wn * (BN / WGN) + j * 16 + (l & 15);
 #pragma unroll
       for (u32 v = 0; v < 8; v++) {
-        const u32 m = m0 + wm * (BM / 2) + i * 16 + 2 * v + (l >> 4);
+        const u32 m = m0 + wm * (BM / WGM) + i * 16 + 2 * v + (l >> 4);
         if constexpr (EPI == EPI_SWIGLU) {
           const f32 up = shfl_xor(acc[i][j][v], 1);
           if ((l & 1) == 0 && m < M && n < N) ((f16 *)Yv)[(u64)m * (N / 2) + n / 2] = (f16)(silu(acc[i][j][v]) * up);
@@ -289,13 +290,22 @@ HD_DEV void gemm2(const f16 *HD_RESTRICT A, const i8 *HD_RESTRICT qs, const f16 
   { gemm2<K, BM, BN, EPI_NONE, 32>(A, qs, sc, Y, M, N); }
 GB3(1024, 64, 128) GB3(1024, 128, 128) GB3(3584, 64, 128) GB3(3584, 128, 128)
 GB2(1024, 64, 64) GB2(1024, 64, 128) GB2(1024, 128, 64) GB2(1024, 128, 128)
-HD_KERNEL HD_BLOCK(256) void p_gdn_in(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<1024, 128, 128, EPI_STORE>(A, qs, sc, Y, M, Q35_GIN); }
+HD_KERNEL HD_BLOCK(256) void p_gdn_in(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<1024, 256, 128, EPI_STORE, 64, 4, 2>(A, qs, sc, Y, M, Q35_GIN); }
 HD_KERNEL HD_BLOCK(256) void p_gdn_in_none(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<1024, 128, 64, EPI_NONE>(A, qs, sc, Y, M, Q35_GIN); }
-HD_KERNEL HD_BLOCK(256) void p_attn_in(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<1024, 128, 128, EPI_STORE>(A, qs, sc, Y, M, Q35_AIN); }
-HD_KERNEL HD_BLOCK(256) void p_gate_up(const f16 *A, const i8 *qs, const f16 *sc, f16 *Y, u32 M) { gemm2<1024, 128, 128, EPI_SWIGLU>(A, qs, sc, Y, M, 2 * Q35_FF); }
-HD_KERNEL HD_BLOCK(256) void p_out(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<2048, 128, 128, EPI_ADD>(A, qs, sc, Y, M, Q35_D); }
-HD_KERNEL HD_BLOCK(256) void p_down(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<3584, 128, 128, EPI_ADD>(A, qs, sc, Y, M, Q35_D); }
+HD_KERNEL HD_BLOCK(256) void p_attn_in(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<1024, 256, 128, EPI_STORE, 64, 4, 2>(A, qs, sc, Y, M, Q35_AIN); }
+HD_KERNEL HD_BLOCK(256) void p_gate_up(const f16 *A, const i8 *qs, const f16 *sc, f16 *Y, u32 M) { gemm2<1024, 256, 128, EPI_SWIGLU, 64, 4, 2>(A, qs, sc, Y, M, 2 * Q35_FF); }
+HD_KERNEL HD_BLOCK(256) void p_out(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<2048, 256, 128, EPI_ADD, 64, 4, 2>(A, qs, sc, Y, M, Q35_D); }
+HD_KERNEL HD_BLOCK(256) void p_down(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<3584, 256, 128, EPI_ADD, 64, 4, 2>(A, qs, sc, Y, M, Q35_D); }
+HD_KERNEL HD_BLOCK(256) void p_gdn_in_s(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<1024, 128, 128, EPI_STORE>(A, qs, sc, Y, M, Q35_GIN); }
+HD_KERNEL HD_BLOCK(256) void p_attn_in_s(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<1024, 128, 128, EPI_STORE>(A, qs, sc, Y, M, Q35_AIN); }
+HD_KERNEL HD_BLOCK(256) void p_gate_up_s(const f16 *A, const i8 *qs, const f16 *sc, f16 *Y, u32 M) { gemm2<1024, 128, 128, EPI_SWIGLU>(A, qs, sc, Y, M, 2 * Q35_FF); }
+HD_KERNEL HD_BLOCK(256) void p_out_s(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<2048, 128, 128, EPI_ADD>(A, qs, sc, Y, M, Q35_D); }
+HD_KERNEL HD_BLOCK(256) void p_down_s(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<3584, 128, 128, EPI_ADD>(A, qs, sc, Y, M, Q35_D); }
 GB2(3584, 64, 64) GB2(3584, 64, 128) GB2(3584, 128, 64) GB2(3584, 128, 128)
+#define GB5(K, BM, BN, WGM, WGN) HD_KERNEL HD_BLOCK(256) void g5_##K##_##BM##_##BN##_##WGM##x##WGN(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M, u32 N) \
+  { gemm2<K, BM, BN, EPI_NONE, 64, WGM, WGN>(A, qs, sc, Y, M, N); }
+#define GB5K(BM, BN, WGM, WGN) GB5(1024, BM, BN, WGM, WGN) GB5(3584, BM, BN, WGM, WGN)
+GB5K(256, 128, 4, 2) GB5K(128, 256, 2, 4) GB5K(128, 128, 2, 4) GB5K(128, 128, 4, 2) GB5K(256, 64, 4, 2) GB5K(256, 64, 8, 1)
 
 
 // ======================================================================== GEMM v3: double-buffered LDS, one barrier per K step,
