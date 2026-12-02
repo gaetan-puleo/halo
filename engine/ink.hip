@@ -1118,7 +1118,14 @@ HD_KERNEL HD_BLOCK(96) void k_fa_b(fab_args a) {
 // window. Every row that matters gets the bit-exact logit; the others are provably below the window.
 // build (once at load): grid ceil(V/8), wave per row. q = round(w / s), s = amax / 127;
 // bd = 1.02 * ||w - q s||_2 + 1e-3 * ||w||_2  (quantization error + float accumulation slack of both dot products)
-HD_KERNEL HD_BLOCK(256) void k_head_q(const bf16 *W, i8 *Q, f32 *sc, f32 *bd, f32 QL) {
+// The int8 copy q is stored as two planes, q = 8 hi + lo: hi on 5 bits (signed), lo on 3 bits (unsigned), 8 weights per
+// 5-byte / 3-byte group. Stage 1 reads only the hi plane (31 % of the BF16 bytes) with q ~ 8 hi + 3.5; stage 2 adds the
+// lo plane for the rows stage 1 could not exclude; the exact pass recomputes what stage 2 could not exclude.
+// (4 bits are not enough: the bound then excludes nothing.)
+// bd1 / bd2 = 1.02 * ||w - approx||_2 + 1e-3 * ||w||_2 for the stage-1 / stage-2 approximation.
+#define HEAD_HB (INK_D / 8 * 5)
+#define HEAD_LB (INK_D / 8 * 3)
+HD_KERNEL HD_BLOCK(256) void k_head_q(const bf16 *W, u8 *H, u8 *Lo, f32 *sc, f32 *bd1, f32 *bd2, f32 QL) {
   const u32 n = bid() * 8 + tid() / 32, l = lane();
   if (n >= INK_V) return;
   const bf16 *row = W + (u64)n * INK_D;
@@ -1126,33 +1133,91 @@ HD_KERNEL HD_BLOCK(256) void k_head_q(const bf16 *W, i8 *Q, f32 *sc, f32 *bd, f3
   for (u32 k = l * 8; k < INK_D; k += 256) for (u32 i = 0; i < 8; i++) am = __builtin_fmaxf(am, __builtin_fabsf(bf(row[k + i])));
   am = wave_max(am);
   const f32 s = am / QL, inv = am > 0 ? QL / am : 0.0f;
-  f32 e2 = 0, w2 = 0;
+  f32 e1 = 0, e2 = 0, w2 = 0;
   for (u32 k = l * 8; k < INK_D; k += 256) {
-    u32 pk[2] = {0, 0};
+    u64 ph = 0; u32 pl = 0;
     for (u32 i = 0; i < 8; i++) {
       const f32 w = bf(row[k + i]);
       f32 qf = __builtin_roundf(w * inv);
       qf = __builtin_fminf(__builtin_fmaxf(qf, -QL), QL);
-      const f32 d = w - qf * s;
-      e2 += d * d; w2 += w * w;
-      pk[i / 4] |= ((u32)(i32)qf & 0xffu) << (8 * (i % 4));
+      const i32 q = (i32)qf, hi = q >> 3, lo = q & 7;
+      const f32 d2 = w - qf * s, d1 = w - ((f32)(8 * hi) + 3.5f) * s;
+      e2 += d2 * d2; e1 += d1 * d1; w2 += w * w;
+      ph |= (u64)((u32)hi & 31u) << (5 * i); pl |= (u32)lo << (3 * i);
     }
-    *(u32x2 *)(Q + (u64)n * INK_D + k) = (u32x2){pk[0], pk[1]};
+    u8 *h = H + (u64)n * HEAD_HB + k / 8 * 5, *lo = Lo + (u64)n * HEAD_LB + k / 8 * 3;
+    *(u32 *)h = (u32)ph; h[4] = (u8)(ph >> 32);
+    *(u16 *)lo = (u16)pl; lo[2] = (u8)(pl >> 16);
   }
-  e2 = wave_sum(e2); w2 = wave_sum(w2);
-  if (l == 0) { sc[n] = s; bd[n] = 1.02f * __builtin_sqrtf(e2) + 1.0e-3f * __builtin_sqrtf(w2); }
+  e1 = wave_sum(e1); e2 = wave_sum(e2); w2 = wave_sum(w2);
+  if (l == 0) {
+    sc[n] = s;
+    bd1[n] = 1.02f * __builtin_sqrtf(e1) + 1.0e-3f * __builtin_sqrtf(w2);
+    bd2[n] = 1.02f * __builtin_sqrtf(e2) + 1.0e-3f * __builtin_sqrtf(w2);
+  }
 }
-// approximate logits: grid ceil(VU/8), wave per row
-HD_KERNEL HD_BLOCK(256) void k_head_s(const i8 *Q, const f32 *sc, const f32 *x, f32 *ap) {
+// 8 signed 5-bit values of a hi group (two overlapping 4-byte loads: bits 0..31 and 24..55)
+struct i8v { i32 v[8]; };
+HD_DEV i8v head_hi(const u8 *g) {
+  const u32 w0 = *(const u32 *)g, w1 = *(const u32 *)(g + 3);
+  i8v r;
+  for (u32 i = 0; i < 6; i++) r.v[i] = (i32)(w0 << (27 - 5 * i)) >> 27;
+  r.v[6] = (i32)(w1 << 21) >> 27; r.v[7] = (i32)(w1 << 16) >> 27;
+  return r;
+}
+// stage 1: ap[n] = 8 s sum_k hi x (the + 3.5 s sum x term is added by the users: thr[2] = 3.5 sum x)
+HD_KERNEL HD_BLOCK(256) void k_head_s1(const u8 *H, const f32 *sc, const f32 *x, f32 *ap) {
   const u32 n = bid() * 8 + tid() / 32, l = lane();
   if (n >= INK_VU) return;
-  const i8 *row = Q + (u64)n * INK_D;
+  const u8 *row = H + (u64)n * HEAD_HB;
   f32 acc = 0;
   for (u32 k = l * 8; k < INK_D; k += 256) {
-    const u32x2 v = *(const u32x2 *)(row + k);
+    const i8v h = head_hi(row + k / 8 * 5);
     const f32x4 x0 = *(const f32x4 *)(x + k), x1 = *(const f32x4 *)(x + k + 4);
-    acc += (f32)(i8)(v.x) * x0.x; acc += (f32)(i8)(v.x >> 8) * x0.y; acc += (f32)(i8)(v.x >> 16) * x0.z; acc += (f32)((i32)v.x >> 24) * x0.w;
-    acc += (f32)(i8)(v.y) * x1.x; acc += (f32)(i8)(v.y >> 8) * x1.y; acc += (f32)(i8)(v.y >> 16) * x1.z; acc += (f32)((i32)v.y >> 24) * x1.w;
+    const f32 xv[8] = { x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w };
+    for (u32 i = 0; i < 8; i++) acc += (f32)h.v[i] * xv[i];
+  }
+  acc = wave_sum(acc);
+  if (l == 0) ap[n] = acc * (8.0f * sc[n]);
+}
+// stage-1 threshold: thr[0] = softcap(max (a1 - B1)) - delta - slack, thr[1] = ||x|| (rounded up), thr[2] = 3.5 sum x
+HD_KERNEL HD_BLOCK(1024) void k_head_t1(const f32 *ap, const f32 *sc, const f32 *bd, const f32 *x, f32 *thr, f32 delta) {
+  HD_SHARED f32 red[32], red2[32];
+  const u32 t = tid(), w = t / 32;
+  f32 ss = 0, sx = 0;
+  for (u32 i = t; i < INK_D; i += 1024) { ss += x[i] * x[i]; sx += x[i]; }
+  ss = wave_sum(ss); sx = wave_sum(sx);
+  if (lane() == 0) { red[w] = ss; red2[w] = sx; }
+  sync();
+  f32 tot = 0, tx = 0;
+  for (u32 i = 0; i < 32; i++) { tot += red[i]; tx += red2[i]; }
+  const f32 xn = __builtin_sqrtf(tot) * 1.001f, sxm = 3.5f * tx;
+  sync();
+  f32 best = -3.0e38f;
+  for (u32 i = t; i < INK_VU; i += 1024) best = __builtin_fmaxf(best, ap[i] + sc[i] * sxm - bd[i] * xn);
+  best = wave_max(best);
+  if (lane() == 0) red[w] = best;
+  sync();
+  if (t == 0) {
+    for (u32 i = 1; i < 32; i++) best = __builtin_fmaxf(best, red[i]);
+    thr[0] = tanh_(best * (1.0f / INK_SOFTCAP)) * INK_SOFTCAP - delta - 2.0e-3f;
+    thr[1] = xn; thr[2] = sxm;
+  }
+}
+// stage 2: rows stage 1 could not exclude get the full int8 approximation, the others -3e38 (never candidates again)
+HD_KERNEL HD_BLOCK(256) void k_head_s2(const u8 *H, const u8 *Lo, const f32 *sc, const f32 *bd1, const f32 *x, const f32 *thr, f32 *ap) {
+  const u32 n = bid() * 8 + tid() / 32, l = lane();
+  if (n >= INK_VU) return;
+  const f32 hi1 = ap[n] + sc[n] * thr[2] + bd1[n] * thr[1];
+  if (!(tanh_(hi1 * (1.0f / INK_SOFTCAP)) * INK_SOFTCAP >= thr[0])) { if (l == 0) ap[n] = -3.0e38f; return; }
+  const u8 *rh = H + (u64)n * HEAD_HB, *rl = Lo + (u64)n * HEAD_LB;
+  f32 acc = 0;
+  for (u32 k = l * 8; k < INK_D; k += 256) {
+    const i8v h = head_hi(rh + k / 8 * 5);
+    const u32 vl = *(const u32 *)(rl + k / 8 * 3);
+    const f32x4 x0 = *(const f32x4 *)(x + k), x1 = *(const f32x4 *)(x + k + 4);
+    const f32 xv[8] = { x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w };
+    for (u32 i = 0; i < 8; i++) acc += (f32)(h.v[i] * 8 + (i32)((vl >> (3 * i)) & 7u)) * xv[i];
   }
   acc = wave_sum(acc);
   if (l == 0) ap[n] = acc * sc[n];
@@ -1244,7 +1309,14 @@ HD_KERNEL HD_BLOCK(256) void k_mv_p12(const u8 *P, const u32 *rb, const u8 *ovf,
 }
 // experts: same mapping and chain as k_mv_bf16x (lane l: weights l + 32 i, ascending). Groups are stored lane-strided:
 // group (j, l) at (j * 32 + l) * 12 holds the weights l + 32 * (8 j + m), m = 0..7 (padded past K).
-struct mvp_args { const u8 *P; const u32 *rb; const u8 *ovf; const u32 *sel; const f32 *x; f32 *out; u32 N, K, xs; };
+// x for k_mv_p12x, lane-contiguous: xp[e][l * (K / 32) + i] = x[e][l + 32 i]; grid ne * K / 256
+HD_KERNEL HD_BLOCK(256) void k_xperm(const f32 *x, f32 *xp, u32 K, u32 n) {
+  const u32 i = bid() * 256 + tid();
+  if (i >= n) return;
+  const u32 e = i / K, k = i % K;
+  xp[e * K + (k % 32) * (K / 32) + k / 32] = x[i];
+}
+struct mvp_args { const u8 *P; const u32 *rb; const u8 *ovf; const u32 *sel; const f32 *xp; f32 *out; u32 N, K, xs; };
 HD_KERNEL HD_BLOCK(256) void k_mv_p12x(mvp_args a) {
   const u32 n = bid() * 8 + tid() / 32, l = lane(), e = bidy();
   if (n >= a.N) return;
@@ -1252,11 +1324,13 @@ HD_KERNEL HD_BLOCK(256) void k_mv_p12x(mvp_args a) {
   const u64 r = (u64)a.sel[e] * a.N + n;
   const u8 *row = a.P + r * (G * 32 * 12);
   const u32 base = a.rb[r];
-  const f32 *x = a.x + (u64)e * a.xs;
+  const f32 *x = a.xp + (u64)e * a.xs + l * per;
   f32 acc = 0;
   for (u32 j = 0; j < G; j++) {
     const g8 g = p12_decode(row + (j * 32 + l) * 12, base, a.ovf);
-    for (u32 m = 0; m < 8; m++) if (8 * j + m < per) acc = __builtin_fmaf(x[l + 32 * (8 * j + m)], __builtin_bit_cast(f32, g.b[m]), acc);
+    const f32x4 x0 = *(const f32x4 *)(x + 8 * j), x1 = *(const f32x4 *)(x + 8 * j + 4);
+    const f32 xv[8] = { x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w };
+    for (u32 m = 0; m < 8; m++) if (8 * j + m < per) acc = __builtin_fmaf(xv[m], __builtin_bit_cast(f32, g.b[m]), acc);
   }
   acc = wave_sum(acc);
   if (l == 0) a.out[(u64)e * a.N + n] = acc;

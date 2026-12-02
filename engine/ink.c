@@ -165,7 +165,7 @@ static void load_model(void) {
 
 // ============================================================ kernels
 static hd_kernel k_embed, k_rmsnorm, k_mix, k_control, k_mv_bf16, k_mv_f32, k_conv, k_prep, k_attn, k_gate, k_add,
-                 k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax, k_ctl_h, k_ctl_o, k_head_q, k_head_s, k_head_t, k_head_x, k_mv_p12, k_mv_p12x,
+                 k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax, k_ctl_h, k_ctl_o, k_head_q, k_head_s1, k_head_t1, k_head_s2, k_head_t, k_head_x, k_mv_p12, k_mv_p12x, k_xperm,
                  k_embed_b, k_rmsnorm_b, k_mix_b, k_control_b, k_gemm_bf16, k_mv_f32_b, k_conv_b, k_prep_b, k_attn_b, k_gate_b,
                  k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b;
 // INK_PROF: per-kernel GPU time (timestamp after every dispatch)
@@ -202,7 +202,7 @@ static float *xcur[INK_NSLOT + 2];   // layer-visit outputs (+ embedding)
 static float *mixb, *inb[3], *nb[3], *Qb, *Kp, *Vp, *Kb, *Vb, *Rb, *Sb, *Gb, *dynk, *dynv, *qo, *table, *ob, *ab, *ffi, *mb, *mn;
 static float *rlog, *ew, *gub, *actb, *dnb, *moe, *msgs, *logits;
 static uint32_t *sel, *tokb, *outtok;
-static int8_t *xq; static float *xd;
+static int8_t *xq; static float *xd, *xpb;
 
 // pack rows x K BF16 into 12-bit groups. strided = 0: groups of 8 contiguous weights (k_mv_p12);
 // strided = 1: group (j, l) = weights l + 32 (8 j + m) (k_mv_p12x).
@@ -381,13 +381,15 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
   GE();
   { struct { const float *l, *b; uint32_t *sel; float *w; } a = { rlog, y->probs_b, sel, ew }; D(&k_router, 1, 1, 256, &a, sizeof a); }
   if (y->exp_bf16) {
-    if (y->pgu.P) { struct { const uint8_t *P; const uint32_t *rb; const uint8_t *ovf; const uint32_t *sel; const float *x; float *out; uint32_t n, k, xs; } a =
-        { y->pgu.P, y->pgu.rb, y->pgu.ovf, sel, mn, gub, 2 * INK_FF, INK_D, 0 }; D(&k_mv_p12x, 2 * INK_FF / 8, INK_TOPK, 256, &a, sizeof a); }
+    if (y->pgu.P) { { struct { const float *x; float *xp; uint32_t k, n; } a = { mn, xpb, INK_D, INK_D }; D(&k_xperm, INK_D / 256, 1, 256, &a, sizeof a); }
+      struct { const uint8_t *P; const uint32_t *rb; const uint8_t *ovf; const uint32_t *sel; const float *x; float *out; uint32_t n, k, xs; } a =
+        { y->pgu.P, y->pgu.rb, y->pgu.ovf, sel, xpb, gub, 2 * INK_FF, INK_D, 0 }; D(&k_mv_p12x, 2 * INK_FF / 8, INK_TOPK, 256, &a, sizeof a); }
     else { struct { const void *w; const uint32_t *sel; const float *x; float *out; uint32_t n, k, xs; } a = { y->gu, sel, mn, gub, 2 * INK_FF, INK_D, 0 };
       D(&k_mv_bf16x, 2 * INK_FF / 8, INK_TOPK, 256, &a, sizeof a); }
     { struct { const float *gu; float *act; } a = { gub, actb }; D(&k_situ, INK_FF / 256 + (INK_FF % 256 != 0), INK_TOPK, 256, &a, sizeof a); }
-    if (y->pdn.P) { struct { const uint8_t *P; const uint32_t *rb; const uint8_t *ovf; const uint32_t *sel; const float *x; float *out; uint32_t n, k, xs; } a =
-        { y->pdn.P, y->pdn.rb, y->pdn.ovf, sel, actb, dnb, INK_D, INK_FF, INK_FF }; D(&k_mv_p12x, INK_D / 8, INK_TOPK, 256, &a, sizeof a); }
+    if (y->pdn.P) { { struct { const float *x; float *xp; uint32_t k, n; } a = { actb, xpb, INK_FF, INK_TOPK * INK_FF }; D(&k_xperm, INK_TOPK * INK_FF / 256, 1, 256, &a, sizeof a); }
+      struct { const uint8_t *P; const uint32_t *rb; const uint8_t *ovf; const uint32_t *sel; const float *x; float *out; uint32_t n, k, xs; } a =
+        { y->pdn.P, y->pdn.rb, y->pdn.ovf, sel, xpb, dnb, INK_D, INK_FF, INK_FF }; D(&k_mv_p12x, INK_D / 8, INK_TOPK, 256, &a, sizeof a); }
     else { struct { const void *w; const uint32_t *sel; const float *x; float *out; uint32_t n, k, xs; } a = { y->dn, sel, actb, dnb, INK_D, INK_FF, INK_FF };
       D(&k_mv_bf16x, INK_D / 8, INK_TOPK, 256, &a, sizeof a); }
   } else {
@@ -417,7 +419,7 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
 
 // lm_head. head_delta < 0: full matvec. Otherwise screened: int8 pass + exact recompute of the rows that can reach
 // softcap(max) - head_delta (0 for greedy, temp * ln(1 / min_p) for min_p sampling). head_flag[r] marks exact rows.
-static float head_delta = 0.0f; static int8_t *head_q; static float *head_sc, *head_bd, *head_ap, *head_thr; static uint8_t *head_flag;
+static float head_delta = 0.0f; static uint8_t *head_h, *head_l; static float *head_sc, *head_bd1, *head_bd, *head_ap, *head_thr, *head_thr1; static uint8_t *head_flag;
 static int head_all;   // 1 when logits[] holds every row (full path)
 static void head_full(void) {
   mv(lm_head, mn, logits, INK_V, INK_D);
@@ -425,7 +427,10 @@ static void head_full(void) {
   head_all = 1;
 }
 static void head_screen(int with_argmax) {
-  { struct { const int8_t *q; const float *sc, *x; float *ap; } a = { head_q, head_sc, mn, head_ap }; D(&k_head_s, (INK_VU + 7) / 8, 1, 256, &a, sizeof a); }
+  { struct { const uint8_t *h; const float *sc, *x; float *ap; } a = { head_h, head_sc, mn, head_ap }; D(&k_head_s1, (INK_VU + 7) / 8, 1, 256, &a, sizeof a); }
+  { struct { const float *ap, *sc, *bd, *x; float *thr; float delta; } a = { head_ap, head_sc, head_bd1, mn, head_thr1, head_delta }; D(&k_head_t1, 1, 1, 1024, &a, sizeof a); }
+  { struct { const uint8_t *h, *l; const float *sc, *bd1, *x, *thr; float *ap; } a = { head_h, head_l, head_sc, head_bd1, mn, head_thr1, head_ap };
+    D(&k_head_s2, (INK_VU + 7) / 8, 1, 256, &a, sizeof a); }
   { struct { const float *ap, *bd, *x; float *thr; float delta; } a = { head_ap, head_bd, mn, head_thr, head_delta }; D(&k_head_t, 1, 1, 1024, &a, sizeof a); }
   { struct { const void *w; const float *x, *ap, *bd, *thr; float *y; uint8_t *flag; } a = { lm_head, mn, head_ap, head_bd, head_thr, logits, head_flag };
     D(&k_head_x, (INK_VU + 7) / 8, 1, 256, &a, sizeof a); }
@@ -847,8 +852,10 @@ int main(int argc, char **argv) {
   gub = dalloc(INK_TOPK * 2 * INK_FF * 4); actb = dalloc(INK_TOPK * INK_FF * 4); dnb = dalloc(INK_TOPK * INK_D * 4); moe = dalloc(INK_D * 4);
   xq = dalloc(INK_TOPK * INK_FF + INK_D); xd = dalloc((INK_TOPK * INK_FF + INK_D) / 32 * 4);
   logits = dalloc((size_t)INK_V * 4);
-  head_q = dalloc((size_t)INK_V * INK_D); head_sc = dalloc((size_t)INK_V * 4); head_bd = dalloc((size_t)INK_V * 4);
-  head_ap = dalloc((size_t)INK_V * 4); head_thr = dalloc(64); head_flag = dalloc(INK_V);
+  head_h = dalloc((size_t)INK_V * INK_D / 8 * 5 + 64); head_l = dalloc((size_t)INK_V * INK_D / 8 * 3 + 64); head_sc = dalloc((size_t)INK_V * 4);
+  head_bd1 = dalloc((size_t)INK_V * 4); head_bd = dalloc((size_t)INK_V * 4);
+  head_ap = dalloc((size_t)INK_V * 4); head_thr = dalloc(64); head_thr1 = dalloc(64); head_flag = dalloc(INK_V);
+  xpb = dalloc((size_t)INK_TOPK * INK_FF * 4 + 4096);
   hd_buf ub; if (hd_alloc(dev, 4096, HD_MEM_UNCACHED, &ub)) DIE("ub"); tokb = ub.ptr; outtok = tokb + 16;
   prefill_alloc();
 
@@ -857,14 +864,14 @@ int main(int argc, char **argv) {
     { &k_embed, "k_embed" }, { &k_rmsnorm, "k_rmsnorm" }, { &k_mix, "k_mix" }, { &k_control, "k_control" }, { &k_mv_bf16, "k_mv_bf16" },
     { &k_mv_f32, "k_mv_f32" }, { &k_conv, "k_conv" }, { &k_prep, "k_prep" }, { &k_attn, "k_attn" }, { &k_gate, "k_gate" }, { &k_add, "k_add" },
     { &k_router, "k_router" }, { &k_q8, "k_q8" }, { &k_mv_nvfp4, "k_mv_nvfp4" }, { &k_mv_bf16x, "k_mv_bf16x" }, { &k_situ, "k_situ" },
-    { &k_combine, "k_combine" }, { &k_argmax, "k_argmax" }, { &k_ctl_h, "k_ctl_h" }, { &k_ctl_o, "k_ctl_o" }, { &k_head_q, "k_head_q" }, { &k_head_s, "k_head_s" }, { &k_head_t, "k_head_t" }, { &k_head_x, "k_head_x" }, { &k_mv_p12, "k_mv_p12" }, { &k_mv_p12x, "k_mv_p12x" },
+    { &k_combine, "k_combine" }, { &k_argmax, "k_argmax" }, { &k_ctl_h, "k_ctl_h" }, { &k_ctl_o, "k_ctl_o" }, { &k_head_q, "k_head_q" }, { &k_head_s1, "k_head_s1" }, { &k_head_t1, "k_head_t1" }, { &k_head_s2, "k_head_s2" }, { &k_xperm, "k_xperm" }, { &k_head_t, "k_head_t" }, { &k_head_x, "k_head_x" }, { &k_mv_p12, "k_mv_p12" }, { &k_mv_p12x, "k_mv_p12x" },
     { &k_embed_b, "k_embed_b" }, { &k_rmsnorm_b, "k_rmsnorm_b" }, { &k_mix_b, "k_mix_b" }, { &k_control_b, "k_control_b" },
     { &k_gemm_bf16, "k_gemm_bf16" }, { &k_mv_f32_b, "k_mv_f32_b" }, { &k_conv_b, "k_conv_b" }, { &k_prep_b, "k_prep_b" },
     { &k_attn_b, "k_attn_b" }, { &k_gate_b, "k_gate_b" }, { &k_router_b, "k_router_b" }, { &k_moe_sort, "k_moe_sort" },
     { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
   if (!getenv("INK_HEAD_FULL")) {   // int8 screening copy of the lm_head
-    struct { const void *w; int8_t *q; float *sc, *bd; float ql; } a = { lm_head, head_q, head_sc, head_bd, getenv("INK_HQ") ? (float)atof(getenv("INK_HQ")) : 127.0f };
+    struct { const void *w; uint8_t *h, *l; float *sc, *bd1, *bd2; float ql; } a = { lm_head, head_h, head_l, head_sc, head_bd1, head_bd, 127.0f };
     D(&k_head_q, (INK_V + 7) / 8, 1, 256, &a, sizeof a); hd_finish(q);
   }
   if (getenv("INK_MARGINS")) head_delta = -1.0f;
@@ -892,6 +899,11 @@ int main(int argc, char **argv) {
       static uint32_t tk[INK_MAXCTX]; for (uint32_t i = 0; i < n; i++) tk[i] = 1000 + (i * 7919) % 150000;
       prefill(tk, n, 0); hd_finish(q); pos = n;
     }
+    if (argc > 6) {   // real context: tokens given on the command line, profile the token after them
+      static uint32_t tk[INK_MAXCTX]; const uint32_t n = (uint32_t)(argc - 5);
+      for (uint32_t i = 0; i < n; i++) tk[i] = (uint32_t)atoi(argv[4 + i]);
+      prefill(tk, n, 0); hd_finish(q); pos = n; outtok[0] = (uint32_t)atoi(argv[argc - 1]);
+    } else
     for (int i = 0; i < 8; i++) { forward(1000 + i, pos++); hd_finish(q); }
     prof_n = 0; hd_timestamp(q, &prof_ts[0]);
     forward(outtok[0], pos++); hd_finish(q);
