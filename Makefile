@@ -46,5 +46,18 @@ $(B)/q35.hsaco: engine/q35.hip engine/q35.h kernels/halo_dev.h | $(B)
 $(B)/q35p.hsaco: engine/q35p.hip engine/q35.h kernels/halo_dev.h | $(B)
 	$(GPUCC) $(GPUFLAGS) $< -o $@
 
+LLAMA_UP ?= $(HOME)/dev/llama_upstream
+$(B)/ref_up: engine/ref.cpp | $(B)
+	g++ -O2 -I$(LLAMA_UP)/include -I$(LLAMA_UP)/ggml/include $< -L$(LLAMA_UP)/build/bin -lllama -Wl,-rpath,$(LLAMA_UP)/build/bin -o $@
+
 $(B)/ref: engine/ref.cpp | $(B)
 	g++ -O2 -I$(LLAMA)/include -I$(LLAMA)/ggml/include $< -L$(LLAMA)/build/bin -lllama -Wl,-rpath,$(LLAMA)/build/bin -o $@
+
+# ---- engine: Inkling-2-Mini (inkling2_loop)
+ink: $(B)/ink $(B)/ink.hsaco $(B)/ref_up
+
+$(B)/ink: engine/ink.c engine/ink.h $(B)/libhalo.a
+	$(CC) $(CFLAGS) -Iengine $< -L$(B) -lhalo -lm -o $@
+
+$(B)/ink.hsaco: engine/ink.hip engine/ink.h kernels/halo_dev.h | $(B)
+	$(GPUCC) $(GPUFLAGS) $< -o $@

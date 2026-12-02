@@ -36,8 +36,15 @@ int main(int argc, char **argv) {
   for (auto t : toks) printf(" %d", t);
   printf("\n");
 
-  llama_batch b = llama_batch_get_one(toks.data(), (int)toks.size());
-  if (llama_decode(ctx, b)) { fprintf(stderr, "decode failed\n"); return 1; }
+  if (getenv("REF_SEQ")) {   // prompt one token at a time (decode kernels only)
+    for (size_t i = 0; i < toks.size(); i++) {
+      llama_batch b1 = llama_batch_get_one(&toks[i], 1);
+      if (llama_decode(ctx, b1)) { fprintf(stderr, "decode failed\n"); return 1; }
+    }
+  } else {
+    llama_batch b = llama_batch_get_one(toks.data(), (int)toks.size());
+    if (llama_decode(ctx, b)) { fprintf(stderr, "decode failed\n"); return 1; }
+  }
   const int nv = llama_vocab_n_tokens(vocab);
   std::vector<llama_token> out;
   const float *last = nullptr;
@@ -47,6 +54,11 @@ int main(int argc, char **argv) {
     last = l;
     llama_token t = (llama_token)(std::max_element(l, l + nv) - l);
     out.push_back(t);
+    if (getenv("REF_MARGINS")) {
+      int b2 = t == 0 ? 1 : 0;
+      for (int j = 0; j < nv; j++) if (j != t && l[j] > l[b2]) b2 = j;
+      fprintf(stderr, "step %d: %d %.4f | %d %.4f | margin %.4f\n", i, t, l[t], b2, l[b2], l[t] - l[b2]);
+    }
     if (i + 1 == n_gen) break;
     llama_batch bb = llama_batch_get_one(&out.back(), 1);
     if (llama_decode(ctx, bb)) { fprintf(stderr, "decode failed\n"); return 1; }
