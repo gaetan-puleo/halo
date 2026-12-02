@@ -1848,6 +1848,9 @@ HD_KERNEL HD_BLOCK(64) void gdn_scan9_b(const f32 *HD_RESTRICT P, const f32 *HD_
 #ifndef FA2_ALWAYS
 #define FA2_ALWAYS 0
 #endif
+#ifndef FA2_RAW
+#define FA2_RAW 1
+#endif
 #ifndef FA2_NOPF
 #define FA2_NOPF 1
 #endif
@@ -1955,10 +1958,12 @@ HD_KERNEL HD_BLOCK(128) void attn_fa2_b(const f32 *HD_RESTRICT Qr, const f32 *HD
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
     __builtin_amdgcn_wave_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
-    const v16h pa = lds16(Ps[w] + (l & 15) * LDP);
+    const i32x8 pa = FA2_RAW ? ldsi8(Ps[w] + (l & 15) * LDP) : i32x8{};
+    const v16h pah = FA2_RAW ? v16h{} : lds16(Ps[w] + (l & 15) * LDP);
 #pragma unroll
     for (u32 dt = 0; dt < 16; dt++) {
-      o[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, lds16(VTs + (dt * 16 + (l & 15)) * LDV), o[dt]);
+      if (FA2_RAW) o[dt] = wmma_ii(pa, ldsi8(VTs + (dt * 16 + (l & 15)) * LDV), o[dt]);
+      else o[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pah, lds16(VTs + (dt * 16 + (l & 15)) * LDV), o[dt]);
       if (dt % FA2_GRP == FA2_GRP - 1) asm volatile("" ::: "memory");
     }
   }
@@ -1995,4 +2000,468 @@ HD_KERNEL HD_BLOCK(256) void wmma_peak(f32 *Y, u32 iters) {
 #pragma unroll
   for (u32 j = 0; j < 8; j++) sum += acc[j][0];
   if (sum == 12345.0f) Y[0] = sum;
+}
+
+#ifndef SX
+#define SX 0
+#endif
+#ifndef SCAN_PF
+#define SCAN_PF 4
+#endif
+// scan10: like scan9 with NW waves per (head, 32 columns); wave w owns rows [R*w, R*w+R).
+HD_KERNEL HD_BLOCK(128) void gdn_scan10_b(const f32 *HD_RESTRICT P, const f32 *HD_RESTRICT EQ, f32 *HD_RESTRICT S,
+                                          f32 *HD_RESTRICT O, const f32 *HD_RESTRICT Y, f32 *HD_RESTRICT conv_s, u32 T) {
+  HD_SHARED f32 part[2][4][2][32];
+  const u32 h = bid(), w = tid() / 32, l = lane(), j = bidy() * 32 + l, r = l & 15, i0 = w * 32;
+  f32 *Sh = S + (u64)h * Q35_GHD * Q35_GHD + (u64)i0 * Q35_GHD + j;
+  f32 st[32];
+#pragma unroll
+  for (u32 i = 0; i < 32; i++) st[i] = Sh[i * Q35_GHD];
+  f32 gam = 1.0f;
+  auto ld = [&](u32 t, f32 *qq, f32 *kk, f32 &v, f32x4 &e) {
+    const f32 *p = P + ((u64)t * Q35_GH + h) * 384;
+#pragma unroll
+    for (u32 c = 0; c < 2; c++) { qq[c] = p[i0 + c * 16 + r]; kk[c] = p[128 + i0 + c * 16 + r]; }
+    v = p[256 + j];
+    e = *(const f32x4 *)(EQ + ((u64)t * Q35_GH + h) * 4);
+  };
+  constexpr u32 PF = SCAN_PF;   // tokens in flight
+  f32 bq[PF][2], bk[PF][2], bv[PF]; f32x4 be[PF];
+#pragma unroll
+  for (u32 u = 0; u < PF; u++) ld(u < T ? u : T - 1, bq[u], bk[u], bv[u], be[u]);
+  for (u32 t0 = 0; t0 < T; t0 += PF)
+#pragma unroll
+  for (u32 u = 0; u < PF; u++) {
+    const u32 t = t0 + u;
+    if (t >= T) break;
+    f32 qq[2], kk[2], v = bv[u]; f32x4 e = be[u];
+    qq[0] = bq[u][0]; qq[1] = bq[u][1]; kk[0] = bk[u][0]; kk[1] = bk[u][1];
+    { const u32 tn = t + PF < T ? t + PF : T - 1; ld(tn, bq[u], bk[u], bv[u], be[u]); }
+    const f32 eg = e.x, beta = e.y, qk = e.z;
+    f32 kv0 = 0, kv1 = 0, a0 = 0, a1 = 0;
+    if (SX != 3) {
+      kv0 += st[0] * bshare<0>(kk[0]); kv1 += st[1] * bshare<1>(kk[0]); a0 += st[0] * bshare<0>(qq[0]); a1 += st[1] * bshare<1>(qq[0]);
+      kv0 += st[2] * bshare<2>(kk[0]); kv1 += st[3] * bshare<3>(kk[0]); a0 += st[2] * bshare<2>(qq[0]); a1 += st[3] * bshare<3>(qq[0]);
+      kv0 += st[4] * bshare<4>(kk[0]); kv1 += st[5] * bshare<5>(kk[0]); a0 += st[4] * bshare<4>(qq[0]); a1 += st[5] * bshare<5>(qq[0]);
+      kv0 += st[6] * bshare<6>(kk[0]); kv1 += st[7] * bshare<7>(kk[0]); a0 += st[6] * bshare<6>(qq[0]); a1 += st[7] * bshare<7>(qq[0]);
+      kv0 += st[8] * bshare<8>(kk[0]); kv1 += st[9] * bshare<9>(kk[0]); a0 += st[8] * bshare<8>(qq[0]); a1 += st[9] * bshare<9>(qq[0]);
+      kv0 += st[10] * bshare<10>(kk[0]); kv1 += st[11] * bshare<11>(kk[0]); a0 += st[10] * bshare<10>(qq[0]); a1 += st[11] * bshare<11>(qq[0]);
+      kv0 += st[12] * bshare<12>(kk[0]); kv1 += st[13] * bshare<13>(kk[0]); a0 += st[12] * bshare<12>(qq[0]); a1 += st[13] * bshare<13>(qq[0]);
+      kv0 += st[14] * bshare<14>(kk[0]); kv1 += st[15] * bshare<15>(kk[0]); a0 += st[14] * bshare<14>(qq[0]); a1 += st[15] * bshare<15>(qq[0]);
+      kv0 += st[16] * bshare<0>(kk[1]); kv1 += st[17] * bshare<1>(kk[1]); a0 += st[16] * bshare<0>(qq[1]); a1 += st[17] * bshare<1>(qq[1]);
+      kv0 += st[18] * bshare<2>(kk[1]); kv1 += st[19] * bshare<3>(kk[1]); a0 += st[18] * bshare<2>(qq[1]); a1 += st[19] * bshare<3>(qq[1]);
+      kv0 += st[20] * bshare<4>(kk[1]); kv1 += st[21] * bshare<5>(kk[1]); a0 += st[20] * bshare<4>(qq[1]); a1 += st[21] * bshare<5>(qq[1]);
+      kv0 += st[22] * bshare<6>(kk[1]); kv1 += st[23] * bshare<7>(kk[1]); a0 += st[22] * bshare<6>(qq[1]); a1 += st[23] * bshare<7>(qq[1]);
+      kv0 += st[24] * bshare<8>(kk[1]); kv1 += st[25] * bshare<9>(kk[1]); a0 += st[24] * bshare<8>(qq[1]); a1 += st[25] * bshare<9>(qq[1]);
+      kv0 += st[26] * bshare<10>(kk[1]); kv1 += st[27] * bshare<11>(kk[1]); a0 += st[26] * bshare<10>(qq[1]); a1 += st[27] * bshare<11>(qq[1]);
+      kv0 += st[28] * bshare<12>(kk[1]); kv1 += st[29] * bshare<13>(kk[1]); a0 += st[28] * bshare<12>(qq[1]); a1 += st[29] * bshare<13>(qq[1]);
+      kv0 += st[30] * bshare<14>(kk[1]); kv1 += st[31] * bshare<15>(kk[1]); a0 += st[30] * bshare<14>(qq[1]); a1 += st[31] * bshare<15>(qq[1]);
+    }
+    const u32 pb = t & 1;
+    part[pb][w][0][l] = kv0 + kv1;
+    part[pb][w][1][l] = a0 + a1;
+    if (SX != 1) sync();
+    f32 skv = part[pb][0][0][l], sa = part[pb][0][1][l];
+#pragma unroll
+    for (u32 ww = 1; ww < 4; ww++) { skv += part[pb][ww][0][l]; sa += part[pb][ww][1][l]; }
+    const f32 kv = skv * gam, a = sa * gam;
+    const f32 delta = (v - eg * kv) * beta;
+    if (SX != 4 && w == 0) O[(u64)t * Q35_GZ + h * Q35_GHD + j] = (eg * a + qk * delta) * 0.08838834764831845f;
+    gam *= eg;
+    const f32 dg = delta / gam;
+#pragma unroll
+    for (u32 c = 0; c < 2; c++) asm volatile("" : "+v"(kk[c]));
+    if (SX != 2) {
+      st[0] += bshare<0>(kk[0]) * dg;
+      st[1] += bshare<1>(kk[0]) * dg;
+      st[2] += bshare<2>(kk[0]) * dg;
+      st[3] += bshare<3>(kk[0]) * dg;
+      st[4] += bshare<4>(kk[0]) * dg;
+      st[5] += bshare<5>(kk[0]) * dg;
+      st[6] += bshare<6>(kk[0]) * dg;
+      st[7] += bshare<7>(kk[0]) * dg;
+      st[8] += bshare<8>(kk[0]) * dg;
+      st[9] += bshare<9>(kk[0]) * dg;
+      st[10] += bshare<10>(kk[0]) * dg;
+      st[11] += bshare<11>(kk[0]) * dg;
+      st[12] += bshare<12>(kk[0]) * dg;
+      st[13] += bshare<13>(kk[0]) * dg;
+      st[14] += bshare<14>(kk[0]) * dg;
+      st[15] += bshare<15>(kk[0]) * dg;
+      st[16] += bshare<0>(kk[1]) * dg;
+      st[17] += bshare<1>(kk[1]) * dg;
+      st[18] += bshare<2>(kk[1]) * dg;
+      st[19] += bshare<3>(kk[1]) * dg;
+      st[20] += bshare<4>(kk[1]) * dg;
+      st[21] += bshare<5>(kk[1]) * dg;
+      st[22] += bshare<6>(kk[1]) * dg;
+      st[23] += bshare<7>(kk[1]) * dg;
+      st[24] += bshare<8>(kk[1]) * dg;
+      st[25] += bshare<9>(kk[1]) * dg;
+      st[26] += bshare<10>(kk[1]) * dg;
+      st[27] += bshare<11>(kk[1]) * dg;
+      st[28] += bshare<12>(kk[1]) * dg;
+      st[29] += bshare<13>(kk[1]) * dg;
+      st[30] += bshare<14>(kk[1]) * dg;
+      st[31] += bshare<15>(kk[1]) * dg;
+    }
+    if ((t & 15) == 15) {
+#pragma unroll
+      for (u32 i = 0; i < 32; i++) st[i] *= gam;
+      gam = 1.0f;
+    }
+  }
+#pragma unroll
+  for (u32 i = 0; i < 32; i++) Sh[i * Q35_GHD] = st[i] * gam;
+  if (bidy() == 0) {
+    for (u32 ee = tid(); ee < 3 * Q35_GHD; ee += 128) {
+      const u32 c = (ee / Q35_GHD) * Q35_GKD + h * Q35_GHD + (ee % Q35_GHD);
+      const f32 o0 = conv_s[c], o1 = conv_s[Q35_GQKV + c], o2 = conv_s[2 * Q35_GQKV + c];
+      auto at = [&](i32 idx) -> f32 { return idx >= 3 ? Y[(u64)(idx - 3) * Q35_GIN + c] : (idx == 0 ? o0 : idx == 1 ? o1 : o2); };
+      const f32 n0 = at((i32)T), n1 = at((i32)T + 1), n2 = at((i32)T + 2);
+      conv_s[c] = n0; conv_s[Q35_GQKV + c] = n1; conv_s[2 * Q35_GQKV + c] = n2;
+    }
+  }
+}
+
+// gdn_scan11_b: NW waves per (head, 32 columns), q/k broadcast fused into v_fmac_f32_dpp row_share (one VALU op per MAC).
+HD_KERNEL HD_BLOCK(64) void gdn_scan11_b(const f32 *HD_RESTRICT P, const f32 *HD_RESTRICT EQ, f32 *HD_RESTRICT S,
+                                  f32 *HD_RESTRICT O, const f32 *HD_RESTRICT Y, f32 *HD_RESTRICT conv_s, u32 T) {
+  HD_SHARED f32 part[2][2][2][32];
+  const u32 h = bid(), w = tid() / 32, l = lane(), j = bidy() * 32 + l, r = l & 15, i0 = w * 64;
+  f32 *Sh = S + (u64)h * Q35_GHD * Q35_GHD + (u64)i0 * Q35_GHD + j;
+  f32 st[64];
+#pragma unroll
+  for (u32 i = 0; i < 64; i++) st[i] = Sh[i * Q35_GHD];
+  f32 gam = 1.0f;
+  auto ld = [&](u32 t, f32 *qq, f32 *kk, f32 &v, f32x4 &e) {
+    const f32 *p = P + ((u64)t * Q35_GH + h) * 384;
+#pragma unroll
+    for (u32 c = 0; c < 4; c++) { qq[c] = p[i0 + c * 16 + r]; kk[c] = p[128 + i0 + c * 16 + r]; }
+    v = p[256 + j];
+    e = *(const f32x4 *)(EQ + ((u64)t * Q35_GH + h) * 4);
+  };
+  f32 qq[4], kk[4], v; f32x4 e;
+  ld(0, qq, kk, v, e);
+  for (u32 t = 0; t < T; t++) {
+    f32 qn[4], kn[4], vn; f32x4 en;
+    ld(t + 1 < T ? t + 1 : t, qn, kn, vn, en);
+    const f32 eg = e.x, beta = e.y, qk = e.z;
+    f32 kv0 = 0, kv1 = 0, a0 = 0, a1 = 0;
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[0])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[1])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[0])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[1]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[2])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[3])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[2])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[3]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[4])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[5])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[4])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[5]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[6])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[7])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[6])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[7]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[8])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[9])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[8])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[9]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[10])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[11])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[10])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[11]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[12])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[13])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[12])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[13]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[14])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[15])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[14])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[15]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[16])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[17])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[16])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[17]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[18])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[19])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[18])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[19]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[20])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[21])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[20])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[21]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[22])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[23])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[22])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[23]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[24])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[25])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[24])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[25]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[26])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[27])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[26])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[27]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[28])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[29])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[28])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[29]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[30])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[31])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[30])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[31]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[2]), "v"(st[32])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[2]), "v"(st[33])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[2]), "v"(st[32])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[2]), "v"(st[33]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[2]), "v"(st[34])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[2]), "v"(st[35])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[2]), "v"(st[34])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[2]), "v"(st[35]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[2]), "v"(st[36])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[2]), "v"(st[37])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[2]), "v"(st[36])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[2]), "v"(st[37]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[2]), "v"(st[38])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[2]), "v"(st[39])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[2]), "v"(st[38])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[2]), "v"(st[39]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[2]), "v"(st[40])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[2]), "v"(st[41])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[2]), "v"(st[40])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[2]), "v"(st[41]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[2]), "v"(st[42])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[2]), "v"(st[43])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[2]), "v"(st[42])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[2]), "v"(st[43]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[2]), "v"(st[44])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[2]), "v"(st[45])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[2]), "v"(st[44])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[2]), "v"(st[45]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[2]), "v"(st[46])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[2]), "v"(st[47])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[2]), "v"(st[46])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[2]), "v"(st[47]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[3]), "v"(st[48])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[3]), "v"(st[49])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[3]), "v"(st[48])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[3]), "v"(st[49]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[3]), "v"(st[50])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[3]), "v"(st[51])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[3]), "v"(st[50])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[3]), "v"(st[51]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[3]), "v"(st[52])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[3]), "v"(st[53])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[3]), "v"(st[52])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[3]), "v"(st[53]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[3]), "v"(st[54])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[3]), "v"(st[55])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[3]), "v"(st[54])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[3]), "v"(st[55]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[3]), "v"(st[56])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[3]), "v"(st[57])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[3]), "v"(st[56])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[3]), "v"(st[57]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[3]), "v"(st[58])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[3]), "v"(st[59])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[3]), "v"(st[58])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[3]), "v"(st[59]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[3]), "v"(st[60])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[3]), "v"(st[61])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[3]), "v"(st[60])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[3]), "v"(st[61]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[3]), "v"(st[62])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[3]), "v"(st[63])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[3]), "v"(st[62])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[3]), "v"(st[63]));
+    const u32 pb = t & 1;
+    part[pb][w][0][l] = kv0 + kv1;
+    part[pb][w][1][l] = a0 + a1;
+    sync();
+    f32 skv = part[pb][0][0][l], sa = part[pb][0][1][l];
+#pragma unroll
+    for (u32 ww = 1; ww < 2; ww++) { skv += part[pb][ww][0][l]; sa += part[pb][ww][1][l]; }
+    const f32 kv = skv * gam, a = sa * gam;
+    const f32 delta = (v - eg * kv) * beta;
+    if (w == 0) O[(u64)t * Q35_GZ + h * Q35_GHD + j] = (eg * a + qk * delta) * 0.08838834764831845f;
+    gam *= eg;
+    const f32 dg = delta / gam;
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(st[0]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(st[1]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(st[2]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(st[3]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(st[4]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(st[5]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(st[6]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(st[7]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(st[8]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(st[9]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(st[10]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(st[11]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(st[12]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(st[13]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(st[14]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(st[15]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(st[16]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(st[17]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(st[18]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(st[19]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(st[20]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(st[21]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(st[22]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(st[23]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(st[24]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(st[25]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(st[26]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(st[27]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(st[28]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(st[29]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(st[30]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(st[31]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(st[32]) : "v"(kk[2]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(st[33]) : "v"(kk[2]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(st[34]) : "v"(kk[2]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(st[35]) : "v"(kk[2]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(st[36]) : "v"(kk[2]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(st[37]) : "v"(kk[2]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(st[38]) : "v"(kk[2]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(st[39]) : "v"(kk[2]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(st[40]) : "v"(kk[2]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(st[41]) : "v"(kk[2]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(st[42]) : "v"(kk[2]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(st[43]) : "v"(kk[2]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(st[44]) : "v"(kk[2]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(st[45]) : "v"(kk[2]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(st[46]) : "v"(kk[2]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(st[47]) : "v"(kk[2]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(st[48]) : "v"(kk[3]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(st[49]) : "v"(kk[3]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(st[50]) : "v"(kk[3]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(st[51]) : "v"(kk[3]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(st[52]) : "v"(kk[3]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(st[53]) : "v"(kk[3]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(st[54]) : "v"(kk[3]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(st[55]) : "v"(kk[3]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(st[56]) : "v"(kk[3]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(st[57]) : "v"(kk[3]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(st[58]) : "v"(kk[3]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(st[59]) : "v"(kk[3]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(st[60]) : "v"(kk[3]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(st[61]) : "v"(kk[3]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(st[62]) : "v"(kk[3]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(st[63]) : "v"(kk[3]), "v"(dg));
+    if ((t & 15) == 15) {
+#pragma unroll
+      for (u32 i = 0; i < 64; i++) st[i] *= gam;
+      gam = 1.0f;
+    }
+#pragma unroll
+    for (u32 c = 0; c < 4; c++) { qq[c] = qn[c]; kk[c] = kn[c]; }
+    v = vn; e = en;
+  }
+#pragma unroll
+  for (u32 i = 0; i < 64; i++) Sh[i * Q35_GHD] = st[i] * gam;
+  if (bidy() == 0) {
+    for (u32 ee = tid(); ee < 3 * Q35_GHD; ee += 64) {
+      const u32 c = (ee / Q35_GHD) * Q35_GKD + h * Q35_GHD + (ee % Q35_GHD);
+      const f32 o0 = conv_s[c], o1 = conv_s[Q35_GQKV + c], o2 = conv_s[2 * Q35_GQKV + c];
+      auto at = [&](i32 idx) -> f32 { return idx >= 3 ? Y[(u64)(idx - 3) * Q35_GIN + c] : (idx == 0 ? o0 : idx == 1 ? o1 : o2); };
+      const f32 n0 = at((i32)T), n1 = at((i32)T + 1), n2 = at((i32)T + 2);
+      conv_s[c] = n0; conv_s[Q35_GQKV + c] = n1; conv_s[2 * Q35_GQKV + c] = n2;
+    }
+  }
+}
+
+// gdn_scan12_b: NW waves per (head, 32 columns), q/k broadcast fused into v_fmac_f32_dpp row_share (one VALU op per MAC).
+HD_KERNEL HD_BLOCK(128) void gdn_scan12_b(const f32 *HD_RESTRICT P, const f32 *HD_RESTRICT EQ, f32 *HD_RESTRICT S,
+                                  f32 *HD_RESTRICT O, const f32 *HD_RESTRICT Y, f32 *HD_RESTRICT conv_s, u32 T) {
+  HD_SHARED f32 part[2][4][2][32];
+  const u32 h = bid(), w = tid() / 32, l = lane(), j = bidy() * 32 + l, r = l & 15, i0 = w * 32;
+  f32 *Sh = S + (u64)h * Q35_GHD * Q35_GHD + (u64)i0 * Q35_GHD + j;
+  f32 st[32];
+#pragma unroll
+  for (u32 i = 0; i < 32; i++) st[i] = Sh[i * Q35_GHD];
+  f32 gam = 1.0f;
+  auto ld = [&](u32 t, f32 *qq, f32 *kk, f32 &v, f32x4 &e) {
+    const f32 *p = P + ((u64)t * Q35_GH + h) * 384;
+#pragma unroll
+    for (u32 c = 0; c < 2; c++) { qq[c] = p[i0 + c * 16 + r]; kk[c] = p[128 + i0 + c * 16 + r]; }
+    v = p[256 + j];
+    e = *(const f32x4 *)(EQ + ((u64)t * Q35_GH + h) * 4);
+  };
+  f32 qq[2], kk[2], v; f32x4 e;
+  ld(0, qq, kk, v, e);
+  for (u32 t = 0; t < T; t++) {
+    f32 qn[2], kn[2], vn; f32x4 en;
+    ld(t + 1 < T ? t + 1 : t, qn, kn, vn, en);
+    const f32 eg = e.x, beta = e.y, qk = e.z;
+    f32 kv0 = 0, kv1 = 0, a0 = 0, a1 = 0;
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[0])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[1])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[0])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[1]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[2])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[3])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[2])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[3]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[4])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[5])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[4])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[5]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[6])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[7])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[6])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[7]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[8])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[9])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[8])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[9]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[10])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[11])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[10])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[11]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[12])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[13])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[12])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[13]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[14])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[15])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[14])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[15]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[16])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[17])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[16])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[17]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[18])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[19])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[18])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[19]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[20])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[21])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[20])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[21]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[22])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[23])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[22])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[23]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[24])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[25])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[24])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[25]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[26])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[27])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[26])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[27]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[28])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[29])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[28])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[29]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[30])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[31])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[30])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[31]));
+    const u32 pb = t & 1;
+    part[pb][w][0][l] = kv0 + kv1;
+    part[pb][w][1][l] = a0 + a1;
+    sync();
+    f32 skv = part[pb][0][0][l], sa = part[pb][0][1][l];
+#pragma unroll
+    for (u32 ww = 1; ww < 4; ww++) { skv += part[pb][ww][0][l]; sa += part[pb][ww][1][l]; }
+    const f32 kv = skv * gam, a = sa * gam;
+    const f32 delta = (v - eg * kv) * beta;
+    if (w == 0) O[(u64)t * Q35_GZ + h * Q35_GHD + j] = (eg * a + qk * delta) * 0.08838834764831845f;
+    gam *= eg;
+    const f32 dg = delta / gam;
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(st[0]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(st[1]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(st[2]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(st[3]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(st[4]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(st[5]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(st[6]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(st[7]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(st[8]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(st[9]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(st[10]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(st[11]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(st[12]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(st[13]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(st[14]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(st[15]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(st[16]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(st[17]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(st[18]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(st[19]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(st[20]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(st[21]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(st[22]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(st[23]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(st[24]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(st[25]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(st[26]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(st[27]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(st[28]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(st[29]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(st[30]) : "v"(kk[1]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(st[31]) : "v"(kk[1]), "v"(dg));
+    if ((t & 15) == 15) {
+#pragma unroll
+      for (u32 i = 0; i < 32; i++) st[i] *= gam;
+      gam = 1.0f;
+    }
+#pragma unroll
+    for (u32 c = 0; c < 2; c++) { qq[c] = qn[c]; kk[c] = kn[c]; }
+    v = vn; e = en;
+  }
+#pragma unroll
+  for (u32 i = 0; i < 32; i++) Sh[i * Q35_GHD] = st[i] * gam;
+  if (bidy() == 0) {
+    for (u32 ee = tid(); ee < 3 * Q35_GHD; ee += 128) {
+      const u32 c = (ee / Q35_GHD) * Q35_GKD + h * Q35_GHD + (ee % Q35_GHD);
+      const f32 o0 = conv_s[c], o1 = conv_s[Q35_GQKV + c], o2 = conv_s[2 * Q35_GQKV + c];
+      auto at = [&](i32 idx) -> f32 { return idx >= 3 ? Y[(u64)(idx - 3) * Q35_GIN + c] : (idx == 0 ? o0 : idx == 1 ? o1 : o2); };
+      const f32 n0 = at((i32)T), n1 = at((i32)T + 1), n2 = at((i32)T + 2);
+      conv_s[c] = n0; conv_s[Q35_GQKV + c] = n1; conv_s[2 * Q35_GQKV + c] = n2;
+    }
+  }
+}
+
+// gdn_scan13_b: NW waves per (head, 32 columns), q/k broadcast fused into v_fmac_f32_dpp row_share (one VALU op per MAC).
+HD_KERNEL HD_BLOCK(256) void gdn_scan13_b(const f32 *HD_RESTRICT P, const f32 *HD_RESTRICT EQ, f32 *HD_RESTRICT S,
+                                  f32 *HD_RESTRICT O, const f32 *HD_RESTRICT Y, f32 *HD_RESTRICT conv_s, u32 T) {
+  HD_SHARED f32 part[2][8][2][32];
+  const u32 h = bid(), w = tid() / 32, l = lane(), j = bidy() * 32 + l, r = l & 15, i0 = w * 16;
+  f32 *Sh = S + (u64)h * Q35_GHD * Q35_GHD + (u64)i0 * Q35_GHD + j;
+  f32 st[16];
+#pragma unroll
+  for (u32 i = 0; i < 16; i++) st[i] = Sh[i * Q35_GHD];
+  f32 gam = 1.0f;
+  auto ld = [&](u32 t, f32 *qq, f32 *kk, f32 &v, f32x4 &e) {
+    const f32 *p = P + ((u64)t * Q35_GH + h) * 384;
+#pragma unroll
+    for (u32 c = 0; c < 1; c++) { qq[c] = p[i0 + c * 16 + r]; kk[c] = p[128 + i0 + c * 16 + r]; }
+    v = p[256 + j];
+    e = *(const f32x4 *)(EQ + ((u64)t * Q35_GH + h) * 4);
+  };
+  f32 qq[1], kk[1], v; f32x4 e;
+  ld(0, qq, kk, v, e);
+  for (u32 t = 0; t < T; t++) {
+    f32 qn[1], kn[1], vn; f32x4 en;
+    ld(t + 1 < T ? t + 1 : t, qn, kn, vn, en);
+    const f32 eg = e.x, beta = e.y, qk = e.z;
+    f32 kv0 = 0, kv1 = 0, a0 = 0, a1 = 0;
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[0])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[1])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[0])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[1]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[2])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[3])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[2])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[3]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[4])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[5])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[4])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[5]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[6])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[7])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[6])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[7]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[8])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[9])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[8])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[9]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[10])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[11])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[10])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[11]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[12])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[13])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[12])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[13]));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[14])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[15])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[14])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[15]));
+    const u32 pb = t & 1;
+    part[pb][w][0][l] = kv0 + kv1;
+    part[pb][w][1][l] = a0 + a1;
+    sync();
+    f32 skv = part[pb][0][0][l], sa = part[pb][0][1][l];
+#pragma unroll
+    for (u32 ww = 1; ww < 8; ww++) { skv += part[pb][ww][0][l]; sa += part[pb][ww][1][l]; }
+    const f32 kv = skv * gam, a = sa * gam;
+    const f32 delta = (v - eg * kv) * beta;
+    if (w == 0) O[(u64)t * Q35_GZ + h * Q35_GHD + j] = (eg * a + qk * delta) * 0.08838834764831845f;
+    gam *= eg;
+    const f32 dg = delta / gam;
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(st[0]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(st[1]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(st[2]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(st[3]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(st[4]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(st[5]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(st[6]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(st[7]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(st[8]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(st[9]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(st[10]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(st[11]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(st[12]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(st[13]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(st[14]) : "v"(kk[0]), "v"(dg));
+      asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(st[15]) : "v"(kk[0]), "v"(dg));
+    if ((t & 15) == 15) {
+#pragma unroll
+      for (u32 i = 0; i < 16; i++) st[i] *= gam;
+      gam = 1.0f;
+    }
+#pragma unroll
+    for (u32 c = 0; c < 1; c++) { qq[c] = qn[c]; kk[c] = kn[c]; }
+    v = vn; e = en;
+  }
+#pragma unroll
+  for (u32 i = 0; i < 16; i++) Sh[i * Q35_GHD] = st[i] * gam;
+  if (bidy() == 0) {
+    for (u32 ee = tid(); ee < 3 * Q35_GHD; ee += 256) {
+      const u32 c = (ee / Q35_GHD) * Q35_GKD + h * Q35_GHD + (ee % Q35_GHD);
+      const f32 o0 = conv_s[c], o1 = conv_s[Q35_GQKV + c], o2 = conv_s[2 * Q35_GQKV + c];
+      auto at = [&](i32 idx) -> f32 { return idx >= 3 ? Y[(u64)(idx - 3) * Q35_GIN + c] : (idx == 0 ? o0 : idx == 1 ? o1 : o2); };
+      const f32 n0 = at((i32)T), n1 = at((i32)T + 1), n2 = at((i32)T + 2);
+      conv_s[c] = n0; conv_s[Q35_GQKV + c] = n1; conv_s[2 * Q35_GQKV + c] = n2;
+    }
+  }
 }
