@@ -1425,3 +1425,61 @@ HD_KERNEL HD_BLOCK(256) void k_gemm_bb(const bf16 *Xb, const bf16 *Wt, f32 *Y, u
       }
     }
 }
+
+// ======================================================================== prefill: split loop controller (per token = grid y)
+HD_KERNEL HD_BLOCK(256) void k_ctl_h_b(const f32 *cur, const f32 *msg, const bf16 *down, f32 *h, u32 ldc, u32 ldm) {
+  cur += (u64)bidy() * ldc; msg += (u64)bidy() * ldm; h += bidy() * INK_RANK;
+  HD_SHARED f32 red[2][8];
+  HD_SHARED f32 g[2 * INK_D];
+  const u32 t = tid(), w = t / 32, l = lane();
+  f32 c[9], m[9];
+  for (u32 i = 0; i < 9; i++) { c[i] = cur[t + i * 256]; m[i] = msg[t + i * 256]; }
+  f32 s1 = c[0] * c[0], s2 = m[0] * m[0];
+  for (u32 i = 1; i < 9; i++) { s1 = __builtin_fmaf(c[i], c[i], s1); s2 = __builtin_fmaf(m[i], m[i], s2); }
+  s1 = wave_sum(s1); s2 = wave_sum(s2);
+  if (l == 0) { red[0][w] = s1; red[1][w] = s2; }
+  sync();
+  f32 sq = __builtin_amdgcn_sqrtf(__builtin_fmaf(sum8f(red[0]), 1.0f / INK_D, INK_EPS));
+  asm("" : "+v"(sq));   // opaque: keep v_sqrt + v_rcp (the reference), do not let it fold into v_rsq
+  const f32 r1 = __builtin_amdgcn_rcpf(sq);
+  const f32 r2 = __builtin_amdgcn_rsqf(__builtin_fmaf(sum8f(red[1]), 1.0f / INK_D, INK_EPS));
+  for (u32 i = 0; i < 9; i++) { g[t + i * 256] = c[i] * r1; g[INK_D + t + i * 256] = m[i] * r2; }
+  sync();
+  const u32 r = bid() * 8 + w;
+  const bf16 *row = down + (u64)r * 2 * INK_D;
+  f32 acc = 0;
+  for (u32 k0 = 0; k0 < 2 * INK_D / 32; k0 += 16) {   // 16 loads issued together, same ascending chain
+    u16 wv[16]; f32 gv[16];
+    for (u32 i = 0; i < 16; i++) { wv[i] = row[l + (k0 + i) * 32]; gv[i] = g[l + (k0 + i) * 32]; }
+    for (u32 i = 0; i < 16; i++) acc = __builtin_fmaf(bf(wv[i]), gv[i], acc);
+  }
+  acc = wave_sum(acc);
+  if (l == 0) h[r] = acc;
+}
+HD_KERNEL HD_BLOCK(256) void k_ctl_o_b(const f32 *cur, const f32 *msg, const bf16 *gain, const bf16 *forget, const f32 *h, f32 *out, u32 ldc, u32 ldm) {
+  cur += (u64)bidy() * ldc; msg += (u64)bidy() * ldm; h += bidy() * INK_RANK; out += (u64)bidy() * INK_D;
+  HD_SHARED f32 hs[INK_RANK];
+  const u32 t = tid(), n = bid() * 256 + t;
+  if (t < INK_RANK) hs[t] = h[t];
+  sync();
+  // gain chain: the order the reference build's reassociation produced (forget chain is plain ascending)
+  static constexpr u8 go[INK_RANK] = { 15, 7, 23, 31, 39, 47, 55, 63, 11, 3, 19, 27, 35, 43, 51, 59, 13, 5, 21, 29, 37, 45, 53, 61,
+    9, 1, 17, 25, 33, 41, 49, 57, 14, 6, 22, 30, 38, 46, 54, 62, 10, 2, 18, 26, 34, 42, 50, 58, 12, 4, 20, 28, 36, 44, 52, 60,
+    8, 0, 16, 24, 32, 40, 48, 56 };
+  u16 gw[INK_RANK], fw[INK_RANK]; f32 hv[INK_RANK];   // whole rows loaded up front (8 x 16-byte loads each)
+  for (u32 i = 0; i < INK_RANK / 8; i++) {
+    const u32x4 gg = *(const u32x4 *)(gain + (u64)n * INK_RANK + i * 8), ff = *(const u32x4 *)(forget + (u64)n * INK_RANK + i * 8);
+    const u32 gs[4] = { gg.x, gg.y, gg.z, gg.w }, fs[4] = { ff.x, ff.y, ff.z, ff.w };
+    for (u32 j = 0; j < 4; j++) { gw[i * 8 + 2 * j] = (u16)gs[j]; gw[i * 8 + 2 * j + 1] = (u16)(gs[j] >> 16);
+                                  fw[i * 8 + 2 * j] = (u16)fs[j]; fw[i * 8 + 2 * j + 1] = (u16)(fs[j] >> 16); }
+  }
+  for (u32 k = 0; k < INK_RANK; k++) hv[k] = hs[k];
+  f32 a = 0, b = 0;
+  for (u32 k = 0; k < INK_RANK; k++) {
+    a = __builtin_fmaf(bf(gw[go[k]]), hv[go[k]], a);
+    b = __builtin_fmaf(bf(fw[k]), hv[k], b);
+  }
+  const f32 ga = tanh_ctl(a), fo = tanh_ctl(b);
+  const f32 c = cur[n], m = msg[n];
+  out[n] = __builtin_fmaf(-c, fo, __builtin_fmaf(ga, m, c));
+}
