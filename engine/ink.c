@@ -163,14 +163,18 @@ static void load_model(void) {
 
 // ============================================================ kernels
 static hd_kernel k_embed, k_rmsnorm, k_mix, k_control, k_mv_bf16, k_mv_f32, k_conv, k_prep, k_attn, k_gate, k_add,
-                 k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax,
+                 k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax, k_ctl_h, k_ctl_o,
                  k_embed_b, k_rmsnorm_b, k_mix_b, k_control_b, k_gemm_bf16, k_mv_f32_b, k_conv_b, k_prep_b, k_attn_b, k_gate_b,
                  k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b;
 // INK_PROF: per-kernel GPU time (timestamp after every dispatch)
 static uint64_t *prof_ts; static const char *prof_nm[65536]; static int prof_n = -1;
+// GB()..GE(): the dispatches in between are independent (no barrier between them, they overlap on the GPU)
+static int grp;
+static void GB(void) { grp = 1; }
+static void GE(void) { grp = 0; hd_barrier(q); }
 static void D(hd_kernel *k, uint32_t gx, uint32_t gy, uint32_t blk, const void *a, uint32_t n) {
   hd_dispatch(q, k, a, n, gx, gy, 1, blk, 1, 1);
-  hd_barrier(q);
+  if (!grp) hd_barrier(q);
   if (prof_n >= 0 && prof_n < 65535) { prof_nm[prof_n] = k->name; hd_timestamp(q, &prof_ts[++prof_n]); }
 }
 static void prof_report(void) {
@@ -211,9 +215,21 @@ static void mix(float *const *blocks, int nb_, const float *cur, const float *qu
   a.s[nb_] = cur; a.query = query; a.out = out; a.ns = (uint32_t)nb_ + 1; a.nq = nq;
   D(&k_mix, 1, 1, 256, &a, sizeof a);
 }
-static void control(const float *cur, const float *msg, const layer *y, int c, float *out) {
-  struct { const float *cur, *msg; const uint16_t *d, *g, *f; float *out; } a = { cur, msg, y->cdown[c], y->cgain[c], y->cforget[c], out };
-  D(&k_control, 1, 1, 256, &a, sizeof a);
+static float *ctlh;
+// n controllers (q/k/v or ffn) at once: h stage (grid 8) then output stage (grid 9)
+static void control(const float *const *cur, const float *msg, const layer *y, int c0, int n, float *const *out) {
+  GB();
+  for (int j = 0; j < n; j++) {
+    struct { const float *cur, *msg; const uint16_t *d; float *h; } a = { cur[j], msg + (c0 + j) * INK_D, y->cdown[c0 + j], ctlh + j * INK_RANK };
+    D(&k_ctl_h, 8, 1, 256, &a, sizeof a);
+  }
+  GE(); GB();
+  for (int j = 0; j < n; j++) {
+    struct { const float *cur, *msg; const uint16_t *g, *f; const float *h; float *out; } a =
+      { cur[j], msg + (c0 + j) * INK_D, y->cgain[c0 + j], y->cforget[c0 + j], ctlh + j * INK_RANK, out[j] };
+    D(&k_ctl_o, INK_D / 256, 1, 256, &a, sizeof a);
+  }
+  GE();
 }
 static void conv(const float *cur, const float *w, const float *dyn, float *st, float *out, uint32_t C, uint32_t nh) {
   struct { const float *cur, *w, *dyn; float *st, *out; uint32_t c, nh; } a = { cur, w, dyn, st, out, C, nh };
@@ -229,14 +245,14 @@ static int dump_on;
 static void dsum(const char *name, uint32_t il, const float *p, uint32_t n) {
   if (!dump_on) return;
   hd_finish(q);
-  double s = 0; for (uint32_t i = 0; i < n; i++) s += p[i];
-  printf("%s-%u | %f\n", name, il, s);
+  double s = 0; uint32_t hh = 2166136261u; for (uint32_t i = 0; i < n; i++) { s += p[i]; uint32_t u; memcpy(&u, &p[i], 4); hh = (hh ^ u) * 16777619u; }
+  printf("%s-%u | %f %08x\n", name, il, s, hh);
 }
 static void dsum16(const char *name, uint32_t il, const _Float16 *p, uint32_t n) {
   if (!dump_on) return;
   hd_finish(q);
-  double s = 0; for (uint32_t i = 0; i < n; i++) s += (double)p[i];
-  printf("%s-%u | %f\n", name, il, s);
+  double s = 0; uint32_t hh = 2166136261u; for (uint32_t i = 0; i < n; i++) { s += (double)p[i]; uint16_t u; memcpy(&u, &p[i], 2); hh = (hh ^ u) * 16777619u; }
+  printf("%s-%u | %f %08x\n", name, il, s, hh);
 }
 
 // ============================================================ one layer visit (single token)
@@ -251,12 +267,16 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
     mix(bl->b, bl->n, cur, y->attn_res_q, swa ? 1 : 3, mixb);
     for (int j = 0; j < 3; j++) in[j] = mixb + (swa ? 0 : j) * INK_D;
   }
-  if (msg) for (int j = 0; j < 3; j++) { control(in[j], msg + j * INK_D, y, j, inb[j]); in[j] = inb[j]; }
+  GE();   // closes the group opened by forward() around the loop message mix
+  if (msg) { dsum("msg", slot, msg, 4 * INK_D); control(in, msg, y, 0, 3, inb); for (int j = 0; j < 3; j++) { in[j] = inb[j]; dsum("ctl", slot, inb[j], INK_D); } }
+  GB();
   if (swa && msg) { for (int j = 0; j < 3; j++) { rms(in[j], y->attn_norm, nb[j]); in[j] = nb[j]; } }
   else if (swa) { rms(in[0], y->attn_norm, nb[0]); in[0] = in[1] = in[2] = nb[0]; }
   else { rms(in[0], y->q_norm, nb[0]); rms(in[1], y->k_norm, nb[1]); rms(in[2], y->v_norm, nb[2]); in[0] = nb[0]; in[1] = nb[1]; in[2] = nb[2]; }
+  GE();
 
   dsum("norm", slot, in[0], INK_D);
+  GB();
   mv(y->wq, in[0], Qb, INK_QD, INK_D);
   mv(y->wk, in[1], Kp, INK_KVD, INK_D);
   mv(y->wv, in[2], Vp, INK_KVD, INK_D);
@@ -264,14 +284,21 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
   mv(y->wsink, in[0], Sb, INK_NH, INK_D);
   mv(y->wgate, in[0], Gb, INK_QD, INK_D);
   if (!swa) { mv(y->kconvp, in[1], dynk, INK_NCONV * INK_NKV, INK_D); mv(y->vconvp, in[2], dynv, INK_NCONV * INK_NKV, INK_D); }
+  GE(); GB();
   conv(Kp, y->kconv, swa ? NULL : dynk, cs[slot] + INK_CS_K * 3, Kb, INK_KVD, INK_NKV);
   conv(Vp, y->vconv, swa ? NULL : dynv, cs[slot] + INK_CS_V * 3, Vb, INK_KVD, INK_NKV);
+  GE();
   {
     struct { const float *Q, *K, *V, *R, *sink, *qclip, *relclip, *relbias; float *qo, *table; _Float16 *kc, *vc; uint32_t pos, full; } a =
       { Qb, Kb, Vb, Rb, Sb, y->qclip, y->relclip, y->relbias, qo, table, kc[slot], vc[slot], pos, (uint32_t)!swa };
     D(&k_prep, INK_NH, 1, 128, &a, sizeof a);
   }
   dsum("Qcur", slot, qo, INK_QD); dsum16("Kcur", slot, kc[slot] + (size_t)pos * INK_KVD, INK_KVD); dsum16("Vcur", slot, vc[slot] + (size_t)pos * INK_KVD, INK_KVD);
+  if (dump_on && getenv("INK_DUMPKV")) for (uint32_t c0 = 0; c0 <= pos; c0 += 256) {   // cache hashes per 256 positions
+    const uint32_t nn = (pos + 1 - c0 < 256 ? pos + 1 - c0 : 256) * INK_KVD; char nm[32];
+    snprintf(nm, sizeof nm, "K@%u", c0); dsum16(nm, slot, kc[slot] + (size_t)c0 * INK_KVD, nn);
+    snprintf(nm, sizeof nm, "V@%u", c0); dsum16(nm, slot, vc[slot] + (size_t)c0 * INK_KVD, nn);
+  }
   dsum("Rcur(raw)", slot, Rb, INK_NREL * INK_NH); dsum("table", slot, table, INK_NH * (INK_EXT + 1));
   {
     struct { const float *q, *table; const _Float16 *kc, *vc; float *out; uint32_t pos, swa; } a = { qo, table, kc[slot], vc[slot], ob, pos, (uint32_t)swa };
@@ -289,12 +316,15 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
 
   mix(bl->b, bl->n, ffn_inp, y->ffn_res_q, 1, mb);
   const float *m = mb;
-  if (msg) { control(mb, msg + 3 * INK_D, y, 3, inb[0]); m = inb[0]; }
+  if (msg) { const float *ci[1] = { mb }; control(ci, msg, y, 3, 1, inb); m = inb[0]; }
   rms(m, y->ffn_norm, mn);
   dsum("ffn_inp", slot, ffn_inp, INK_D); dsum("ffn_norm", slot, mn, INK_D);
 
   // MoE
+  GB();
   { struct { const float *w, *x; float *y; uint32_t n, k; } a = { y->gate_inp, mn, rlog, INK_NE, INK_D }; D(&k_mv_f32, INK_NE / 8, 1, 256, &a, sizeof a); }
+  if (!y->exp_bf16) { struct { const float *x; int8_t *q; float *d; uint32_t n; } a = { mn, xq, xd, INK_D }; D(&k_q8, INK_D / 256, 1, 256, &a, sizeof a); }
+  GE();
   { struct { const float *l, *b; uint32_t *sel; float *w; } a = { rlog, y->probs_b, sel, ew }; D(&k_router, 1, 1, 256, &a, sizeof a); }
   if (y->exp_bf16) {
     { struct { const void *w; const uint32_t *sel; const float *x; float *out; uint32_t n, k, xs; } a = { y->gu, sel, mn, gub, 2 * INK_FF, INK_D, 0 };
@@ -303,7 +333,6 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
     { struct { const void *w; const uint32_t *sel; const float *x; float *out; uint32_t n, k, xs; } a = { y->dn, sel, actb, dnb, INK_D, INK_FF, INK_FF };
       D(&k_mv_bf16x, INK_D / 8, INK_TOPK, 256, &a, sizeof a); }
   } else {
-    { struct { const float *x; int8_t *q; float *d; uint32_t n; } a = { mn, xq, xd, INK_D }; D(&k_q8, INK_D / 256, 1, 256, &a, sizeof a); }
     { struct { const void *w; const uint32_t *sel; const float *s; const int8_t *xq; const float *xd; float *out; uint32_t n, k, xs; } a =
         { y->gu, sel, y->gu_s, xq, xd, gub, 2 * INK_FF, INK_D, 0 };
       D(&k_mv_nvfp4, 2 * INK_FF / 8, INK_TOPK, 256, &a, sizeof a); }
@@ -345,6 +374,7 @@ static void forward(uint32_t tok, uint32_t pos) {
     for (uint32_t ip = INK_LS; ip < INK_LE; ip++) {
       const uint32_t slot = pass == 0 ? ip : INK_NPHYS + (pass - 1) * INK_NCORE + (ip - INK_LS);
       if (pass == 0) { cur = visit(ip, slot, ip, cur, &bl, NULL, xcur[v], pos); v++; continue; }
+      GB();
       mix(bank.b, bank.n, bank_out, L[ip].msg_q, 4, msgs);
       cur = visit(ip, slot, ip, cur, &bl, msgs, xcur[v], pos); v++;
     }
@@ -660,7 +690,7 @@ int main(int argc, char **argv) {
     cs[s] = dalloc((size_t)INK_CS_N * 3 * 4);
   }
   for (int i = 0; i < INK_NSLOT + 2; i++) xcur[i] = dalloc(INK_D * 4);
-  mixb = dalloc(4 * INK_D * 4); msgs = dalloc(4 * INK_D * 4);
+  mixb = dalloc(4 * INK_D * 4); msgs = dalloc(4 * INK_D * 4); ctlh = dalloc(3 * INK_RANK * 4);
   for (int j = 0; j < 3; j++) { inb[j] = dalloc(INK_D * 4); nb[j] = dalloc(INK_D * 4); }
   Qb = dalloc(INK_QD * 4); Kp = dalloc(INK_KVD * 4); Vp = dalloc(INK_KVD * 4); Kb = dalloc(INK_KVD * 4); Vb = dalloc(INK_KVD * 4);
   Rb = dalloc(INK_NREL * INK_NH * 4); Sb = dalloc(INK_NH * 4); Gb = dalloc(INK_QD * 4); dynk = dalloc(32 * 4); dynv = dalloc(32 * 4);
@@ -678,7 +708,7 @@ int main(int argc, char **argv) {
     { &k_embed, "k_embed" }, { &k_rmsnorm, "k_rmsnorm" }, { &k_mix, "k_mix" }, { &k_control, "k_control" }, { &k_mv_bf16, "k_mv_bf16" },
     { &k_mv_f32, "k_mv_f32" }, { &k_conv, "k_conv" }, { &k_prep, "k_prep" }, { &k_attn, "k_attn" }, { &k_gate, "k_gate" }, { &k_add, "k_add" },
     { &k_router, "k_router" }, { &k_q8, "k_q8" }, { &k_mv_nvfp4, "k_mv_nvfp4" }, { &k_mv_bf16x, "k_mv_bf16x" }, { &k_situ, "k_situ" },
-    { &k_combine, "k_combine" }, { &k_argmax, "k_argmax" },
+    { &k_combine, "k_combine" }, { &k_argmax, "k_argmax" }, { &k_ctl_h, "k_ctl_h" }, { &k_ctl_o, "k_ctl_o" },
     { &k_embed_b, "k_embed_b" }, { &k_rmsnorm_b, "k_rmsnorm_b" }, { &k_mix_b, "k_mix_b" }, { &k_control_b, "k_control_b" },
     { &k_gemm_bf16, "k_gemm_bf16" }, { &k_mv_f32_b, "k_mv_f32_b" }, { &k_conv_b, "k_conv_b" }, { &k_prep_b, "k_prep_b" },
     { &k_attn_b, "k_attn_b" }, { &k_gate_b, "k_gate_b" }, { &k_router_b, "k_router_b" }, { &k_moe_sort, "k_moe_sort" },
@@ -725,13 +755,17 @@ int main(int argc, char **argv) {
   dump_on = getenv("INK_DUMP") != NULL;
   double tp = now();
   if (getenv("INK_SEQ") || dump_on) {
-    for (int i = 0; i < np; i++) { forward((uint32_t)atoi(argv[4 + i]), pos++); hd_finish(q); dump_on = 0; }
+    const int dump_at = dump_on && getenv("INK_DUMPAT") ? atoi(getenv("INK_DUMPAT")) : 0, dump_req = dump_on;   // INK_DUMPAT=k: dump prompt token k
+    for (int i = 0; i < np; i++) { dump_on = dump_req && i == dump_at; forward((uint32_t)atoi(argv[4 + i]), pos++); hd_finish(q); }
+    dump_on = 0;
   } else {
     static uint32_t P[INK_MAXCTX];
     for (int i = 0; i < np; i++) P[i] = (uint32_t)atoi(argv[4 + i]);
     if (np > 1) prefill(P, np - 1, 0);
     pos = np - 1;
+    dump_on = getenv("INK_DUMPLAST") != NULL;   // dump the last prompt token after a batched prefill
     forward(P[np - 1], pos++); hd_finish(q);
+    dump_on = 0;
   }
   const double t_prompt = now() - tp;
   printf("tokens:");

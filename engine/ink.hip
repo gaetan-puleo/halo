@@ -64,43 +64,61 @@ HD_KERNEL HD_BLOCK(256) void k_rmsnorm(const f32 *x, const f32 *w, f32 *y) {
   for (u32 i = 0; i < 9; i++) y[t + i * 256] = (v[i] * sc) * w[t + i * 256];
 }
 
+// sum of the 8 per-wave partials in the association the reference build used (high to low)
+HD_DEV f32 sum8r(const f32 *r) {
+#pragma clang fp reassociate(off)
+  return ((((((r[7] + r[6]) + r[5]) + r[4]) + r[3]) + r[2]) + r[1]) + r[0];
+}
 // ---------------------------------------------------------------- depth mix
 // states (ns <= 7) in order [b_{n-1}, ..., b_0, cur]; queries [nq][D]; out [nq][D]
 struct mix_args { const f32 *s[7]; const f32 *query; f32 *out; u32 ns, nq; };
 HD_KERNEL HD_BLOCK(256) void k_mix(mix_args a) {
-  HD_SHARED f32 red[8];
-  HD_SHARED f32 sc[7];
+  // same accumulation order as the serial version (thread 9 elems -> wave tree -> 8 waves), all reductions at once
+  HD_SHARED f32 red[28][8];
   HD_SHARED f32 p[4][7];
-  const u32 t = tid();
-  for (u32 s = 0; s < a.ns; s++) {
-    f32 ss = 0;
-    for (u32 i = 0; i < 9; i++) { const f32 v = a.s[s][t + i * 256]; ss += v * v; }
-    const f32 tot = block_sum256(ss, red);
-    if (t == 0) sc[s] = 1.0f / __builtin_sqrtf(tot / INK_D + INK_EPS);
+  const u32 t = tid(), w = t / 32, l = lane();
+  for (u32 s = 0; s < 7; s++) if (s < a.ns) {
+    const f32 v0 = a.s[s][t];
+    f32 ss = v0 * v0;
+    for (u32 i = 1; i < 9; i++) { const f32 v = a.s[s][t + i * 256]; ss = __builtin_fmaf(v, v, ss); }
+    ss = wave_sum(ss);
+    if (l == 0) red[s][w] = ss;
   }
   sync();
-  for (u32 q = 0; q < a.nq; q++)
-    for (u32 s = 0; s < a.ns; s++) {
-      f32 d = 0;
-      for (u32 i = 0; i < 9; i++) d += (a.s[s][t + i * 256] * sc[s]) * a.query[q * INK_D + t + i * 256];
-      const f32 tot = block_sum256(d, red);
-      if (t == 0) p[q][s] = tot;
+  f32 sc[7];
+  for (u32 s = 0; s < 7; s++) {
+    const f32 tot = sum8r(red[s]);
+    sc[s] = 1.0f / __builtin_sqrtf(tot / INK_D + INK_EPS);
+  }
+  sync();
+  for (u32 q = 0; q < 4; q++) if (q < a.nq)
+    for (u32 s = 0; s < 7; s++) if (s < a.ns) {
+      // explicit fma chain: element 0 rounded, then one fma per element (what the reference build did)
+      f32 d = (a.s[s][t] * sc[s]) * a.query[q * INK_D + t];
+      for (u32 i = 1; i < 9; i++) d = __builtin_fmaf(a.s[s][t + i * 256] * sc[s], a.query[q * INK_D + t + i * 256], d);
+      d = wave_sum(d);
+      if (l == 0) red[q * 7 + s][w] = d;
     }
   sync();
   if (t < a.nq) {
     const f32 scale = 1.0f / __builtin_sqrtf((f32)INK_D);
+    f32 pv[7];
     f32 m = -3.0e38f;
-    for (u32 s = 0; s < a.ns; s++) m = __builtin_fmaxf(m, p[t][s] * scale);
+    for (u32 s = 0; s < 7; s++) if (s < a.ns) {
+      const f32 tot = sum8r(red[t * 7 + s]);
+      pv[s] = tot;
+      m = __builtin_fmaxf(m, tot * scale);
+    }
     f32 sum = 0;
-    for (u32 s = 0; s < a.ns; s++) { const f32 e = exp_(p[t][s] * scale - m); p[t][s] = e; sum += e; }
+    for (u32 s = 0; s < 7; s++) if (s < a.ns) { const f32 e = exp_(pv[s] * scale - m); pv[s] = e; sum += e; }
     const f32 inv = 1.0f / sum;
-    for (u32 s = 0; s < a.ns; s++) p[t][s] *= inv;
+    for (u32 s = 0; s < 7; s++) if (s < a.ns) p[t][s] = pv[s] * inv;
   }
   sync();
-  for (u32 q = 0; q < a.nq; q++)
+  for (u32 q = 0; q < 4; q++) if (q < a.nq)
     for (u32 i = 0; i < 9; i++) {
-      f32 o = 0;
-      for (u32 s = 0; s < a.ns; s++) o += p[q][s] * (a.s[s][t + i * 256] * sc[s]);
+      f32 o = (sc[0] * p[q][0]) * a.s[0][t + i * 256];   // association of the reference build
+      for (u32 s = 1; s < 7; s++) if (s < a.ns) o = __builtin_fmaf(sc[s] * p[q][s], a.s[s][t + i * 256], o);
       a.out[q * INK_D + t + i * 256] = o;
     }
 }
@@ -133,6 +151,68 @@ HD_KERNEL HD_BLOCK(256) void k_control(const f32 *cur, const f32 *msg, const bf1
     const f32 ga = tanh_(a), fo = tanh_(b);
     out[n] = (c[i] - fo * c[i]) + ga * m[i];
   }
+}
+
+// split controller: k_ctl_h (grid 8, one down row per wave) then k_ctl_o (grid 9, one output per thread).
+// Every float op is explicit (fma chains, rcp/rsq/sqrt, summation order) and reproduces bit for bit what the
+// single-workgroup k_control compiled to, so the split does not move a single ulp.
+HD_DEV f32 sum8f(const f32 *r) {
+#pragma clang fp reassociate(off)
+  return ((((((r[0] + r[1]) + r[2]) + r[3]) + r[4]) + r[5]) + r[6]) + r[7];
+}
+HD_DEV f32 tanh_ctl(f32 x) {
+  const f32 ax = __builtin_fabsf(x);
+  if (ax < 0.0625f) {
+    const f32 x2 = x * x;
+    f32 p = __builtin_fmaf(-17.0f / 315.0f, x2, 2.0f / 15.0f);
+    p = __builtin_fmaf(p, x2, -1.0f / 3.0f);
+    return __builtin_fmaf(p * x2, x, x);
+  }
+  const f32 t = exp_(ax * -2.0f);
+  const f32 r = __builtin_fmaf(t, __builtin_amdgcn_rcpf(-1.0f - t), __builtin_amdgcn_rcpf(1.0f + t));
+  return x < 0 ? -r : r;
+}
+HD_KERNEL HD_BLOCK(256) void k_ctl_h(const f32 *cur, const f32 *msg, const bf16 *down, f32 *h) {
+  HD_SHARED f32 red[2][8];
+  HD_SHARED f32 g[2 * INK_D];
+  const u32 t = tid(), w = t / 32, l = lane();
+  f32 c[9], m[9];
+  for (u32 i = 0; i < 9; i++) { c[i] = cur[t + i * 256]; m[i] = msg[t + i * 256]; }
+  f32 s1 = c[0] * c[0], s2 = m[0] * m[0];
+  for (u32 i = 1; i < 9; i++) { s1 = __builtin_fmaf(c[i], c[i], s1); s2 = __builtin_fmaf(m[i], m[i], s2); }
+  s1 = wave_sum(s1); s2 = wave_sum(s2);
+  if (l == 0) { red[0][w] = s1; red[1][w] = s2; }
+  sync();
+  f32 sq = __builtin_amdgcn_sqrtf(__builtin_fmaf(sum8f(red[0]), 1.0f / INK_D, INK_EPS));
+  asm("" : "+v"(sq));   // opaque: keep v_sqrt + v_rcp (the reference), do not let it fold into v_rsq
+  const f32 r1 = __builtin_amdgcn_rcpf(sq);
+  const f32 r2 = __builtin_amdgcn_rsqf(__builtin_fmaf(sum8f(red[1]), 1.0f / INK_D, INK_EPS));
+  for (u32 i = 0; i < 9; i++) { g[t + i * 256] = c[i] * r1; g[INK_D + t + i * 256] = m[i] * r2; }
+  sync();
+  const u32 r = bid() * 8 + w;
+  const bf16 *row = down + (u64)r * 2 * INK_D;
+  f32 acc = 0;
+  for (u32 k = l; k < 2 * INK_D; k += 32) acc = __builtin_fmaf(bf(row[k]), g[k], acc);
+  acc = wave_sum(acc);
+  if (l == 0) h[r] = acc;
+}
+HD_KERNEL HD_BLOCK(256) void k_ctl_o(const f32 *cur, const f32 *msg, const bf16 *gain, const bf16 *forget, const f32 *h, f32 *out) {
+  HD_SHARED f32 hs[INK_RANK];
+  const u32 t = tid(), n = bid() * 256 + t;
+  if (t < INK_RANK) hs[t] = h[t];
+  sync();
+  // gain chain: the order the reference build's reassociation produced (forget chain is plain ascending)
+  static constexpr u8 go[INK_RANK] = { 15, 7, 23, 31, 39, 47, 55, 63, 11, 3, 19, 27, 35, 43, 51, 59, 13, 5, 21, 29, 37, 45, 53, 61,
+    9, 1, 17, 25, 33, 41, 49, 57, 14, 6, 22, 30, 38, 46, 54, 62, 10, 2, 18, 26, 34, 42, 50, 58, 12, 4, 20, 28, 36, 44, 52, 60,
+    8, 0, 16, 24, 32, 40, 48, 56 };
+  f32 a = 0, b = 0;
+  for (u32 k = 0; k < INK_RANK; k++) {
+    a = __builtin_fmaf(bf(gain[(u64)n * INK_RANK + go[k]]), hs[go[k]], a);
+    b = __builtin_fmaf(bf(forget[(u64)n * INK_RANK + k]), hs[k], b);
+  }
+  const f32 ga = tanh_ctl(a), fo = tanh_ctl(b);
+  const f32 c = cur[n], m = msg[n];
+  out[n] = __builtin_fmaf(-c, fo, __builtin_fmaf(ga, m, c));
 }
 
 // ---------------------------------------------------------------- BF16 matvec: y[n] = sum_k W[n][k] x[k]; grid ceil(N/8), wave per row
@@ -836,6 +916,7 @@ HD_DEV void moe_mm(const moemm_args &a) {
   const u32 xi = arow == 0xffffffffu ? 0 : (a.per_tok ? arow / INK_TOPK : arow);
   for (u32 k0 = 0; k0 < a.K; k0 += BK) {
     u32 ap[8], bp[16];
+    f32 xsv = 0.0f;
     if constexpr (NV) {
       const i8 *xq = (const i8 *)a.x + (u64)xi * a.K + k0 + ac;
       const i32x4_ v = arow == 0xffffffffu ? (i32x4_){0, 0, 0, 0} : *(const i32x4_ *)xq;
@@ -866,9 +947,9 @@ HD_DEV void moe_mm(const moemm_args &a) {
           bp[sb * 8 + c * 2 + 1] = __builtin_bit_cast(u32, __builtin_bit_cast(f16x2, p23) * s2);
         }
       }
-      if (t < BM * 2) {
-        const u32 r = t / 2, rr = rows[r];
-        Xs[r][t % 2] = rr == 0xffffffffu ? 0.0f : a.xd[(u64)(a.per_tok ? rr / INK_TOPK : rr) * (a.K / 32) + k0 / 32 + t % 2];
+      if (t < BM * 2) {   // staged in a register: Xs is still being read by slower waves until the barrier below
+        const u32 rr = rows[t / 2];
+        xsv = rr == 0xffffffffu ? 0.0f : a.xd[(u64)(a.per_tok ? rr / INK_TOPK : rr) * (a.K / 32) + k0 / 32 + t % 2];
       }
     } else {
       const f32 *xr = (const f32 *)a.x + (u64)xi * a.K + k0 + ac;
@@ -885,6 +966,7 @@ HD_DEV void moe_mm(const moemm_args &a) {
       }
     }
     sync();
+    if (NV && t < BM * 2) Xs[t / 2][t % 2] = xsv;
     *(u32x4 *)(As + ar * LD + ac) = (u32x4){ap[0], ap[1], ap[2], ap[3]};
     *(u32x4 *)(As + ar * LD + ac + 8) = (u32x4){ap[4], ap[5], ap[6], ap[7]};
     for (u32 b = 0; b < 4; b++) *(u32x4 *)(Bs + br * LD + bc + b * 8) = (u32x4){bp[b * 4], bp[b * 4 + 1], bp[b * 4 + 2], bp[b * 4 + 3]};
