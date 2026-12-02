@@ -162,10 +162,28 @@ static void load_model(void) {
 
 // ============================================================ kernels
 static hd_kernel k_embed, k_rmsnorm, k_mix, k_control, k_mv_bf16, k_mv_f32, k_conv, k_prep, k_attn, k_gate, k_add,
-                 k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax;
+                 k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax,
+                 k_embed_b, k_rmsnorm_b, k_mix_b, k_control_b, k_gemm_bf16, k_mv_f32_b, k_conv_b, k_prep_b, k_attn_b, k_gate_b,
+                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf;
+// INK_PROF: per-kernel GPU time (timestamp after every dispatch)
+static uint64_t *prof_ts; static const char *prof_nm[65536]; static int prof_n = -1;
 static void D(hd_kernel *k, uint32_t gx, uint32_t gy, uint32_t blk, const void *a, uint32_t n) {
   hd_dispatch(q, k, a, n, gx, gy, 1, blk, 1, 1);
   hd_barrier(q);
+  if (prof_n >= 0 && prof_n < 65535) { prof_nm[prof_n] = k->name; hd_timestamp(q, &prof_ts[++prof_n]); }
+}
+static void prof_report(void) {
+  const char *nm[64]; double tt[64]; int cnt[64], nn = 0; double tot = 0;
+  for (int i = 0; i < prof_n; i++) {
+    const double us = (prof_ts[i + 1] - prof_ts[i]) / hd_gpu_ticks_per_us();
+    int j; for (j = 0; j < nn; j++) if (!strcmp(nm[j], prof_nm[i])) break;
+    if (j == nn) { nm[nn] = prof_nm[i]; tt[nn] = 0; cnt[nn] = 0; nn++; }
+    tt[j] += us; cnt[j]++; tot += us;
+  }
+  for (int a = 0; a < nn; a++) for (int b = a + 1; b < nn; b++) if (tt[b] > tt[a]) {
+    double x = tt[a]; tt[a] = tt[b]; tt[b] = x; int c = cnt[a]; cnt[a] = cnt[b]; cnt[b] = c; const char *s2 = nm[a]; nm[a] = nm[b]; nm[b] = s2; }
+  for (int a = 0; a < nn; a++) fprintf(stderr, "  %-16s x%-5d %9.1f us %5.1f%%\n", nm[a], cnt[a], tt[a], 100 * tt[a] / tot);
+  fprintf(stderr, "  total %.1f ms\n", tot / 1000);
 }
 
 // ---- scratch
@@ -337,6 +355,168 @@ static void forward(uint32_t tok, uint32_t pos) {
   { struct { float *l; uint32_t *t; } a = { logits, outtok }; D(&k_argmax, 1, 1, 1024, &a, sizeof a); }
 }
 
+// ============================================================ batched prefill (chunks of PT tokens)
+#define PT 512u
+static float *P_x[INK_NSLOT + 2], *P_mix, *P_msg, *P_in[3], *P_n[3], *P_Q, *P_Kp, *P_Vp, *P_K, *P_V, *P_R, *P_S, *P_G, *P_dk, *P_dv;
+static float *P_qo, *P_tab, *P_o, *P_a, *P_ffi, *P_mb, *P_mn, *P_rl, *P_ew, *P_gu, *P_act, *P_dn, *P_moe, *P_xd;
+static uint32_t *P_tok, *P_sel, *P_cnt, *P_off, *P_lst, *P_tl, *P_ntl; static int8_t *P_xq;
+
+static void gemm(const float *X, uint32_t ldx, const void *Wt, float *Y, uint32_t ldy, uint32_t T, uint32_t N, uint32_t K) {
+  struct { const float *x; const void *w; float *y; uint32_t t, n, k, ldx, ldy; } a = { X, Wt, Y, T, N, K, ldx, ldy };
+  D(&k_gemm_bf16, (T + 127) / 128, (N + 127) / 128, 256, &a, sizeof a);
+}
+static void rms_b(const float *x, uint32_t ldx, const float *w, float *y, uint32_t T) {
+  struct { const float *x, *w; float *y; uint32_t ldx; } a = { x, w, y, ldx };
+  D(&k_rmsnorm_b, T, 1, 256, &a, sizeof a);
+}
+static void mix_b(float *const *blocks, int nb_, const float *cur, const float *query, uint32_t nq, float *out, uint32_t T) {
+  struct { const float *s[7]; const float *query; float *out; uint32_t ns, nq; } a;
+  memset(&a, 0, sizeof a);
+  for (int i = 0; i < nb_; i++) a.s[i] = blocks[nb_ - 1 - i];
+  a.s[nb_] = cur; a.query = query; a.out = out; a.ns = (uint32_t)nb_ + 1; a.nq = nq;
+  D(&k_mix_b, T, 1, 256, &a, sizeof a);
+}
+static void control_b(const float *cur, uint32_t ldc, const float *msg, uint32_t ldm, const layer *y, int c, float *out, uint32_t T) {
+  struct { const float *cur, *msg; const uint16_t *d, *g, *f; float *out; uint32_t ldc, ldm; } a = { cur, msg, y->cdown[c], y->cgain[c], y->cforget[c], out, ldc, ldm };
+  D(&k_control_b, T, 1, 256, &a, sizeof a);
+}
+static void conv_b(const float *cur, uint32_t ldc, const float *w, const float *dyn, float *st, float *out, uint32_t C, uint32_t nh, uint32_t T) {
+  struct { const float *cur, *w, *dyn; float *st, *out; uint32_t c, nh, t, ldc, ldd; } a = { cur, w, dyn, st, out, C, nh, T, ldc, INK_NCONV * INK_NKV };
+  D(&k_conv_b, (C + 255) / 256, 1, 256, &a, sizeof a);
+}
+
+static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *bl, const float *msg, float *out, uint32_t pos0, uint32_t T) {
+  const layer *y = &L[il];
+  const int swa = ink_is_swa(il);
+  float *inpSA = cur;
+  const float *in[3] = { cur, cur, cur }; uint32_t ldi[3] = { INK_D, INK_D, INK_D };
+  if (y->attn_res_q) {
+    const uint32_t nq = swa ? 1 : 3;
+    mix_b(bl->b, bl->n, cur, y->attn_res_q, nq, P_mix, T);
+    for (int j = 0; j < 3; j++) { in[j] = P_mix + (swa ? 0 : j) * INK_D; ldi[j] = nq * INK_D; }
+  }
+  if (msg) for (int j = 0; j < 3; j++) { control_b(in[j], ldi[j], msg + j * INK_D, 4 * INK_D, y, j, P_in[j], T); in[j] = P_in[j]; ldi[j] = INK_D; }
+  if (swa && msg) { for (int j = 0; j < 3; j++) { rms_b(in[j], ldi[j], y->attn_norm, P_n[j], T); in[j] = P_n[j]; } }
+  else if (swa) { rms_b(in[0], ldi[0], y->attn_norm, P_n[0], T); in[0] = in[1] = in[2] = P_n[0]; }
+  else { rms_b(in[0], ldi[0], y->q_norm, P_n[0], T); rms_b(in[1], ldi[1], y->k_norm, P_n[1], T); rms_b(in[2], ldi[2], y->v_norm, P_n[2], T);
+         in[0] = P_n[0]; in[1] = P_n[1]; in[2] = P_n[2]; }
+  gemm(in[0], INK_D, y->wq, P_Q, INK_QD, T, INK_QD, INK_D);
+  gemm(in[1], INK_D, y->wk, P_Kp, INK_KVD, T, INK_KVD, INK_D);
+  gemm(in[2], INK_D, y->wv, P_Vp, INK_KVD, T, INK_KVD, INK_D);
+  gemm(in[0], INK_D, y->wrel, P_R, INK_NREL * INK_NH, T, INK_NREL * INK_NH, INK_D);
+  gemm(in[0], INK_D, y->wsink, P_S, INK_NH, T, INK_NH, INK_D);
+  gemm(in[0], INK_D, y->wgate, P_G, INK_QD, T, INK_QD, INK_D);
+  if (!swa) { gemm(in[1], INK_D, y->kconvp, P_dk, 32, T, 32, INK_D); gemm(in[2], INK_D, y->vconvp, P_dv, 32, T, 32, INK_D); }
+  conv_b(P_Kp, INK_KVD, y->kconv, swa ? NULL : P_dk, cs[slot] + INK_CS_K * 3, P_K, INK_KVD, INK_NKV, T);
+  conv_b(P_Vp, INK_KVD, y->vconv, swa ? NULL : P_dv, cs[slot] + INK_CS_V * 3, P_V, INK_KVD, INK_NKV, T);
+  {
+    struct { const float *Q, *K, *V, *R, *sink, *qclip, *relclip, *relbias; float *qo, *table; _Float16 *kc, *vc; uint32_t pos0, full, ldq, ldr, lds; } a =
+      { P_Q, P_K, P_V, P_R, P_S, y->qclip, y->relclip, y->relbias, P_qo, P_tab, kc[slot], vc[slot], pos0, (uint32_t)!swa, INK_QD, INK_NREL * INK_NH, INK_NH };
+    D(&k_prep_b, INK_NH, T, 128, &a, sizeof a);
+  }
+  {
+    struct { const float *q, *table; const _Float16 *kc, *vc; float *out; uint32_t pos0, swa; } a = { P_qo, P_tab, kc[slot], vc[slot], P_o, pos0, (uint32_t)swa };
+    D(&k_attn_b, INK_NH, T, 256, &a, sizeof a);
+  }
+  { struct { float *o; const float *g; uint32_t ldg; } a = { P_o, P_G, INK_QD }; D(&k_gate_b, INK_QD / 256, T, 256, &a, sizeof a); }
+  gemm(P_o, INK_QD, y->wo, P_a, INK_D, T, INK_D, INK_QD);
+  conv_b(P_a, INK_D, y->aconv, NULL, cs[slot] + INK_CS_A * 3, P_a, INK_D, 1, T);
+
+  float *ffn_inp;
+  if (ip % INK_BLK == 0) { bl->b[bl->n++] = inpSA; ffn_inp = P_a; }
+  else { add(inpSA, P_a, P_ffi, T * INK_D); ffn_inp = P_ffi; }
+  mix_b(bl->b, bl->n, ffn_inp, y->ffn_res_q, 1, P_mb, T);
+  const float *m = P_mb;
+  if (msg) { control_b(P_mb, INK_D, msg + 3 * INK_D, 4 * INK_D, y, 3, P_in[0], T); m = P_in[0]; }
+  rms_b(m, INK_D, y->ffn_norm, P_mn, T);
+
+  { struct { const float *w, *x; float *y; uint32_t n, k; } a = { y->gate_inp, P_mn, P_rl, INK_NE, INK_D }; D(&k_mv_f32_b, INK_NE / 8, T, 256, &a, sizeof a); }
+  { struct { const float *l, *b; uint32_t *sel; float *w; } a = { P_rl, y->probs_b, P_sel, P_ew }; D(&k_router_b, T, 1, 256, &a, sizeof a); }
+  { struct { const uint32_t *sel; uint32_t *cnt, *off, *lst; uint32_t t; } a = { P_sel, P_cnt, P_off, P_lst, T }; D(&k_moe_sort, 1, 1, 128, &a, sizeof a); }
+  const uint32_t na = T * INK_TOPK;
+  { struct { const uint32_t *c; uint32_t *tl, *ntl; } a = { P_cnt, P_tl, P_ntl }; D(&k_moe_tiles, 1, 1, 128, &a, sizeof a); }
+  const uint32_t mt = na / 64 + INK_NE;   // tile-count upper bound
+  if (getenv("INK_MOE_OLD")) {
+  if (y->exp_bf16) {
+    { struct { const void *w; const uint32_t *c, *o, *l; const float *x; float *out; uint32_t n, k, pt; } a = { y->gu, P_cnt, P_off, P_lst, P_mn, P_gu, 2 * INK_FF, INK_D, 1 };
+      D(&k_moe_bf16_b, 2 * INK_FF / 8, INK_NE, 256, &a, sizeof a); }
+    { struct { const float *gu; float *act; } a = { P_gu, P_act }; D(&k_situ_b, 5, na, 256, &a, sizeof a); }
+    { struct { const void *w; const uint32_t *c, *o, *l; const float *x; float *out; uint32_t n, k, pt; } a = { y->dn, P_cnt, P_off, P_lst, P_act, P_dn, INK_D, INK_FF, 0 };
+      D(&k_moe_bf16_b, INK_D / 8, INK_NE, 256, &a, sizeof a); }
+  } else {
+    { struct { const float *x; int8_t *q; float *d; uint32_t n; } a = { P_mn, P_xq, P_xd, T * INK_D }; D(&k_q8, T * INK_D / 256, 1, 256, &a, sizeof a); }
+    { struct { const void *w; const float *s; const uint32_t *c, *o, *l; const int8_t *xq; const float *xd; float *out; uint32_t n, k, pt; } a =
+        { y->gu, y->gu_s, P_cnt, P_off, P_lst, P_xq, P_xd, P_gu, 2 * INK_FF, INK_D, 1 };
+      D(&k_moe_nvfp4_b, 2 * INK_FF / 8, INK_NE, 256, &a, sizeof a); }
+    { struct { const float *gu; float *act; } a = { P_gu, P_act }; D(&k_situ_b, 5, na, 256, &a, sizeof a); }
+    { struct { const float *x; int8_t *q; float *d; uint32_t n; } a = { P_act, P_xq, P_xd, na * INK_FF }; D(&k_q8, na * INK_FF / 256, 1, 256, &a, sizeof a); }
+    { struct { const void *w; const float *s; const uint32_t *c, *o, *l; const int8_t *xq; const float *xd; float *out; uint32_t n, k, pt; } a =
+        { y->dn, y->dn_s, P_cnt, P_off, P_lst, P_xq, P_xd, P_dn, INK_D, INK_FF, 0 };
+      D(&k_moe_nvfp4_b, INK_D / 8, INK_NE, 256, &a, sizeof a); }
+  }
+  } else {
+    typedef struct { const void *w; const float *s; const uint32_t *off, *lst, *tl, *ntl; const void *x; const float *xd; float *out; uint32_t n, k, pt; } mma;
+    if (y->exp_bf16) {
+      { mma a = { y->gu, NULL, P_off, P_lst, P_tl, P_ntl, P_mn, NULL, P_gu, 2 * INK_FF, INK_D, 1 }; D(&k_moe_mm_bf, mt, 2 * INK_FF / 128, 256, &a, sizeof a); }
+      { struct { const float *gu; float *act; } a = { P_gu, P_act }; D(&k_situ_b, 5, na, 256, &a, sizeof a); }
+      { mma a = { y->dn, NULL, P_off, P_lst, P_tl, P_ntl, P_act, NULL, P_dn, INK_D, INK_FF, 0 }; D(&k_moe_mm_bf, mt, INK_D / 128, 256, &a, sizeof a); }
+    } else {
+      { struct { const float *x; int8_t *q; float *d; uint32_t n; } a = { P_mn, P_xq, P_xd, T * INK_D }; D(&k_q8, T * INK_D / 256, 1, 256, &a, sizeof a); }
+      { mma a = { y->gu, y->gu_s, P_off, P_lst, P_tl, P_ntl, P_xq, P_xd, P_gu, 2 * INK_FF, INK_D, 1 }; D(&k_moe_mm_nv, mt, 2 * INK_FF / 128, 256, &a, sizeof a); }
+      { struct { const float *gu; float *act; } a = { P_gu, P_act }; D(&k_situ_b, 5, na, 256, &a, sizeof a); }
+      { struct { const float *x; int8_t *q; float *d; uint32_t n; } a = { P_act, P_xq, P_xd, na * INK_FF }; D(&k_q8, na * INK_FF / 256, 1, 256, &a, sizeof a); }
+      { mma a = { y->dn, y->dn_s, P_off, P_lst, P_tl, P_ntl, P_xq, P_xd, P_dn, INK_D, INK_FF, 0 }; D(&k_moe_mm_nv, mt, INK_D / 128, 256, &a, sizeof a); }
+    }
+  }
+  { struct { const float *d, *w; float *out; } a = { P_dn, P_ew, P_moe }; D(&k_combine_b, INK_D / 256, T, 256, &a, sizeof a); }
+  conv_b(P_moe, INK_D, y->fconv, NULL, cs[slot] + INK_CS_F * 3, P_moe, INK_D, 1, T);
+  add(ffn_inp, P_moe, out, T * INK_D);
+  return out;
+}
+
+static void prefill_chunk(const uint32_t *tk, uint32_t T, uint32_t pos0) {
+  memcpy(P_tok, tk, T * 4);
+  { struct { const void *e; const float *w; const uint32_t *t; float *o; } a = { tok_embd, tok_norm, P_tok, P_x[0] }; D(&k_embed_b, T, 1, 256, &a, sizeof a); }
+  float *cur = P_x[0];
+  int v = 1;
+  blist bl = { .n = 0 };
+  for (uint32_t il = 0; il < INK_LS; il++) { cur = visit_b(il, il, il, cur, &bl, NULL, P_x[v], pos0, T); v++; }
+  float *prelude = cur; const blist pre = bl;
+  for (uint32_t pass = 0; pass < INK_NPASS; pass++) {
+    blist bank = { .n = 0 }; float *bank_out = NULL;
+    if (pass > 0) {
+      for (int i = pre.n + 1; i < bl.n; i++) bank.b[bank.n++] = bl.b[i];
+      bank_out = cur; cur = prelude; bl = pre;
+    }
+    for (uint32_t ip = INK_LS; ip < INK_LE; ip++) {
+      const uint32_t slot = pass == 0 ? ip : INK_NPHYS + (pass - 1) * INK_NCORE + (ip - INK_LS);
+      if (pass == 0) { cur = visit_b(ip, slot, ip, cur, &bl, NULL, P_x[v], pos0, T); v++; continue; }
+      mix_b(bank.b, bank.n, bank_out, L[ip].msg_q, 4, P_msg, T);
+      cur = visit_b(ip, slot, ip, cur, &bl, P_msg, P_x[v], pos0, T); v++;
+    }
+  }
+  for (uint32_t il = INK_LE; il < INK_NPHYS; il++) { cur = visit_b(il, il, il, cur, &bl, NULL, P_x[v], pos0, T); v++; }
+}
+static void prefill(const uint32_t *tk, uint32_t n, uint32_t pos0) {
+  for (uint32_t off = 0; off < n; off += PT) { prefill_chunk(tk + off, n - off < PT ? n - off : PT, pos0 + off); hd_finish(q); }
+}
+static void prefill_alloc(void) {
+  for (int i = 0; i < INK_NSLOT + 2; i++) P_x[i] = dalloc((size_t)PT * INK_D * 4);
+  P_mix = dalloc((size_t)PT * 3 * INK_D * 4); P_msg = dalloc((size_t)PT * 4 * INK_D * 4);
+  for (int j = 0; j < 3; j++) { P_in[j] = dalloc((size_t)PT * INK_D * 4); P_n[j] = dalloc((size_t)PT * INK_D * 4); }
+  P_Q = dalloc((size_t)PT * INK_QD * 4); P_Kp = dalloc((size_t)PT * INK_KVD * 4); P_Vp = dalloc((size_t)PT * INK_KVD * 4);
+  P_K = dalloc((size_t)PT * INK_KVD * 4); P_V = dalloc((size_t)PT * INK_KVD * 4); P_R = dalloc((size_t)PT * 384 * 4); P_S = dalloc((size_t)PT * INK_NH * 4);
+  P_G = dalloc((size_t)PT * INK_QD * 4); P_dk = dalloc((size_t)PT * 32 * 4); P_dv = dalloc((size_t)PT * 32 * 4);
+  P_qo = dalloc((size_t)PT * INK_QD * 4); P_tab = dalloc((size_t)PT * INK_NH * (INK_EXT + 1) * 4); P_o = dalloc((size_t)PT * INK_QD * 4);
+  P_a = dalloc((size_t)PT * INK_D * 4); P_ffi = dalloc((size_t)PT * INK_D * 4); P_mb = dalloc((size_t)PT * INK_D * 4); P_mn = dalloc((size_t)PT * INK_D * 4);
+  P_rl = dalloc((size_t)PT * INK_NE * 4); P_ew = dalloc((size_t)PT * INK_TOPK * 4); P_sel = dalloc((size_t)PT * INK_TOPK * 4);
+  P_cnt = dalloc(INK_NE * 4); P_off = dalloc((INK_NE + 1) * 4); P_tl = dalloc((PT * INK_TOPK / 64 + INK_NE) * 4); P_ntl = dalloc(64); P_lst = dalloc((size_t)PT * INK_TOPK * 4);
+  P_gu = dalloc((size_t)PT * INK_TOPK * 2 * INK_FF * 4); P_act = dalloc((size_t)PT * INK_TOPK * INK_FF * 4);
+  P_dn = dalloc((size_t)PT * INK_TOPK * INK_D * 4); P_moe = dalloc((size_t)PT * INK_D * 4);
+  P_xq = dalloc((size_t)PT * INK_TOPK * INK_FF + (size_t)PT * INK_D); P_xd = dalloc(((size_t)PT * INK_TOPK * INK_FF + (size_t)PT * INK_D) / 32 * 4);
+  hd_buf tb; if (hd_alloc(dev, PT * 4, HD_MEM_UNCACHED, &tb)) DIE("tok buf"); P_tok = tb.ptr;
+}
+
 static void reset_state(void) {
   for (uint32_t s = 0; s < INK_NSLOT; s++) memset(cs[s], 0, (size_t)INK_CS_N * 3 * 4);
 }
@@ -347,7 +527,7 @@ int main(int argc, char **argv) {
   dev = hd_open();
   q = hd_queue_create(dev);
   const size_t wbytes = G.size - G.data_off;
-  const size_t extra = (size_t)INK_NSLOT * INK_MAXCTX * INK_KVD * 2 * 2 + ((size_t)512 << 20);
+  const size_t extra = (size_t)INK_NSLOT * INK_MAXCTX * INK_KVD * 2 * 2 + ((size_t)1024 << 20);
   if (hd_alloc(dev, wbytes + extra, HD_MEM_CACHED, &arena)) DIE("arena alloc (%zu MiB)", (wbytes + extra) >> 20);
   double t0 = now();
   wbase = dalloc(wbytes);
@@ -380,22 +560,49 @@ int main(int argc, char **argv) {
   xq = dalloc(INK_TOPK * INK_FF + INK_D); xd = dalloc((INK_TOPK * INK_FF + INK_D) / 32 * 4);
   logits = dalloc((size_t)INK_V * 4);
   hd_buf ub; if (hd_alloc(dev, 4096, HD_MEM_UNCACHED, &ub)) DIE("ub"); tokb = ub.ptr; outtok = tokb + 16;
+  prefill_alloc();
 
   hd_code *code = hd_load(dev, argv[2]);
   struct { hd_kernel *k; const char *n; } ks[] = {
     { &k_embed, "k_embed" }, { &k_rmsnorm, "k_rmsnorm" }, { &k_mix, "k_mix" }, { &k_control, "k_control" }, { &k_mv_bf16, "k_mv_bf16" },
     { &k_mv_f32, "k_mv_f32" }, { &k_conv, "k_conv" }, { &k_prep, "k_prep" }, { &k_attn, "k_attn" }, { &k_gate, "k_gate" }, { &k_add, "k_add" },
     { &k_router, "k_router" }, { &k_q8, "k_q8" }, { &k_mv_nvfp4, "k_mv_nvfp4" }, { &k_mv_bf16x, "k_mv_bf16x" }, { &k_situ, "k_situ" },
-    { &k_combine, "k_combine" }, { &k_argmax, "k_argmax" } };
+    { &k_combine, "k_combine" }, { &k_argmax, "k_argmax" },
+    { &k_embed_b, "k_embed_b" }, { &k_rmsnorm_b, "k_rmsnorm_b" }, { &k_mix_b, "k_mix_b" }, { &k_control_b, "k_control_b" },
+    { &k_gemm_bf16, "k_gemm_bf16" }, { &k_mv_f32_b, "k_mv_f32_b" }, { &k_conv_b, "k_conv_b" }, { &k_prep_b, "k_prep_b" },
+    { &k_attn_b, "k_attn_b" }, { &k_gate_b, "k_gate_b" }, { &k_router_b, "k_router_b" }, { &k_moe_sort, "k_moe_sort" },
+    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
 
+  if (getenv("INK_PP")) {   // prefill benchmark: INK_PP=n tokens (+ INK_PROF for per-kernel time)
+    const uint32_t n = (uint32_t)atoi(getenv("INK_PP"));
+    static uint32_t tk[INK_MAXCTX]; for (uint32_t i = 0; i < n; i++) tk[i] = 1000 + (i * 7919) % 150000;
+    hd_buf pb; if (hd_alloc(dev, 65536 * 8, HD_MEM_UNCACHED, &pb)) DIE("prof"); prof_ts = pb.ptr;
+    for (int r = 0; r < 2; r++) {
+      reset_state();
+      const int prof = getenv("INK_PROF") && r == 1;
+      if (prof) { prof_n = 0; hd_timestamp(q, &prof_ts[0]); }
+      double t1 = now(); prefill(tk, n, 0); hd_finish(q); double t2 = now();
+      fprintf(stderr, "prefill %u tok: %.1f ms -> %.1f tok/s\n", n, (t2 - t1) * 1e3, n / (t2 - t1));
+      if (prof) { prof_report(); prof_n = -1; }
+    }
+    return 0;
+  }
   const int n_gen = atoi(argv[3]);
   const int np = argc - 4;
   reset_state();
   uint32_t pos = 0;
   dump_on = getenv("INK_DUMP") != NULL;
   double tp = now();
-  for (int i = 0; i < np; i++) { forward((uint32_t)atoi(argv[4 + i]), pos++); hd_finish(q); dump_on = 0; }
+  if (getenv("INK_SEQ") || dump_on) {
+    for (int i = 0; i < np; i++) { forward((uint32_t)atoi(argv[4 + i]), pos++); hd_finish(q); dump_on = 0; }
+  } else {
+    static uint32_t P[INK_MAXCTX];
+    for (int i = 0; i < np; i++) P[i] = (uint32_t)atoi(argv[4 + i]);
+    if (np > 1) prefill(P, np - 1, 0);
+    pos = np - 1;
+    forward(P[np - 1], pos++); hd_finish(q);
+  }
   const double t_prompt = now() - tp;
   printf("tokens:");
   double tg = now();

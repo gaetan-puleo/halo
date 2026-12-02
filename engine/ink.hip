@@ -403,3 +403,526 @@ HD_KERNEL HD_BLOCK(1024) void k_argmax(f32 *logits, u32 *tok) {
     tok[0] = bidx;
   }
 }
+
+// ======================================================================== batched (prefill) kernels
+// per-token variants: grid.x or grid.y = token
+HD_KERNEL HD_BLOCK(256) void k_embed_b(const bf16 *emb, const f32 *w, const u32 *tok, f32 *out) {
+  HD_SHARED f32 red[8];
+  const u32 t = tid(), r = bid();
+  const bf16 *row = emb + (u64)tok[r] * INK_D;
+  f32 x[9], ss = 0;
+  for (u32 i = 0; i < 9; i++) { x[i] = bf(row[t + i * 256]); ss += x[i] * x[i]; }
+  const f32 s = block_sum256(ss, red);
+  const f32 sc = 1.0f / __builtin_sqrtf(s / INK_D + INK_EPS);
+  for (u32 i = 0; i < 9; i++) out[(u64)r * INK_D + t + i * 256] = (x[i] * sc) * w[t + i * 256];
+}
+HD_KERNEL HD_BLOCK(256) void k_rmsnorm_b(const f32 *x, const f32 *w, f32 *y, u32 ldx) {
+  HD_SHARED f32 red[8];
+  const u32 t = tid(), r = bid();
+  x += (u64)r * ldx; y += (u64)r * INK_D;
+  f32 v[9], ss = 0;
+  for (u32 i = 0; i < 9; i++) { v[i] = x[t + i * 256]; ss += v[i] * v[i]; }
+  const f32 s = block_sum256(ss, red);
+  const f32 sc = 1.0f / __builtin_sqrtf(s / INK_D + INK_EPS);
+  for (u32 i = 0; i < 9; i++) y[t + i * 256] = (v[i] * sc) * w[t + i * 256];
+}
+// states token stride D; out [T][nq][D]
+HD_KERNEL HD_BLOCK(256) void k_mix_b(mix_args a) {
+  HD_SHARED f32 red[8];
+  HD_SHARED f32 sc[7];
+  HD_SHARED f32 p[4][7];
+  const u32 t = tid(), r = bid();
+  const u64 ro = (u64)r * INK_D;
+  for (u32 s = 0; s < a.ns; s++) {
+    f32 ss = 0;
+    for (u32 i = 0; i < 9; i++) { const f32 v = a.s[s][ro + t + i * 256]; ss += v * v; }
+    const f32 tot = block_sum256(ss, red);
+    if (t == 0) sc[s] = 1.0f / __builtin_sqrtf(tot / INK_D + INK_EPS);
+  }
+  sync();
+  for (u32 q = 0; q < a.nq; q++)
+    for (u32 s = 0; s < a.ns; s++) {
+      f32 d = 0;
+      for (u32 i = 0; i < 9; i++) d += (a.s[s][ro + t + i * 256] * sc[s]) * a.query[q * INK_D + t + i * 256];
+      const f32 tot = block_sum256(d, red);
+      if (t == 0) p[q][s] = tot;
+    }
+  sync();
+  if (t < a.nq) {
+    const f32 scale = 1.0f / __builtin_sqrtf((f32)INK_D);
+    f32 m = -3.0e38f;
+    for (u32 s = 0; s < a.ns; s++) m = __builtin_fmaxf(m, p[t][s] * scale);
+    f32 sum = 0;
+    for (u32 s = 0; s < a.ns; s++) { const f32 e = exp_(p[t][s] * scale - m); p[t][s] = e; sum += e; }
+    const f32 inv = 1.0f / sum;
+    for (u32 s = 0; s < a.ns; s++) p[t][s] *= inv;
+  }
+  sync();
+  for (u32 q = 0; q < a.nq; q++)
+    for (u32 i = 0; i < 9; i++) {
+      f32 o = 0;
+      for (u32 s = 0; s < a.ns; s++) o += p[q][s] * (a.s[s][ro + t + i * 256] * sc[s]);
+      a.out[((u64)r * a.nq + q) * INK_D + t + i * 256] = o;
+    }
+}
+// cur/msg with token strides (elements); out [T][D]
+HD_KERNEL HD_BLOCK(256) void k_control_b(const f32 *cur, const f32 *msg, const bf16 *down, const bf16 *gain, const bf16 *forget, f32 *out,
+                                         u32 ldc, u32 ldm) {
+  HD_SHARED f32 red[8];
+  HD_SHARED f32 g[2 * INK_D];
+  HD_SHARED f32 h[INK_RANK];
+  const u32 t = tid(), w = t / 32, l = lane(), r = bid();
+  cur += (u64)r * ldc; msg += (u64)r * ldm; out += (u64)r * INK_D;
+  f32 c[9], m[9], s1 = 0, s2 = 0;
+  for (u32 i = 0; i < 9; i++) { c[i] = cur[t + i * 256]; m[i] = msg[t + i * 256]; s1 += c[i] * c[i]; s2 += m[i] * m[i]; }
+  const f32 r1 = 1.0f / __builtin_sqrtf(block_sum256(s1, red) / INK_D + INK_EPS);
+  const f32 r2 = 1.0f / __builtin_sqrtf(block_sum256(s2, red) / INK_D + INK_EPS);
+  for (u32 i = 0; i < 9; i++) { g[t + i * 256] = c[i] * r1; g[INK_D + t + i * 256] = m[i] * r2; }
+  sync();
+  for (u32 rr = w; rr < INK_RANK; rr += 8) {
+    const bf16 *row = down + (u64)rr * 2 * INK_D;
+    f32 acc = 0;
+    for (u32 k = l; k < 2 * INK_D; k += 32) acc += bf(row[k]) * g[k];
+    acc = wave_sum(acc);
+    if (l == 0) h[rr] = acc;
+  }
+  sync();
+  for (u32 i = 0; i < 9; i++) {
+    const u32 n = t + i * 256;
+    f32 a = 0, b = 0;
+    for (u32 k = 0; k < INK_RANK; k++) { a += bf(gain[(u64)n * INK_RANK + k]) * h[k]; b += bf(forget[(u64)n * INK_RANK + k]) * h[k]; }
+    const f32 ga = tanh_(a), fo = tanh_(b);
+    out[n] = (c[i] - fo * c[i]) + ga * m[i];
+  }
+}
+
+// ---- BF16 GEMM (WMMA): Y[t][n] = sum_k bf16(X[t][k]) * W[n][k]. X f32 (row stride ldx), Y f32 (row stride ldy).
+// tile 128 (tokens) x 128 (outputs), BK = 32, 8 waves as 2 (M) x 4 (N), wave tile 64 x 32.
+typedef i32 i32x4_ __attribute__((ext_vector_type(4)));
+typedef i32 i32x8 __attribute__((ext_vector_type(8)));
+typedef f32 v8f __attribute__((ext_vector_type(8)));
+HD_DEV u32 f2bf(f32 x) { u32 u = __builtin_bit_cast(u32, x); u += 0x7fffu + ((u >> 16) & 1u); return u >> 16; }
+HD_DEV v8f wmma_bf16(i32x8 a, i32x8 b, v8f c) {
+  asm("v_wmma_f32_16x16x16_bf16 %0, %1, %2, %0" : "+v"(c) : "v"(a), "v"(b));
+  return c;
+}
+HD_KERNEL HD_BLOCK(256) void k_gemm_bf16(const f32 *X, const bf16 *Wt, f32 *Y, u32 T, u32 N, u32 K, u32 ldx, u32 ldy) {
+  constexpr u32 BM = 128, BN = 128, BK = 32, LD = BK + 8;
+  HD_SHARED u16 As[BM * LD];
+  HD_SHARED u16 Bs[BN * LD];
+  const u32 t = tid(), w = t / 32, l = lane(), wm = w / 4, wn = w % 4;
+  const u32 m0 = bid() * BM, n0 = bidy() * BN;
+  // loaders: A 128 x 32 f32 -> 16 per thread (row t/2, cols (t%2)*16..); B 128 x 32 bf16 -> 16 per thread
+  const u32 ar = t / 2, ac = (t % 2) * 16;
+  const bool av = m0 + ar < T, bv = n0 + ar < N;
+  const f32 *ap = X + (u64)(m0 + ar) * ldx + ac;
+  const bf16 *bp = Wt + (u64)(n0 + ar) * K + ac;
+  v8f acc[4][2];
+  for (u32 i = 0; i < 4; i++) for (u32 j = 0; j < 2; j++) acc[i][j] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
+  for (u32 k0 = 0; k0 < K; k0 += BK) {
+    f32x4 xa[4]; u32x4 wb[2];
+    for (u32 i = 0; i < 4; i++) xa[i] = av ? *(const f32x4 *)(ap + k0 + i * 4) : (f32x4){0, 0, 0, 0};
+    for (u32 i = 0; i < 2; i++) wb[i] = bv ? *(const u32x4 *)(bp + k0 + i * 8) : (u32x4){0, 0, 0, 0};
+    sync();
+    u32 pk[8];
+    for (u32 i = 0; i < 4; i++) {
+      pk[i * 2] = f2bf(xa[i].x) | (f2bf(xa[i].y) << 16);
+      pk[i * 2 + 1] = f2bf(xa[i].z) | (f2bf(xa[i].w) << 16);
+    }
+    *(u32x4 *)(As + ar * LD + ac) = (u32x4){pk[0], pk[1], pk[2], pk[3]};
+    *(u32x4 *)(As + ar * LD + ac + 8) = (u32x4){pk[4], pk[5], pk[6], pk[7]};
+    *(u32x4 *)(Bs + ar * LD + ac) = wb[0];
+    *(u32x4 *)(Bs + ar * LD + ac + 8) = wb[1];
+    sync();
+    for (u32 kk = 0; kk < BK; kk += 16) {
+      i32x8 a[4], b[2];
+      for (u32 i = 0; i < 4; i++) a[i] = *(const i32x8 *)(As + (wm * 64 + i * 16 + (l & 15)) * LD + kk);
+      for (u32 j = 0; j < 2; j++) b[j] = *(const i32x8 *)(Bs + (wn * 32 + j * 16 + (l & 15)) * LD + kk);
+      for (u32 i = 0; i < 4; i++) for (u32 j = 0; j < 2; j++) acc[i][j] = wmma_bf16(a[i], b[j], acc[i][j]);
+    }
+  }
+  for (u32 i = 0; i < 4; i++)
+    for (u32 j = 0; j < 2; j++) {
+      const u32 n = n0 + wn * 32 + j * 16 + (l & 15);
+      for (u32 v = 0; v < 8; v++) {
+        const u32 m = m0 + wm * 64 + i * 16 + 2 * v + (l >> 4);
+        if (m < T && n < N) Y[(u64)m * ldy + n] = acc[i][j][v];
+      }
+    }
+}
+// router logits: grid (NE/8, T)
+HD_KERNEL HD_BLOCK(256) void k_mv_f32_b(const f32 *W, const f32 *x, f32 *y, u32 N, u32 K) {
+  const u32 n = bid() * 8 + tid() / 32, l = lane(), r = bidy();
+  const f32 *row = W + (u64)n * K, *xr = x + (u64)r * K;
+  f32 acc = 0;
+  for (u32 k = l; k < K; k += 32) acc += row[k] * xr[k];
+  acc = wave_sum(acc);
+  if (l == 0) y[(u64)r * N + n] = acc;
+}
+// conv over T tokens (sequential per channel): cur [T][C] (stride ldc), dyn [T][ldd] or null, out [T][C] (stride C)
+HD_KERNEL HD_BLOCK(256) void k_conv_b(const f32 *cur, const f32 *w, const f32 *dyn, f32 *st, f32 *out, u32 C, u32 nh, u32 T, u32 ldc, u32 ldd) {
+  const u32 c = bid() * 256 + tid();
+  if (c >= C) return;
+  f32 x0 = st[c * 3 + 0], x1 = st[c * 3 + 1], x2 = st[c * 3 + 2];
+  const f32 w0 = w[c * 4 + 0], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
+  const u32 h = dyn ? c / (C / nh) : 0;
+  for (u32 t = 0; t < T; t++) {
+    const f32 x3 = cur[(u64)t * ldc + c];
+    f32 o = 0;
+    o += x0 * w0; o += x1 * w1; o += x2 * w2; o += x3 * w3;
+    f32 n = 5.0f;
+    if (dyn) {
+      const f32 *dd = dyn + (u64)t * ldd + h * 4;
+      o += x3 * dd[0]; o += x2 * dd[1]; o += x1 * dd[2]; o += x0 * dd[3];
+      n = 9.0f;
+    }
+    out[(u64)t * C + c] = (x3 + o) * (1.0f / __builtin_sqrtf(n));
+    x0 = x1; x1 = x2; x2 = x3;
+  }
+  st[c * 3 + 0] = x0; st[c * 3 + 1] = x1; st[c * 3 + 2] = x2;
+}
+// prep: grid (24, T); Q [T][ldq] (q at offset 0), K/V [T][KVD], R [T][ldr], sink [T][lds]; qo [T][QD]; table [T][24][EXT+1]
+struct prepb_args {
+  const f32 *Q, *K, *V, *R, *sink, *qclip, *relclip, *relbias;
+  f32 *qo, *table; f16 *kc, *vc; u32 pos0, full, ldq, ldr, lds;
+};
+HD_KERNEL HD_BLOCK(128) void k_prep_b(prepb_args a) {
+  HD_SHARED f32 red[4];
+  HD_SHARED f32 r[INK_NREL];
+  const u32 h = bid(), d = tid(), tk = bidy(), pos = a.pos0 + tk;
+  f32 tau = 1.0f;
+  if (a.full) {
+    f32 tt = (f32)pos * 1.0f + 1.0f;
+    tt = tt * (1.0f / INK_LOGSF);
+    tt = __builtin_fmaxf(tt, 1.0f);
+    tau = __builtin_logf(tt) * INK_LOGA + 1.0f;
+  }
+  {
+    const f32 q = a.Q[(u64)tk * a.ldq + h * INK_HD + d] * a.qclip[h * INK_HD + d];
+    const f32 n = __builtin_sqrtf(block_sum128(q * q, red));
+    f32 v = q * (1.0f / __builtin_fmaxf(n, INK_QK_CLIP)) * INK_QK_CLIP;
+    if (a.full) v *= tau;
+    a.qo[(u64)tk * INK_QD + h * INK_HD + d] = v;
+  }
+  if (h < INK_NKV) {
+    const f32 k = a.K[(u64)tk * INK_KVD + h * INK_HD + d];
+    const f32 n = __builtin_sqrtf(block_sum128(k * k, red));
+    a.kc[(u64)pos * INK_KVD + h * INK_HD + d] = (f16)(k * (1.0f / __builtin_fmaxf(n, INK_QK_CLIP)) * INK_QK_CLIP);
+    const f32 v = a.V[(u64)tk * INK_KVD + h * INK_HD + d];
+    const f32 s = block_sum128(v * v, red);
+    a.vc[(u64)pos * INK_KVD + h * INK_HD + d] = (f16)(v * (1.0f / __builtin_sqrtf(s / INK_HD + INK_EPS)));
+  }
+  {
+    const f32 rv = d < INK_NREL ? a.R[(u64)tk * a.ldr + h * INK_NREL + d] * a.relclip[h * INK_NREL + d] : 0.0f;
+    const f32 n = __builtin_sqrtf(block_sum128(rv * rv, red));
+    if (d < INK_NREL) {
+      f32 v = rv * (1.0f / __builtin_fmaxf(n, INK_REL_CLIP)) * INK_REL_CLIP;
+      if (a.full) v *= tau;
+      r[d] = v;
+    }
+  }
+  sync();
+  const f32 sk = a.sink[(u64)tk * a.lds + h];
+  f32 *tb = a.table + ((u64)tk * INK_NH + h) * (INK_EXT + 1);
+  for (u32 e = d; e <= INK_EXT; e += 128) {
+    f32 v = 0;
+    if (e < INK_EXT) for (u32 i = 0; i < INK_NREL; i++) v += a.relbias[e * INK_NREL + i] * r[i];
+    tb[e] = v - sk;
+  }
+}
+// attention: grid (24, T); same math as k_attn per query
+struct attnb_args { const f32 *q, *table; const f16 *kc, *vc; f32 *out; u32 pos0, swa; };
+HD_KERNEL HD_BLOCK(256) void k_attn_b(attnb_args a) {
+  HD_SHARED f32 s[INK_MAXCTX];
+  HD_SHARED f32 qs[INK_HD];
+  HD_SHARED f32 red[8];
+  HD_SHARED f32 part[2][INK_HD];
+  const u32 h = bid(), t = tid(), g = h / (INK_NH / INK_NKV), tk = bidy(), pos = a.pos0 + tk;
+  const u32 lo = a.swa && pos >= INK_SWA ? pos - (INK_SWA - 1) : 0, n = pos + 1 - lo;
+  const f32 *table = a.table + ((u64)tk * INK_NH + h) * (INK_EXT + 1);
+  if (t < INK_HD) qs[t] = a.q[(u64)tk * INK_QD + h * INK_HD + t];
+  sync();
+  const f32 scale = 0.08838834764831845f;
+  f32 mx = -3.0e38f;
+  for (u32 j = t; j < n; j += 256) {
+    const u32 kp = lo + j;
+    const f16 *k = a.kc + (u64)kp * INK_KVD + g * INK_HD;
+    f32 d = 0;
+    for (u32 i = 0; i < INK_HD; i++) d += qs[i] * (f32)k[i];
+    const u32 dist = pos - kp;
+    const f32 v = d * scale + table[dist < INK_EXT ? dist : INK_EXT];
+    s[j] = v;
+    mx = __builtin_fmaxf(mx, v);
+  }
+  mx = wave_max(mx);
+  sync();
+  if (lane() == 0) red[t / 32] = mx;
+  sync();
+  mx = red[0];
+  for (u32 i = 1; i < 8; i++) mx = __builtin_fmaxf(mx, red[i]);
+  mx = __builtin_fmaxf(mx, 0.0f);
+  f32 sum = 0;
+  for (u32 j = t; j < n; j += 256) { const f32 e = exp_(s[j] - mx); s[j] = e; sum += e; }
+  sum = block_sum256(sum, red) + exp_(0.0f - mx);
+  const u32 d = t % INK_HD, hf = t / INK_HD;
+  f32 o = 0;
+  for (u32 j = hf; j < n; j += 2) o += s[j] * (f32)a.vc[(u64)(lo + j) * INK_KVD + g * INK_HD + d];
+  part[hf][d] = o;
+  sync();
+  if (t < INK_HD) a.out[(u64)tk * INK_QD + h * INK_HD + t] = (part[0][t] + part[1][t]) / sum;
+}
+// o[T][QD] *= sigmoid(G[T][ldg])
+HD_KERNEL HD_BLOCK(256) void k_gate_b(f32 *o, const f32 *G, u32 ldg) {
+  const u32 i = bid() * 256 + tid(), tk = bidy();
+  o[(u64)tk * INK_QD + i] = o[(u64)tk * INK_QD + i] * sigmoid(G[(u64)tk * ldg + i]);
+}
+// router per token: grid T
+HD_KERNEL HD_BLOCK(256) void k_router_b(const f32 *logits, const f32 *bias, u32 *sel, f32 *wout) {
+  HD_SHARED f32 pr[INK_NE], sp[INK_NE];
+  const u32 t = tid(), r = bid();
+  if (t < INK_NE) { const f32 p = sigmoid(logits[(u64)r * INK_NE + t]); pr[t] = p; sp[t] = p + bias[t]; }
+  sync();
+  if (t == 0) {
+    u32 idx[INK_TOPK];
+    for (u32 k = 0; k < INK_TOPK; k++) {
+      u32 b = 0; f32 bv = -3.0e38f;
+      for (u32 e = 0; e < INK_NE; e++) if (sp[e] > bv) { bv = sp[e]; b = e; }
+      idx[k] = b; sp[b] = -3.0e38f;
+    }
+    f32 sum = 0;
+    for (u32 k = 0; k < INK_TOPK; k++) sum += pr[idx[k]];
+    sum = sum * 1.0f + 1e-20f;
+    for (u32 k = 0; k < INK_TOPK; k++) { sel[r * INK_TOPK + k] = idx[k]; wout[r * INK_TOPK + k] = (pr[idx[k]] / sum) * INK_EWS; }
+  }
+}
+// deterministic grouping of the T*8 assignments by expert: off[e] .. off[e]+cnt[e] in lst (assignment ids a = t*8+k, ascending)
+HD_KERNEL HD_BLOCK(128) void k_moe_sort(const u32 *sel, u32 *cnt, u32 *off, u32 *lst, u32 T) {
+  HD_SHARED u32 c[INK_NE], o[INK_NE];
+  const u32 e = tid(), na = T * INK_TOPK;
+  u32 n = 0;
+  for (u32 a = 0; a < na; a++) n += sel[a] == e;
+  c[e] = n;
+  sync();
+  if (e == 0) { u32 s = 0; for (u32 i = 0; i < INK_NE; i++) { o[i] = s; s += c[i]; } }
+  sync();
+  cnt[e] = c[e]; off[e] = o[e];
+  if (e == 0) off[INK_NE] = na;
+  u32 p = o[e];
+  for (u32 a = 0; a < na; a++) if (sel[a] == e) lst[p++] = a;
+}
+// grouped NVFP4 expert matvec: grid (N/8, NE); wave = output row of expert e, loops over its assignments.
+// input q8 per token (xs = D, idx = a / 8) or per assignment (xs = FF, idx = a); out[a][N]. Same math as k_mv_nvfp4.
+struct moeb_args { const u8 *W; const f32 *escale; const u32 *cnt, *off, *lst; const i8 *xq; const f32 *xd; f32 *out; u32 N, K, per_tok; };
+HD_KERNEL HD_BLOCK(256) void k_moe_nvfp4_b(moeb_args a) {
+  const u32 n = bid() * 8 + tid() / 32, l = lane(), e = bidy();
+  const u32 ne = a.cnt[e];
+  if (ne == 0 || n >= a.N) return;
+  const u32 nb = a.K / 64, nsub = nb * 4;
+  const u8 *row = a.W + ((u64)e * a.N + n) * nb * INK_NVB;
+  // this lane's sub-blocks s = l + 32 i: weights (16 int8 as table values) + scale
+  i32 wv[5][4]; f32 ws[5];
+  for (u32 i = 0; i < 5; i++) {
+    const u32 s = l + 32 * i;
+    ws[i] = 0;
+    for (u32 b = 0; b < 4; b++) wv[i][b] = 0;
+    if (s < nsub) {
+      const u8 *blk = row + (s / 4) * INK_NVB;
+      const u8 *qs = blk + 4 + (s % 4) * 8;
+      ws[i] = ue4m3(blk[s % 4]);
+      u32 lo0 = 0, lo1 = 0, hi0 = 0, hi1 = 0;
+      for (u32 b = 0; b < 4; b++) {
+        lo0 |= (u32)(u8)kfp4[qs[b] & 15] << (8 * b); lo1 |= (u32)(u8)kfp4[qs[b + 4] & 15] << (8 * b);
+        hi0 |= (u32)(u8)kfp4[qs[b] >> 4] << (8 * b); hi1 |= (u32)(u8)kfp4[qs[b + 4] >> 4] << (8 * b);
+      }
+      wv[i][0] = (i32)lo0; wv[i][1] = (i32)lo1; wv[i][2] = (i32)hi0; wv[i][3] = (i32)hi1;
+    }
+  }
+  const f32 sc = a.escale[e];
+  for (u32 j = 0; j < ne; j++) {
+    const u32 as = a.lst[a.off[e] + j];
+    const u32 xi = a.per_tok ? as / INK_TOPK : as;
+    const i8 *xq = a.xq + (u64)xi * a.K;
+    const f32 *xd = a.xd + (u64)xi * (a.K / 32);
+    f32 sum = 0;
+    for (u32 i = 0; i < 5; i++) {
+      const u32 s = l + 32 * i;
+      if (s >= nsub) break;
+      const i32x4_ xv = *(const i32x4_ *)(xq + s * 16);
+      i32 si = 0;
+      si = __builtin_amdgcn_sudot4(true, wv[i][0], true, xv.x, si, false);
+      si = __builtin_amdgcn_sudot4(true, wv[i][1], true, xv.y, si, false);
+      si = __builtin_amdgcn_sudot4(true, wv[i][2], true, xv.z, si, false);
+      si = __builtin_amdgcn_sudot4(true, wv[i][3], true, xv.w, si, false);
+      sum += ws[i] * xd[s / 2] * (f32)si;
+    }
+    sum = wave_sum(sum);
+    if (l == 0) a.out[(u64)as * a.N + n] = sum * sc;
+  }
+}
+// grouped BF16 expert matvec (f32 activations): x per token (per_tok, stride K) or per assignment
+struct moebb_args { const bf16 *W; const u32 *cnt, *off, *lst; const f32 *x; f32 *out; u32 N, K, per_tok; };
+HD_KERNEL HD_BLOCK(256) void k_moe_bf16_b(moebb_args a) {
+  const u32 n = bid() * 8 + tid() / 32, l = lane(), e = bidy();
+  const u32 ne = a.cnt[e];
+  if (ne == 0 || n >= a.N) return;
+  const bf16 *row = a.W + ((u64)e * a.N + n) * a.K;
+  for (u32 j = 0; j < ne; j++) {
+    const u32 as = a.lst[a.off[e] + j];
+    const f32 *x = a.x + (u64)(a.per_tok ? as / INK_TOPK : as) * a.K;
+    f32 acc = 0;
+    for (u32 k = l; k < a.K; k += 32) acc += bf(row[k]) * x[k];
+    acc = wave_sum(acc);
+    if (l == 0) a.out[(u64)as * a.N + n] = acc;
+  }
+}
+// SITU per assignment: grid (5, T*8)
+HD_KERNEL HD_BLOCK(256) void k_situ_b(const f32 *gu, f32 *act) {
+  const u32 i = bid() * 256 + tid(), e = bidy();
+  if (i >= INK_FF) return;
+  const f32 g = gu[(u64)e * 2 * INK_FF + i], u = gu[(u64)e * 2 * INK_FF + INK_FF + i];
+  const f32 a = tanh_(g * (1.0f / INK_SITU_B)) * INK_SITU_B * sigmoid(g);
+  const f32 up = tanh_(u * (1.0f / INK_SITU_LB)) * INK_SITU_LB;
+  act[(u64)e * INK_FF + i] = a * up;
+}
+// combine per token: grid (9, T)
+HD_KERNEL HD_BLOCK(256) void k_combine_b(const f32 *dn, const f32 *w, f32 *out) {
+  const u32 i = bid() * 256 + tid(), tk = bidy();
+  const f32 *d = dn + (u64)tk * INK_TOPK * INK_D, *ww = w + tk * INK_TOPK;
+  f32 o = d[i] * ww[0];
+  for (u32 e = 1; e < INK_TOPK; e++) o = o + d[e * INK_D + i] * ww[e];
+  out[(u64)tk * INK_D + i] = o;
+}
+
+// ======================================================================== grouped MoE GEMM (WMMA)
+// tiles of 64 assignments of one expert x 128 output rows. tl[i] = (e << 16) | m0 for i < *ntl.
+HD_KERNEL HD_BLOCK(128) void k_moe_tiles(const u32 *cnt, u32 *tl, u32 *ntl) {
+  if (tid() != 0) return;
+  u32 n = 0;
+  for (u32 e = 0; e < INK_NE; e++) for (u32 m = 0; m < cnt[e]; m += 64) tl[n++] = (e << 16) | m;
+  ntl[0] = n;
+}
+HD_DEV v8f wmma_f16(i32x8 a, i32x8 b, v8f c) {
+  asm("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+v"(c) : "v"(a), "v"(b));
+  return c;
+}
+// fp4 nibble -> f16 high byte (magnitudes 0,1,2,3,4,6,8,12 -> 0x00,3C,40,42,44,46,48,4A; bit 3 = sign)
+HD_DEV u32 fp4_hi4(u32 nib4) {   // 4 nibbles in the low nibble of each byte -> 4 f16 high bytes
+  const u32 mag = nib4 & 0x07070707u, sgn = (nib4 & 0x08080808u) << 4;
+  return __builtin_amdgcn_perm(0x4A484644u, 0x42403C00u, mag) | sgn;
+}
+// NVFP4: weights decoded to f16 (exact: fp4 * ue4m3), activations q8 int8 -> f16 (exact), per-32 block x scale applied
+// to the f32 partial of each 32-wide K block. BF16: bf16 weights, f32 activations rounded to bf16.
+// out[a][n] for assignment a; x rows per token (a / 8) or per assignment.
+struct moemm_args { const void *W; const f32 *escale; const u32 *off, *lst, *tl, *ntl; const void *x; const f32 *xd; f32 *out; u32 N, K, per_tok; };
+template <int NV>
+HD_DEV void moe_mm(const moemm_args &a) {
+  constexpr u32 BM = 64, BN = 128, BK = 64, LD = BK + 8;
+  HD_SHARED u16 As[BM * LD];
+  HD_SHARED u16 Bs[BN * LD];
+  HD_SHARED f32 Xs[BM][2];
+  HD_SHARED u32 rows[BM];
+  if (bid() >= a.ntl[0]) return;
+  const u32 tv = a.tl[bid()], e = tv >> 16, m0 = tv & 0xffff;
+  const u32 t = tid(), w = t / 32, l = lane(), wm = w / 4, wn = w % 4;
+  const u32 n0 = bidy() * BN;
+  const u32 ne = a.off[e + 1] - a.off[e];   // off has NE+1 entries
+  if (t < BM) rows[t] = m0 + t < ne ? a.lst[a.off[e] + m0 + t] : 0xffffffffu;
+  sync();
+  v8f acc[2][2];
+  for (u32 i = 0; i < 2; i++) for (u32 j = 0; j < 2; j++) acc[i][j] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
+  // A loader: thread -> row t/4, 16 K values at (t%4)*16; B loader: thread -> row t/2, 32 K values at (t%2)*32
+  const u32 ar = t / 4, ac = (t % 4) * 16, br = t / 2, bc = (t % 2) * 32;
+  const u32 arow = rows[ar];
+  const u32 xi = arow == 0xffffffffu ? 0 : (a.per_tok ? arow / INK_TOPK : arow);
+  for (u32 k0 = 0; k0 < a.K; k0 += BK) {
+    u32 ap[8], bp[16];
+    if constexpr (NV) {
+      const i8 *xq = (const i8 *)a.x + (u64)xi * a.K + k0 + ac;
+      const i32x4_ v = arow == 0xffffffffu ? (i32x4_){0, 0, 0, 0} : *(const i32x4_ *)xq;
+      for (u32 b = 0; b < 4; b++) {
+        const i32 d = v[b];
+        const f16 h0 = (f16)(f32)(i8)(d), h1 = (f16)(f32)(i8)(d >> 8), h2 = (f16)(f32)(i8)(d >> 16), h3 = (f16)(f32)(i8)(d >> 24);
+        ap[b * 2] = (u32)__builtin_bit_cast(u16, h0) | ((u32)__builtin_bit_cast(u16, h1) << 16);
+        ap[b * 2 + 1] = (u32)__builtin_bit_cast(u16, h2) | ((u32)__builtin_bit_cast(u16, h3) << 16);
+      }
+      const u8 *blk = (const u8 *)a.W + (((u64)e * a.N + n0 + br) * (a.K / 64) + k0 / 64) * INK_NVB;
+      const bool bv = n0 + br < a.N;
+      // this thread: sub-blocks 2*(t%2) and 2*(t%2)+1 (32 values)
+      for (u32 sb = 0; sb < 2; sb++) {
+        const u32 s = (t % 2) * 2 + sb;
+        const u32 q0 = bv ? *(const u32 *)(blk + 4 + s * 8) : 0, q1 = bv ? *(const u32 *)(blk + 8 + s * 8) : 0;
+        const f32 scf = bv ? ue4m3(blk[s]) : 0.0f;
+        typedef f16 f16x2 __attribute__((ext_vector_type(2)));
+        const f16 sh = (f16)scf; const f16x2 s2 = {sh, sh};
+        // element j (0..7) = low nibble of byte j, element j+8 = high nibble of byte j
+        const u32 lo0 = fp4_hi4(q0 & 0x0f0f0f0fu), lo1 = fp4_hi4(q1 & 0x0f0f0f0fu);
+        const u32 hi0 = fp4_hi4((q0 >> 4) & 0x0f0f0f0fu), hi1 = fp4_hi4((q1 >> 4) & 0x0f0f0f0fu);
+        const u32 srcs[4] = { lo0, lo1, hi0, hi1 };   // elements 0-3, 4-7, 8-11, 12-15
+        for (u32 c = 0; c < 4; c++) {
+          const u32 hb = srcs[c];
+          const u32 p01 = __builtin_amdgcn_perm(hb, 0u, 0x050c040cu);   // f16 of elements 0,1 (low bytes 0)
+          const u32 p23 = __builtin_amdgcn_perm(hb, 0u, 0x070c060cu);
+          bp[sb * 8 + c * 2] = __builtin_bit_cast(u32, __builtin_bit_cast(f16x2, p01) * s2);
+          bp[sb * 8 + c * 2 + 1] = __builtin_bit_cast(u32, __builtin_bit_cast(f16x2, p23) * s2);
+        }
+      }
+      if (t < BM * 2) {
+        const u32 r = t / 2, rr = rows[r];
+        Xs[r][t % 2] = rr == 0xffffffffu ? 0.0f : a.xd[(u64)(a.per_tok ? rr / INK_TOPK : rr) * (a.K / 32) + k0 / 32 + t % 2];
+      }
+    } else {
+      const f32 *xr = (const f32 *)a.x + (u64)xi * a.K + k0 + ac;
+      for (u32 b = 0; b < 4; b++) {
+        const f32x4 v = arow == 0xffffffffu ? (f32x4){0, 0, 0, 0} : *(const f32x4 *)(xr + b * 4);
+        ap[b * 2] = f2bf(v.x) | (f2bf(v.y) << 16);
+        ap[b * 2 + 1] = f2bf(v.z) | (f2bf(v.w) << 16);
+      }
+      const bf16 *wr = (const bf16 *)a.W + ((u64)e * a.N + n0 + br) * a.K + k0 + bc;
+      const bool bv = n0 + br < a.N;
+      for (u32 b = 0; b < 4; b++) {
+        const u32x4 v = bv ? *(const u32x4 *)(wr + b * 8) : (u32x4){0, 0, 0, 0};
+        bp[b * 4] = v.x; bp[b * 4 + 1] = v.y; bp[b * 4 + 2] = v.z; bp[b * 4 + 3] = v.w;
+      }
+    }
+    sync();
+    *(u32x4 *)(As + ar * LD + ac) = (u32x4){ap[0], ap[1], ap[2], ap[3]};
+    *(u32x4 *)(As + ar * LD + ac + 8) = (u32x4){ap[4], ap[5], ap[6], ap[7]};
+    for (u32 b = 0; b < 4; b++) *(u32x4 *)(Bs + br * LD + bc + b * 8) = (u32x4){bp[b * 4], bp[b * 4 + 1], bp[b * 4 + 2], bp[b * 4 + 3]};
+    sync();
+    if constexpr (NV) {
+      for (u32 h = 0; h < 2; h++) {   // two 32-wide q8 blocks
+        v8f part[2][2];
+        for (u32 i = 0; i < 2; i++) for (u32 j = 0; j < 2; j++) part[i][j] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
+        for (u32 kk = h * 32; kk < h * 32 + 32; kk += 16) {
+          i32x8 fa[2], fb[2];
+          for (u32 i = 0; i < 2; i++) fa[i] = *(const i32x8 *)(As + (wm * 32 + i * 16 + (l & 15)) * LD + kk);
+          for (u32 j = 0; j < 2; j++) fb[j] = *(const i32x8 *)(Bs + (wn * 32 + j * 16 + (l & 15)) * LD + kk);
+          for (u32 i = 0; i < 2; i++) for (u32 j = 0; j < 2; j++) part[i][j] = wmma_f16(fa[i], fb[j], part[i][j]);
+        }
+        for (u32 i = 0; i < 2; i++)
+          for (u32 v = 0; v < 8; v++) {
+            const f32 xs = Xs[wm * 32 + i * 16 + 2 * v + (l >> 4)][h];
+            for (u32 j = 0; j < 2; j++) acc[i][j][v] += part[i][j][v] * xs;
+          }
+      }
+    } else {
+      for (u32 kk = 0; kk < BK; kk += 16) {
+        i32x8 fa[2], fb[2];
+        for (u32 i = 0; i < 2; i++) fa[i] = *(const i32x8 *)(As + (wm * 32 + i * 16 + (l & 15)) * LD + kk);
+        for (u32 j = 0; j < 2; j++) fb[j] = *(const i32x8 *)(Bs + (wn * 32 + j * 16 + (l & 15)) * LD + kk);
+        for (u32 i = 0; i < 2; i++) for (u32 j = 0; j < 2; j++) acc[i][j] = wmma_bf16(fa[i], fb[j], acc[i][j]);
+      }
+    }
+  }
+  const f32 sc = NV ? a.escale[e] : 1.0f;
+  for (u32 i = 0; i < 2; i++)
+    for (u32 j = 0; j < 2; j++) {
+      const u32 n = n0 + wn * 32 + j * 16 + (l & 15);
+      for (u32 v = 0; v < 8; v++) {
+        const u32 r = wm * 32 + i * 16 + 2 * v + (l >> 4), rr = rows[r];
+        if (rr != 0xffffffffu && n < a.N) a.out[(u64)rr * a.N + n] = acc[i][j][v] * sc;
+      }
+    }
+}
+HD_KERNEL HD_BLOCK(256) void k_moe_mm_nv(moemm_args a) { moe_mm<1>(a); }
+HD_KERNEL HD_BLOCK(256) void k_moe_mm_bf(moemm_args a) { moe_mm<0>(a); }
