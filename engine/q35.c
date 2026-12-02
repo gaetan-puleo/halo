@@ -160,7 +160,7 @@ static q35_step *st;
 #define PT 512u
 #endif
 static hd_kernel p_embed, p_norm, p_swiglu, p_gdn_in, p_attn_in, p_gate_up, p_out, p_down, p_test,
-                 p_conv, p_gprep, p_scan, p_gnorm, p_aprep, p_attn, p_gfused, p_test2, p_gpre, p_gscan3, p_gpre4, p_gscan4, p_gscan5, p_fa, p_cprep, p_cscan, p_gpre8, p_gscan7, p_gnorm8, p_gscan8, p_gscan9, p_fa2, p_gscan10, p_gscan11, p_gscan12, p_gscan13;
+                 p_conv, p_gprep, p_scan, p_gnorm, p_aprep, p_attn, p_gfused, p_test2, p_gpre, p_gscan3, p_gpre4, p_gscan4, p_gscan5, p_fa, p_cprep, p_cscan, p_gpre8, p_gscan7, p_gnorm8, p_gscan8, p_gscan9, p_fa2, p_gscan10, p_gscan11, p_gscan12, p_gscan13, p_gscan14, p_gnorm8c;
 static uint32_t *ptoks; static float *Xb, *Yb, *Cb, *QKb, *EBb, *Ob, *Gb, *Qrb; static _Float16 *Ab, *Ab2; static float *CHb;
 
 static uint64_t *pprof; static const char *pprof_name[1024]; static int pprof_n = -1;
@@ -189,7 +189,10 @@ static void prefill_chunk(const uint32_t *tk, uint32_t T, uint32_t pos0) {
     } else {
       { struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab, y->in.qs, y->in.sc, Yb, T }; disp(&p_gdn_in, (T + 127) / 128, (Q35_GIN + 127) / 128, 256, &a, 36);
         if (getenv("Q35_EXP_DOUBLE")) disp(&p_test2, (T + 127) / 128, (Q35_GIN + 63) / 64, 256, &a, 36); }
-      { struct { void *cw, *cs, *y, *dt, *sa, *nw, *s, *a; uint32_t t; } a = { y->conv_w, y->conv_s, Yb, y->dt_bias, y->ssm_a, y->ssm_norm, y->S, Ab, T }; if (!getenv("Q35_GDNF") && !getenv("Q35_GDNC") && !getenv("Q35_GDN3") && !getenv("Q35_GDN4") && !getenv("Q35_GDN5")) {   // default: pre8 + scan9 + gnorm8
+      { struct { void *cw, *cs, *y, *dt, *sa, *nw, *s, *a; uint32_t t; } a = { y->conv_w, y->conv_s, Yb, y->dt_bias, y->ssm_a, y->ssm_norm, y->S, Ab, T }; if (!getenv("Q35_NOSCAN14") && !getenv("Q35_GDNF") && !getenv("Q35_GDNC") && !getenv("Q35_GDN3") && !getenv("Q35_GDN4") && !getenv("Q35_GDN5") && !getenv("Q35_SCAN9") && !getenv("Q35_SCAN10") && !getenv("Q35_SCAN11") && !getenv("Q35_SCAN13") && !getenv("Q35_SCAN7") && !getenv("Q35_SCAN8")) {   // default: scan14 (pre fused) + gnorm8c
+          { struct { void *y, *cw, *cs, *dt, *sa, *s, *o; uint32_t t; } b = { Yb, y->conv_w, y->conv_s, y->dt_bias, y->ssm_a, y->S, Ob, T }; disp(&p_gscan14, Q35_GH, 4, 128, &b, 60); }
+          { struct { void *o, *y, *w, *a, *cs; uint32_t t; } b = { Ob, Yb, y->ssm_norm, Ab, y->conv_s, T }; disp(&p_gnorm8c, (T + 7) / 8, Q35_GH, 128, &b, 44); }
+        } else if (!getenv("Q35_GDNF") && !getenv("Q35_GDNC") && !getenv("Q35_GDN3") && !getenv("Q35_GDN4") && !getenv("Q35_GDN5")) {   // default: pre8 + scan12 + gnorm8
           { struct { void *y, *cw, *cs, *dt, *sa, *p, *eg; uint32_t t; } b = { Yb, y->conv_w, y->conv_s, y->dt_bias, y->ssm_a, Cb, EBb, T }; disp(&p_gpre8, (T + 7) / 8, Q35_GH, 128, &b, 60); }
           { struct { void *p, *eg, *s, *o, *y, *cs; uint32_t t; } b = { Cb, EBb, y->S, Ob, Yb, y->conv_s, T }; if (getenv("Q35_SCAN8")) disp(&p_gscan8, Q35_GH, 4, 32, &b, 52); else if (getenv("Q35_SCAN7")) disp(&p_gscan7, Q35_GH, 4, 32, &b, 52); else if (getenv("Q35_SCAN10")) disp(&p_gscan10, Q35_GH, 4, 128, &b, 52); else if (getenv("Q35_SCAN11")) disp(&p_gscan11, Q35_GH, 4, 64, &b, 52); else if (getenv("Q35_SCAN9")) disp(&p_gscan9, Q35_GH, 4, 64, &b, 52); else if (getenv("Q35_SCAN13")) disp(&p_gscan13, Q35_GH, 4, 256, &b, 52); else disp(&p_gscan12, Q35_GH, 4, 128, &b, 52); }
           { struct { void *o, *y, *w, *a; uint32_t t; } b = { Ob, Yb, y->ssm_norm, Ab, T }; disp(&p_gnorm8, (T + 7) / 8, Q35_GH, 128, &b, 36); }
@@ -398,7 +401,7 @@ int main(int argc, char **argv) {
       { &p_embed, "embed_b" }, { &p_norm, "norm_f16" }, { &p_swiglu, "swiglu_f16" }, { &p_gdn_in, "p_gdn_in" },
       { &p_attn_in, "p_attn_in" }, { &p_gate_up, "p_gate_up" }, { &p_out, "p_out" }, { &p_down, "p_down" }, { &p_test, "g_test" },
       { &p_conv, "conv_b" }, { &p_gprep, "gdn_prep_b" }, { &p_scan, "gdn_scan_b" }, { &p_gnorm, "gnorm_b" },
-      { &p_aprep, "attn_prep_b" }, { &p_attn, "attn_b" }, { &p_gfused, "gdn_fused_b" }, { &p_gpre, "gdn_pre_b" }, { &p_gscan3, "gdn_scan3_b" }, { &p_gpre4, "gdn_pre4_b" }, { &p_gscan4, "gdn_scan4_b" }, { &p_gscan5, "gdn_scan5_b" }, { &p_fa, "attn_fa_b" }, { &p_cprep, "gdn_chunk_prep" }, { &p_cscan, "gdn_chunk_scan" }, { &p_gpre8, "gdn_pre8_b" }, { &p_gscan7, "gdn_scan7_b" }, { &p_gnorm8, "gnorm8_b" }, { &p_gscan8, "gdn_scan8_b" }, { &p_gscan9, "gdn_scan9_b" }, { &p_fa2, "attn_fa2_b" }, { &p_gscan10, "gdn_scan10_b" }, { &p_gscan11, "gdn_scan11_b" }, { &p_gscan12, "gdn_scan12_b" }, { &p_gscan13, "gdn_scan13_b" } };
+      { &p_aprep, "attn_prep_b" }, { &p_attn, "attn_b" }, { &p_gfused, "gdn_fused_b" }, { &p_gpre, "gdn_pre_b" }, { &p_gscan3, "gdn_scan3_b" }, { &p_gpre4, "gdn_pre4_b" }, { &p_gscan4, "gdn_scan4_b" }, { &p_gscan5, "gdn_scan5_b" }, { &p_fa, "attn_fa_b" }, { &p_cprep, "gdn_chunk_prep" }, { &p_cscan, "gdn_chunk_scan" }, { &p_gpre8, "gdn_pre8_b" }, { &p_gscan7, "gdn_scan7_b" }, { &p_gnorm8, "gnorm8_b" }, { &p_gscan8, "gdn_scan8_b" }, { &p_gscan9, "gdn_scan9_b" }, { &p_fa2, "attn_fa2_b" }, { &p_gscan10, "gdn_scan10_b" }, { &p_gscan11, "gdn_scan11_b" }, { &p_gscan12, "gdn_scan12_b" }, { &p_gscan13, "gdn_scan13_b" }, { &p_gscan14, "gdn_scan14_b" }, { &p_gnorm8c, "gnorm8c_b" } };
     for (size_t i = 0; i < sizeof kp / sizeof *kp; i++) if (hd_kernel_get(cp, kp[i].n, kp[i].k)) DIE("kernel %s", kp[i].n);
     hd_kernel_get(cp, "p_gdn_in_none", &p_test2);
     if (getenv("Q35_EXP_NOSTORE")) hd_kernel_get(cp, "p_gdn_in_none", &p_gdn_in);   // timing experiment only

@@ -365,15 +365,18 @@ HD_DEV void gemm3(const f16 *HD_RESTRICT A, const i8 *HD_RESTRICT qs, const f16 
     if (ks + 1 < NK) gload(ks + 1);
 #pragma unroll
     for (u32 kk = 0; kk < BK; kk += 16) {
-      v16h a[TM], b[TN];
+      i32x8 a[TM], b[TN];
 #pragma unroll
-      for (u32 i = 0; i < TM; i++) a[i] = lds16(As[bf] + (wm * WTM + i * 16 + (l & 15)) * LD + kk);
+      for (u32 i = 0; i < TM; i++) a[i] = ldsi8(As[bf] + (wm * WTM + i * 16 + (l & 15)) * LD + kk);
 #pragma unroll
-      for (u32 j = 0; j < TN; j++) b[j] = lds16(Bs[bf] + (wn * WTN + j * 16 + (l & 15)) * LD + kk);
+      for (u32 j = 0; j < TN; j++) b[j] = ldsi8(Bs[bf] + (wn * WTN + j * 16 + (l & 15)) * LD + kk);
 #pragma unroll
       for (u32 i = 0; i < TM; i++)
 #pragma unroll
-        for (u32 j = 0; j < TN; j++) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[i], b[j], acc[i][j]);
+        for (u32 j = 0; j < TN; j++) {
+          if constexpr (TM * TN >= 8) acc[i][j] = wmma_ii(a[i], b[j], acc[i][j]);
+          else acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_bit_cast(v16h, a[i]), __builtin_bit_cast(v16h, b[j]), acc[i][j]);
+        }
     }
     if (ks + 1 < NK) sstore(bf ^ 1);
     sync();
@@ -2463,5 +2466,183 @@ HD_KERNEL HD_BLOCK(256) void gdn_scan13_b(const f32 *HD_RESTRICT P, const f32 *H
       const f32 n0 = at((i32)T), n1 = at((i32)T + 1), n2 = at((i32)T + 2);
       conv_s[c] = n0; conv_s[Q35_GQKV + c] = n1; conv_s[2 * Q35_GQKV + c] = n2;
     }
+  }
+}
+
+// ======================================================================== GDN scan14: pre8 fused into scan12
+// grid (16 heads, 4 column groups), 128 threads = 4 waves; wave w owns state rows [32w, 32w+32) of 32 columns and
+// computes conv+silu of q/k rows [32w, +32) (same lanes/reduction tree as gdn_pre8_b) plus v of its 32 columns.
+// Token t+1 is preprocessed during token t; its norm partials ride on the existing per-token barrier.
+// conv_s is NOT updated here (other column groups may still read it): gnorm8c_b does it afterwards.
+HD_DEV f32 xrow(f32 x) {   // lane l gets lane l^16's value
+  return __builtin_bit_cast(f32, __builtin_amdgcn_permlanex16(__builtin_bit_cast(i32, x), __builtin_bit_cast(i32, x), 0x76543210u, 0xfedcba98u, false, false));
+}
+HD_KERNEL HD_BLOCK(128) void gdn_scan14_b(const f32 *HD_RESTRICT Y, const f32 *HD_RESTRICT conv_w, const f32 *HD_RESTRICT conv_s,
+                                          const f32 *HD_RESTRICT dt_bias, const f32 *HD_RESTRICT ssm_a, f32 *HD_RESTRICT S,
+                                          f32 *HD_RESTRICT O, u32 T) {
+  HD_SHARED f32 part[2][4][2][32];
+  HD_SHARED f32 red[2][3][4];
+  const u32 h = bid(), w = tid() / 32, l = lane(), j = bidy() * 32 + l, i0 = w * 32;
+  f32 *Sh = S + (u64)h * Q35_GHD * Q35_GHD + (u64)i0 * Q35_GHD + j;
+  f32 st[32];
+#pragma unroll
+  for (u32 i = 0; i < 32; i++) st[i] = Sh[i * Q35_GHD];
+  const u32 cq = h * Q35_GHD + i0 + l, ck = Q35_GKD + cq, cv = 2 * Q35_GKD + h * Q35_GHD + j;
+  const f32x4 wq = *(const f32x4 *)(conv_w + cq * 4), wk = *(const f32x4 *)(conv_w + ck * 4), wv = *(const f32x4 *)(conv_w + cv * 4);
+  const f32 dtb = dt_bias[h], sa = ssm_a[h];
+  // conv window: x[0..2] = inputs t-3..t-1 for the next token to preprocess
+  f32 xq[3], xk[3], xv[3];
+#pragma unroll
+  for (u32 d = 0; d < 3; d++) { xq[d] = conv_s[d * Q35_GQKV + cq]; xk[d] = conv_s[d * Q35_GQKV + ck]; xv[d] = conv_s[d * Q35_GQKV + cv]; }
+  auto ldy = [&](u32 t, f32 &yq, f32 &yk, f32 &yv, f32 &ya, f32 &yb) {
+    const f32 *y = Y + (u64)t * Q35_GIN;
+    yq = y[cq]; yk = y[ck]; yv = y[cv];
+    ya = y[Q35_GQKV + Q35_GZ + Q35_GH + h]; yb = y[Q35_GQKV + Q35_GZ + h];
+  };
+  // stage: conv+silu for the token whose raw inputs are given; writes norm partials to red[pb]
+  f32 rq, rk, rv;
+  auto stage = [&](f32 yq, f32 yk, f32 yv, u32 pb) {
+    rq = silu(wq.x * xq[0] + wq.y * xq[1] + wq.z * xq[2] + wq.w * yq);
+    rk = silu(wk.x * xk[0] + wk.y * xk[1] + wk.z * xk[2] + wk.w * yk);
+    rv = silu(wv.x * xv[0] + wv.y * xv[1] + wv.z * xv[2] + wv.w * yv);
+    xq[0] = xq[1]; xq[1] = xq[2]; xq[2] = yq;
+    xk[0] = xk[1]; xk[1] = xk[2]; xk[2] = yk;
+    xv[0] = xv[1]; xv[1] = xv[2]; xv[2] = yv;
+    const f32 a = wave_sum(rq * rq), b = wave_sum(rk * rk), c = wave_sum(rq * rk);
+    if (l == 0) { red[pb][0][w] = a; red[pb][1][w] = b; red[pb][2][w] = c; }
+  };
+  // finish: after the barrier, normalized operands + gates for that token
+  f32 qq[2], kk[2], v, eg, beta, qk;
+  auto finish = [&](u32 pb, f32 ya, f32 yb, f32 *q2, f32 *k2, f32 &v_, f32 &eg_, f32 &beta_, f32 &qk_) {
+    const f32 sq = red[pb][0][0] + red[pb][0][1] + red[pb][0][2] + red[pb][0][3];
+    const f32 sk = red[pb][1][0] + red[pb][1][1] + red[pb][1][2] + red[pb][1][3];
+    const f32 sqk = red[pb][2][0] + red[pb][2][1] + red[pb][2][2] + red[pb][2][3];
+    const f32 nq = rsqrt_(sq + Q35_EPS), nk = rsqrt_(sk + Q35_EPS);
+    const f32 qn = rq * nq, kn = rk * nk, qx = xrow(qn), kx = xrow(kn);
+    q2[0] = l < 16 ? qn : qx; q2[1] = l < 16 ? qx : qn;
+    k2[0] = l < 16 ? kn : kx; k2[1] = l < 16 ? kx : kn;
+    v_ = rv;
+    const f32 a = ya + dtb;
+    const f32 sp = a > 20.0f ? a : __builtin_logf(1.0f + exp_(a));
+    eg_ = exp_(sp * sa);
+    beta_ = sigmoid(yb);
+    qk_ = sqk * nq * nk;
+  };
+  f32 y0q, y0k, y0v, y0a, y0b, y1q, y1k, y1v, y1a, y1b;
+  ldy(0, y0q, y0k, y0v, y0a, y0b);
+  ldy(T > 1 ? 1 : 0, y1q, y1k, y1v, y1a, y1b);
+  stage(y0q, y0k, y0v, 0);
+  sync();
+  finish(0, y0a, y0b, qq, kk, v, eg, beta, qk);
+  f32 gam = 1.0f;
+  for (u32 t = 0; t < T; t++) {
+    // raw inputs for t+2 in flight; preprocess t+1 now
+    f32 y2q, y2k, y2v, y2a, y2b;
+    ldy(t + 2 < T ? t + 2 : T - 1, y2q, y2k, y2v, y2a, y2b);
+    const u32 pn = (t + 1) & 1;
+    if (t + 1 < T) stage(y1q, y1k, y1v, pn);
+    f32 kv0 = 0, kv1 = 0, a0 = 0, a1 = 0;
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[0])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[1])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[0])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[1]));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[2])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[3])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[2])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[3]));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[4])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[5])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[4])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[5]));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[6])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[7])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[6])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[7]));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[8])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[9])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[8])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[9]));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[10])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[11])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[10])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[11]));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[12])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[13])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[12])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[13]));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[0]), "v"(st[14])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[0]), "v"(st[15])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[0]), "v"(st[14])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[0]), "v"(st[15]));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[16])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[17])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[16])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[17]));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[18])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[19])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[18])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[19]));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[20])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[21])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[20])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[21]));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[22])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[23])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[22])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[23]));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[24])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[25])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[24])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[25]));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[26])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[27])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[26])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[27]));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[28])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[29])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[28])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[29]));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(kv0) : "v"(kk[1]), "v"(st[30])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(kv1) : "v"(kk[1]), "v"(st[31])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(a0) : "v"(qq[1]), "v"(st[30])); asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(a1) : "v"(qq[1]), "v"(st[31]));
+    const u32 pb = t & 1;
+    part[pb][w][0][l] = kv0 + kv1;
+    part[pb][w][1][l] = a0 + a1;
+    sync();
+    f32 skv = part[pb][0][0][l], sa_ = part[pb][0][1][l];
+#pragma unroll
+    for (u32 ww = 1; ww < 4; ww++) { skv += part[pb][ww][0][l]; sa_ += part[pb][ww][1][l]; }
+    const f32 kvv = skv * gam, av = sa_ * gam;
+    const f32 delta = (v - eg * kvv) * beta;
+    if (w == 0) O[(u64)t * Q35_GZ + h * Q35_GHD + j] = (eg * av + qk * delta) * 0.08838834764831845f;
+    gam *= eg;
+    const f32 dg = delta / gam;
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(st[0]) : "v"(kk[0]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(st[1]) : "v"(kk[0]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(st[2]) : "v"(kk[0]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(st[3]) : "v"(kk[0]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(st[4]) : "v"(kk[0]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(st[5]) : "v"(kk[0]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(st[6]) : "v"(kk[0]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(st[7]) : "v"(kk[0]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(st[8]) : "v"(kk[0]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(st[9]) : "v"(kk[0]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(st[10]) : "v"(kk[0]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(st[11]) : "v"(kk[0]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(st[12]) : "v"(kk[0]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(st[13]) : "v"(kk[0]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(st[14]) : "v"(kk[0]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(st[15]) : "v"(kk[0]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:0 row_mask:0xf bank_mask:0xf" : "+v"(st[16]) : "v"(kk[1]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:1 row_mask:0xf bank_mask:0xf" : "+v"(st[17]) : "v"(kk[1]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:2 row_mask:0xf bank_mask:0xf" : "+v"(st[18]) : "v"(kk[1]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:3 row_mask:0xf bank_mask:0xf" : "+v"(st[19]) : "v"(kk[1]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:4 row_mask:0xf bank_mask:0xf" : "+v"(st[20]) : "v"(kk[1]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:5 row_mask:0xf bank_mask:0xf" : "+v"(st[21]) : "v"(kk[1]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:6 row_mask:0xf bank_mask:0xf" : "+v"(st[22]) : "v"(kk[1]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:7 row_mask:0xf bank_mask:0xf" : "+v"(st[23]) : "v"(kk[1]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:8 row_mask:0xf bank_mask:0xf" : "+v"(st[24]) : "v"(kk[1]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:9 row_mask:0xf bank_mask:0xf" : "+v"(st[25]) : "v"(kk[1]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:10 row_mask:0xf bank_mask:0xf" : "+v"(st[26]) : "v"(kk[1]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:11 row_mask:0xf bank_mask:0xf" : "+v"(st[27]) : "v"(kk[1]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:12 row_mask:0xf bank_mask:0xf" : "+v"(st[28]) : "v"(kk[1]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:13 row_mask:0xf bank_mask:0xf" : "+v"(st[29]) : "v"(kk[1]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:14 row_mask:0xf bank_mask:0xf" : "+v"(st[30]) : "v"(kk[1]), "v"(dg));
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:15 row_mask:0xf bank_mask:0xf" : "+v"(st[31]) : "v"(kk[1]), "v"(dg));
+    if ((t & 15) == 15) {
+#pragma unroll
+      for (u32 i = 0; i < 32; i++) st[i] *= gam;
+      gam = 1.0f;
+    }
+    if (t + 1 < T) finish(pn, y1a, y1b, qq, kk, v, eg, beta, qk);
+    y1q = y2q; y1k = y2k; y1v = y2v; y1a = y2a; y1b = y2b;
+  }
+#pragma unroll
+  for (u32 i = 0; i < 32; i++) Sh[i * Q35_GHD] = st[i] * gam;
+}
+
+// gnorm8c: gnorm8 + conv state update (after the scan), grid (ceil(T/8), 16), 128 threads
+HD_KERNEL HD_BLOCK(128) void gnorm8c_b(const f32 *HD_RESTRICT O, const f32 *HD_RESTRICT Y, const f32 *HD_RESTRICT w, f16 *HD_RESTRICT A,
+                                       f32 *HD_RESTRICT conv_s, u32 T) {
+  HD_SHARED f32 red[8][4];
+  const u32 t0 = bid() * 8, h = bidy(), j = tid(), wv = j / 32, l = lane();
+  if (bid() == 0) {
+    for (u32 ee = j; ee < 3 * Q35_GHD; ee += 128) {
+      const u32 c = (ee / Q35_GHD) * Q35_GKD + h * Q35_GHD + (ee % Q35_GHD);
+      const f32 o0 = conv_s[c], o1 = conv_s[Q35_GQKV + c], o2 = conv_s[2 * Q35_GQKV + c];
+      auto at = [&](i32 idx) -> f32 { return idx >= 3 ? Y[(u64)(idx - 3) * Q35_GIN + c] : (idx == 0 ? o0 : idx == 1 ? o1 : o2); };
+      const f32 n0 = at((i32)T), n1 = at((i32)T + 1), n2 = at((i32)T + 2);
+      conv_s[c] = n0; conv_s[Q35_GQKV + c] = n1; conv_s[2 * Q35_GQKV + c] = n2;
+    }
+  }
+  f32 o[8], z[8];
+#pragma unroll
+  for (u32 s_ = 0; s_ < 8; s_++) {
+    const u32 t = t0 + s_ < T ? t0 + s_ : T - 1;
+    o[s_] = O[(u64)t * Q35_GZ + h * Q35_GHD + j];
+    z[s_] = Y[(u64)t * Q35_GIN + Q35_GQKV + h * Q35_GHD + j];
+  }
+#pragma unroll
+  for (u32 s_ = 0; s_ < 8; s_++) { const f32 a = wave_sum(o[s_] * o[s_]); if (l == 0) red[s_][wv] = a; }
+  sync();
+  const f32 ww = w[j];
+#pragma unroll
+  for (u32 s_ = 0; s_ < 8; s_++) {
+    if (t0 + s_ >= T) break;
+    const f32 r = rsqrt_((red[s_][0] + red[s_][1] + red[s_][2] + red[s_][3]) * (1.0f / Q35_GHD) + Q35_EPS);
+    A[(u64)(t0 + s_) * Q35_GZ + h * Q35_GHD + j] = (f16)(o[s_] * r * ww * silu(z[s_]));
   }
 }
