@@ -720,7 +720,7 @@ HD_KERNEL HD_BLOCK(128) void gdn_pre4_b(const f32 *HD_RESTRICT Y, const f32 *HD_
     f32 *e = EQ + ((u64)t * Q35_GH + h) * 4;
     e[0] = exp_(sp * ssm_a[h]);
     e[1] = sigmoid(Y[(u64)t * Q35_GIN + Q35_GQKV + Q35_GZ + h]);
-    e[2] = qk; e[3] = 0;
+    e[2] = qk; e[3] = sp * ssm_a[h];   // log decay
   }
 }
 
@@ -886,6 +886,137 @@ HD_KERNEL HD_BLOCK(64) void attn_fa_b(const f32 *HD_RESTRICT Qr, const f32 *HD_R
       const u32 d = dt * 16 + (l & 15);
       const f32 gate = Y[(u64)qi * Q35_AIN + h * 512 + Q35_AHD + d];
       A[(u64)qi * (Q35_AQ * Q35_AHD) + h * Q35_AHD + d] = (f16)(o[dt][v] * il * sigmoid(gate));
+    }
+  }
+}
+
+// ======================================================================== chunked gated delta rule (C = 32)
+// Per chunk (parallel over chunks and heads):
+//   A_ij = b_i e^{G_i-G_j} k_i.k_j (j<i),  T = (I+A)^-1,  W = T diag(b e^G) K,  U = T diag(b) V,
+//   M_ij = e^{G_i-G_j} q_i.k_j (j<=i),  gam_i = e^{G_i},  gend_j = e^{G_C-G_j}
+// Sequential over chunks (parallel over heads x 16-column slices of S):
+//   D = U - W S0,  O = diag(gam) Q S0 + M D,  S = gam_C S0 + K^T diag(gend) D
+#define GC 32u
+#define CHS (GC * 128 * 2 + GC * GC + 2 * GC)   // W | U | M | gam | gend
+
+HD_KERNEL HD_BLOCK(256) void gdn_chunk_prep(const f32 *HD_RESTRICT P, const f32 *HD_RESTRICT EQ, f32 *HD_RESTRICT CH, u32 T) {
+  HD_SHARED f32 Ks[GC][129], Qs[GC][129], Vs[GC][129];
+  HD_SHARED f32 KK[GC][GC + 1], QK[GC][GC + 1], Tm[GC][GC + 1];
+  HD_SHARED f32 G[GC], B[GC];
+  const u32 c = bid(), h = bidy(), t = tid(), t0 = c * GC;
+  for (u32 e = t; e < GC * 128; e += 256) {
+    const u32 i = e / 128, d = e % 128;
+    const bool ok = t0 + i < T;
+    const f32 *p = P + ((u64)(t0 + i) * Q35_GH + h) * 384;
+    Qs[i][d] = ok ? p[d] : 0.0f; Ks[i][d] = ok ? p[128 + d] : 0.0f; Vs[i][d] = ok ? p[256 + d] : 0.0f;
+  }
+  if (t < GC) {
+    const bool ok = t0 + t < T;
+    const f32 *e = EQ + ((u64)(t0 + t) * Q35_GH + h) * 4;
+    G[t] = ok ? e[3] : 0.0f; B[t] = ok ? e[1] : 0.0f;
+  }
+  sync();
+  if (t == 0) { f32 acc = 0; for (u32 i = 0; i < GC; i++) { acc += G[i]; G[i] = acc; } }
+  for (u32 e = t; e < GC * GC; e += 256) {
+    const u32 i = e / GC, j = e % GC;
+    f32 kk = 0, qk = 0;
+#pragma unroll 8
+    for (u32 d = 0; d < 128; d++) { kk += Ks[i][d] * Ks[j][d]; qk += Qs[i][d] * Ks[j][d]; }
+    KK[i][j] = kk; QK[i][j] = qk;
+  }
+  sync();
+  f32 *ch = CH + ((u64)c * Q35_GH + h) * CHS;
+  for (u32 e = t; e < GC * GC; e += 256) {
+    const u32 i = e / GC, j = e % GC;
+    const f32 r = exp_(G[i] - G[j]);
+    KK[i][j] = j < i ? B[i] * r * KK[i][j] : 0.0f;              // A
+    ch[GC * 128 * 2 + e] = j <= i ? r * QK[i][j] : 0.0f;         // M
+  }
+  sync();
+  if (t < GC) {   // forward substitution, column t of T = (I+A)^-1
+    f32 col[GC];
+#pragma unroll
+    for (u32 i = 0; i < GC; i++) {
+      f32 v = (i == t) ? 1.0f : 0.0f;
+#pragma unroll
+      for (u32 j = 0; j < i; j++) v -= KK[i][j] * col[j];
+      col[i] = v;
+      Tm[i][t] = v;
+    }
+  }
+  sync();
+  {
+    const u32 d = t % 128;
+    for (u32 i = t / 128; i < GC; i += 2) {
+      f32 w = 0, u = 0;
+#pragma unroll 8
+      for (u32 j = 0; j <= i; j++) { const f32 tb = Tm[i][j] * B[j]; w += tb * exp_(G[j]) * Ks[j][d]; u += tb * Vs[j][d]; }
+      ch[i * 128 + d] = w;
+      ch[GC * 128 + i * 128 + d] = u;
+    }
+  }
+  if (t < GC) {
+    ch[GC * 128 * 2 + GC * GC + t] = exp_(G[t]);
+    ch[GC * 128 * 2 + GC * GC + GC + t] = exp_(G[GC - 1] - G[t]);
+  }
+}
+
+// grid (16 heads, 8 column slices of 16), 256 threads.
+HD_KERNEL HD_BLOCK(256) void gdn_chunk_scan(const f32 *HD_RESTRICT P, const f32 *HD_RESTRICT CH, f32 *HD_RESTRICT S,
+                                            f32 *HD_RESTRICT O, const f32 *HD_RESTRICT Y, f32 *HD_RESTRICT conv_s, u32 T) {
+  HD_SHARED f32 Ss[128][17];
+  HD_SHARED f32 Dl[GC][17];
+  const u32 h = bid(), cg = bidy(), t = tid();
+  f32 *Sh = S + (u64)h * Q35_GHD * Q35_GHD + cg * 16;
+  for (u32 e = t; e < 128 * 16; e += 256) Ss[e / 16][e % 16] = Sh[(e / 16) * Q35_GHD + e % 16];
+  sync();
+  const u32 nch = (T + GC - 1) / GC;
+  for (u32 c = 0; c < nch; c++) {
+    const u32 t0 = c * GC;
+    const f32 *ch = CH + ((u64)c * Q35_GH + h) * CHS;
+    const f32 *W = ch, *U = ch + GC * 128, *M = ch + GC * 128 * 2, *gam = M + GC * GC, *gend = gam + GC;
+    f32 qs0[2];
+#pragma unroll
+    for (u32 r = 0; r < 2; r++) {      // entries (i, cc): D and Q S0
+      const u32 e = t + r * 256, i = e / 16, cc = e % 16;
+      const bool ok = t0 + i < T;
+      const f32 *q = P + ((u64)(t0 + i) * Q35_GH + h) * 384;
+      f32 ws = 0, qsum = 0;
+#pragma unroll 8
+      for (u32 d = 0; d < 128; d++) { const f32 sv = Ss[d][cc]; ws += W[i * 128 + d] * sv; qsum += (ok ? q[d] : 0.0f) * sv; }
+      Dl[i][cc] = U[i * 128 + cg * 16 + cc] - ws;
+      qs0[r] = qsum;
+    }
+    sync();
+#pragma unroll
+    for (u32 r = 0; r < 2; r++) {
+      const u32 e = t + r * 256, i = e / 16, cc = e % 16;
+      f32 o = gam[i] * qs0[r];
+      for (u32 j = 0; j <= i; j++) o += M[i * GC + j] * Dl[j][cc];
+      if (t0 + i < T) O[(u64)(t0 + i) * Q35_GZ + h * Q35_GHD + cg * 16 + cc] = o * 0.08838834764831845f;
+    }
+    const f32 gC = gam[GC - 1];
+    for (u32 e = t; e < 128 * 16; e += 256) {
+      const u32 d = e / 16, cc = e % 16;
+      f32 sv = gC * Ss[d][cc];
+#pragma unroll 8
+      for (u32 j = 0; j < GC; j++) {
+        const bool ok = t0 + j < T;
+        const f32 kj = ok ? P[((u64)(t0 + j) * Q35_GH + h) * 384 + 128 + d] : 0.0f;
+        sv += kj * gend[j] * Dl[j][cc];
+      }
+      Ss[d][cc] = sv;
+    }
+    sync();
+  }
+  for (u32 e = t; e < 128 * 16; e += 256) Sh[(e / 16) * Q35_GHD + e % 16] = Ss[e / 16][e % 16];
+  if (cg == 0) {
+    for (u32 e = t; e < 3 * Q35_GHD; e += 256) {
+      const u32 c = (e / Q35_GHD) * Q35_GKD + h * Q35_GHD + (e % Q35_GHD);
+      const f32 o0 = conv_s[c], o1 = conv_s[Q35_GQKV + c], o2 = conv_s[2 * Q35_GQKV + c];
+      auto at = [&](i32 idx) -> f32 { return idx >= 3 ? Y[(u64)(idx - 3) * Q35_GIN + c] : (idx == 0 ? o0 : idx == 1 ? o1 : o2); };
+      const f32 n0 = at((i32)T), n1 = at((i32)T + 1), n2 = at((i32)T + 2);
+      conv_s[c] = n0; conv_s[Q35_GQKV + c] = n1; conv_s[2 * Q35_GQKV + c] = n2;
     }
   }
 }

@@ -160,8 +160,8 @@ static q35_step *st;
 #define PT 512u
 #endif
 static hd_kernel p_embed, p_norm, p_swiglu, p_gdn_in, p_attn_in, p_gate_up, p_out, p_down, p_test,
-                 p_conv, p_gprep, p_scan, p_gnorm, p_aprep, p_attn, p_gfused, p_test2, p_gpre, p_gscan3, p_gpre4, p_gscan4, p_gscan5, p_fa;
-static uint32_t *ptoks; static float *Xb, *Yb, *Cb, *QKb, *EBb, *Ob, *Gb, *Qrb; static _Float16 *Ab, *Ab2;
+                 p_conv, p_gprep, p_scan, p_gnorm, p_aprep, p_attn, p_gfused, p_test2, p_gpre, p_gscan3, p_gpre4, p_gscan4, p_gscan5, p_fa, p_cprep, p_cscan;
+static uint32_t *ptoks; static float *Xb, *Yb, *Cb, *QKb, *EBb, *Ob, *Gb, *Qrb; static _Float16 *Ab, *Ab2; static float *CHb;
 
 static uint64_t *pprof; static const char *pprof_name[1024]; static int pprof_n = -1;
 static const char *skip_list;
@@ -189,7 +189,12 @@ static void prefill_chunk(const uint32_t *tk, uint32_t T, uint32_t pos0) {
     } else {
       { struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab, y->in.qs, y->in.sc, Yb, T }; disp(&p_gdn_in, (T + 127) / 128, (Q35_GIN + 63) / 64, 256, &a, 36);
         if (getenv("Q35_EXP_DOUBLE")) disp(&p_test2, (T + 127) / 128, (Q35_GIN + 63) / 64, 256, &a, 36); }
-      { struct { void *cw, *cs, *y, *dt, *sa, *nw, *s, *a; uint32_t t; } a = { y->conv_w, y->conv_s, Yb, y->dt_bias, y->ssm_a, y->ssm_norm, y->S, Ab, T }; if (getenv("Q35_GDN4") || getenv("Q35_GDN5")) {
+      { struct { void *cw, *cs, *y, *dt, *sa, *nw, *s, *a; uint32_t t; } a = { y->conv_w, y->conv_s, Yb, y->dt_bias, y->ssm_a, y->ssm_norm, y->S, Ab, T }; if (getenv("Q35_GDNC")) {   // chunked gated delta rule
+          { struct { void *y, *cw, *cs, *dt, *sa, *p, *eg; } b = { Yb, y->conv_w, y->conv_s, y->dt_bias, y->ssm_a, Cb, EBb }; disp(&p_gpre4, T, Q35_GH, 128, &b, sizeof b); }
+          { struct { void *p, *eq, *ch; uint32_t t; } b = { Cb, EBb, CHb, T }; disp(&p_cprep, (T + 31) / 32, Q35_GH, 256, &b, 28); }
+          { struct { void *p, *ch, *s, *o, *y, *cs; uint32_t t; } b = { Cb, CHb, y->S, Ob, Yb, y->conv_s, T }; disp(&p_cscan, Q35_GH, 8, 256, &b, 52); }
+          { struct { void *o, *y, *w, *a; } b = { Ob, Yb, y->ssm_norm, Ab }; disp(&p_gnorm, T, Q35_GH, 128, &b, sizeof b); }
+        } else if (getenv("Q35_GDN4") || getenv("Q35_GDN5")) {
           { struct { void *y, *cw, *cs, *dt, *sa, *p, *eg; } b = { Yb, y->conv_w, y->conv_s, y->dt_bias, y->ssm_a, Cb, EBb }; disp(&p_gpre4, T, Q35_GH, 128, &b, sizeof b); }
           { struct { void *p, *eg, *s, *o, *y, *cs; uint32_t t; } b = { Cb, EBb, y->S, Ob, Yb, y->conv_s, T }; disp(getenv("Q35_GDN5") ? &p_gscan5 : &p_gscan4, Q35_GH, 4, 32, &b, 52); }
           { struct { void *o, *y, *w, *a; } b = { Ob, Yb, y->ssm_norm, Ab }; disp(&p_gnorm, T, Q35_GH, 128, &b, sizeof b); }
@@ -367,7 +372,7 @@ int main(int argc, char **argv) {
 #define PA(var, bytes) do { var = (void *)pp; pp += (((size_t)(bytes)) + 4095) & ~(size_t)4095; } while (0)
     PA(ptoks, Q35_MAXCTX * 4); PA(Xb, PT * Q35_D * 4); PA(Yb, PT * Q35_GIN * 4); PA(Cb, PT * Q35_GH * 384 * 4);
     PA(QKb, PT * Q35_GH * 256 * 4); PA(EBb, PT * Q35_GH * 4 * 4); PA(Ob, PT * Q35_GZ * 4); PA(Gb, PT * 2 * Q35_FF * 4);
-    PA(Qrb, PT * Q35_AQ * Q35_AHD * 4); PA(Ab, PT * Q35_FF * 2); PA(Ab2, PT * Q35_FF * 2);
+    PA(Qrb, PT * Q35_AQ * Q35_AHD * 4); PA(Ab, PT * Q35_FF * 2); PA(Ab2, PT * Q35_FF * 2); PA(CHb, (PT / 32) * Q35_GH * (32 * 128 * 2 + 32 * 32 + 64) * 4);
     if ((size_t)(pp - (uint8_t *)pbuf.ptr) > pbuf.size) DIE("prefill buffers too small");
   }
   hd_buf stb; if (hd_alloc(dev, sizeof(q35_step), HD_MEM_UNCACHED, &stb)) DIE("step alloc");
@@ -389,7 +394,7 @@ int main(int argc, char **argv) {
       { &p_embed, "embed_b" }, { &p_norm, "norm_f16" }, { &p_swiglu, "swiglu_f16" }, { &p_gdn_in, "p_gdn_in" },
       { &p_attn_in, "p_attn_in" }, { &p_gate_up, "p_gate_up" }, { &p_out, "p_out" }, { &p_down, "p_down" }, { &p_test, "g_test" },
       { &p_conv, "conv_b" }, { &p_gprep, "gdn_prep_b" }, { &p_scan, "gdn_scan_b" }, { &p_gnorm, "gnorm_b" },
-      { &p_aprep, "attn_prep_b" }, { &p_attn, "attn_b" }, { &p_gfused, "gdn_fused_b" }, { &p_gpre, "gdn_pre_b" }, { &p_gscan3, "gdn_scan3_b" }, { &p_gpre4, "gdn_pre4_b" }, { &p_gscan4, "gdn_scan4_b" }, { &p_gscan5, "gdn_scan5_b" }, { &p_fa, "attn_fa_b" } };
+      { &p_aprep, "attn_prep_b" }, { &p_attn, "attn_b" }, { &p_gfused, "gdn_fused_b" }, { &p_gpre, "gdn_pre_b" }, { &p_gscan3, "gdn_scan3_b" }, { &p_gpre4, "gdn_pre4_b" }, { &p_gscan4, "gdn_scan4_b" }, { &p_gscan5, "gdn_scan5_b" }, { &p_fa, "attn_fa_b" }, { &p_cprep, "gdn_chunk_prep" }, { &p_cscan, "gdn_chunk_scan" } };
     for (size_t i = 0; i < sizeof kp / sizeof *kp; i++) if (hd_kernel_get(cp, kp[i].n, kp[i].k)) DIE("kernel %s", kp[i].n);
     hd_kernel_get(cp, "p_gdn_in_none", &p_test2);
     if (getenv("Q35_EXP_NOSTORE")) hd_kernel_get(cp, "p_gdn_in_none", &p_gdn_in);   // timing experiment only
