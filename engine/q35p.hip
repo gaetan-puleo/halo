@@ -834,8 +834,12 @@ HD_DEV void attn_fa_impl(u32 qt, const f32 *HD_RESTRICT Qr, const f32 *HD_RESTRI
 
   for (u32 k0 = 0; k0 < nkeys; k0 += BK) {
     sync();
+#ifndef FAX
+#define FAX 0
+#endif
+    if (FAX != 1 || k0 == 0)
     for (u32 e = t; e < (BK / 2) * (D / 8); e += 64) {   // key pairs x 8-wide d chunks
-      const u32 kp = e / (D / 8), c = (e % (D / 8)) * 8, ka = k0 + 2 * kp, kb = ka + 1;
+      const u32 kp = e % (BK / 2), c = (e / (BK / 2)) * 8, ka = k0 + 2 * kp, kb = ka + 1;   // lanes walk key pairs: conflict-free V^T stores
       v8h k_a = {}, k_b = {}, v_a = {}, v_b = {};
       if (ka < nkeys) { k_a = *(const v8h *)(kc + ((u64)ka * Q35_AKV + g) * D + c); v_a = *(const v8h *)(vc + ((u64)ka * Q35_AKV + g) * D + c); }
       if (kb < nkeys) { k_b = *(const v8h *)(kc + ((u64)kb * Q35_AKV + g) * D + c); v_b = *(const v8h *)(vc + ((u64)kb * Q35_AKV + g) * D + c); }
@@ -887,7 +891,7 @@ HD_DEV void attn_fa_impl(u32 qt, const f32 *HD_RESTRICT Qr, const f32 *HD_RESTRI
     __builtin_amdgcn_wave_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
 #pragma unroll
-    for (u32 kc2 = 0; kc2 < 2; kc2++) {
+    for (u32 kc2 = 0; kc2 < (FAX == 2 ? 0 : 2); kc2++) {
       v16h a;
       const f16 *pa = Ps[w] + (l & 15) * LDP + kc2 * 16;
       a = lds16(pa);
@@ -1713,6 +1717,139 @@ HD_KERNEL HD_BLOCK(64) void gdn_scan9_b(const f32 *HD_RESTRICT P, const f32 *HD_
       auto at = [&](i32 idx) -> f32 { return idx >= 3 ? Y[(u64)(idx - 3) * Q35_GIN + c] : (idx == 0 ? o0 : idx == 1 ? o1 : o2); };
       const f32 n0 = at((i32)T), n1 = at((i32)T + 1), n2 = at((i32)T + 2);
       conv_s[c] = n0; conv_s[Q35_GQKV + c] = n1; conv_s[2 * Q35_GQKV + c] = n2;
+    }
+  }
+}
+
+#ifndef FA2_ALWAYS
+#define FA2_ALWAYS 0
+#endif
+#ifndef FA2_NOPF
+#define FA2_NOPF 1
+#endif
+#ifndef FA2_GRP
+#define FA2_GRP 4
+#endif
+// ======================================================================== flash attention v2 (prefill)
+// grid (ceil(T/16), Q35_AKV), 128 threads = 4 waves; wave w = query head g*4+w on the same 16 queries,
+// so each K/V tile (16 keys) is loaded once for the whole GQA group. Next tile prefetched in registers.
+HD_KERNEL HD_BLOCK(128) void attn_fa2_b(const f32 *HD_RESTRICT Qr, const f32 *HD_RESTRICT Y, const f16 *HD_RESTRICT kc,
+                                        const f16 *HD_RESTRICT vc, f16 *HD_RESTRICT A, u32 pos0, u32 T) {
+  constexpr u32 BQ = 16, BK = 16, D = Q35_AHD, LDQ = D + 8, LDK = D + 8, LDV = BK + 8, LDP = BK + 8;
+  HD_SHARED f16 Qs[4][BQ * LDQ];
+  HD_SHARED f16 Ks[BK * LDK];
+  HD_SHARED f16 VTs[D * LDV];
+  HD_SHARED f16 Ps[4][16 * LDP];
+  const u32 g = bidy(), t = tid(), w = t / 32, l = lane(), h = g * (Q35_AQ / Q35_AKV) + w;
+  const u32 q0 = bid() * BQ;
+  for (u32 e = l; e < BQ * D / 4; e += 32) {
+    const u32 row = e / (D / 4), c = (e % (D / 4)) * 4;
+    f32x4 v = {0, 0, 0, 0};
+    if (q0 + row < T) v = *(const f32x4 *)(Qr + ((u64)(q0 + row) * Q35_AQ + h) * D + c);
+    f16 *d = Qs[w] + row * LDQ + c;
+    d[0] = (f16)(v.x * 0.0625f); d[1] = (f16)(v.y * 0.0625f); d[2] = (f16)(v.z * 0.0625f); d[3] = (f16)(v.w * 0.0625f);
+  }
+  v8f o[16];
+#pragma unroll
+  for (u32 i = 0; i < 16; i++) o[i] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
+  f32 m[8], ls[8];
+#pragma unroll
+  for (u32 v = 0; v < 8; v++) { m[v] = -__builtin_inff(); ls[v] = 0; }
+  const u32 qlast = (q0 + BQ < T ? q0 + BQ : T) - 1;
+  const u32 nkeys = pos0 + qlast + 1;
+  // loader mapping: key pair kp = t % 8, d chunk c = (t / 8) * 8 + it * 128
+  const u32 kp = t % (BK / 2), cb = (t / (BK / 2)) * 8;
+  v8h ra[2][2];   // prefetched K (next tile)
+  // keys >= nkeys are clamped to nkeys-1 (finite data); their scores are masked to -inf, so p = 0 exactly
+  const f16 *kbase = kc + g * D + cb, *vbase = vc + g * D + cb;
+  auto kidx = [&](u32 k) -> u32 { return (k < nkeys ? k : nkeys - 1) * (Q35_AKV * D); };
+  auto load = [&](u32 k0) {
+    const u32 oa = kidx(k0 + 2 * kp), ob = kidx(k0 + 2 * kp + 1);
+#pragma unroll
+    for (u32 it = 0; it < 2; it++) {
+      ra[it][0] = *(const v8h *)(kbase + oa + it * 128);
+      ra[it][1] = *(const v8h *)(kbase + ob + it * 128);
+    }
+  };
+  load(0);
+  for (u32 k0 = 0; k0 < nkeys; k0 += BK) {
+    v8h vv[2][2];
+    if (FA2_NOPF) load(k0);
+    {
+      const u32 oa = kidx(k0 + 2 * kp), ob = kidx(k0 + 2 * kp + 1);
+#pragma unroll
+      for (u32 it = 0; it < 2; it++) {
+        vv[it][0] = *(const v8h *)(vbase + oa + it * 128);
+        vv[it][1] = *(const v8h *)(vbase + ob + it * 128);
+      }
+    }
+    sync();
+#pragma unroll
+    for (u32 it = 0; it < 2; it++) {
+      const u32 c = cb + it * 128;
+      *(v8h *)(Ks + (2 * kp) * LDK + c) = ra[it][0];
+      *(v8h *)(Ks + (2 * kp + 1) * LDK + c) = ra[it][1];
+#pragma unroll
+      for (u32 i = 0; i < 8; i++) {
+        typedef f16 f16x2 __attribute__((ext_vector_type(2)));
+        *(f16x2 *)(VTs + (c + i) * LDV + 2 * kp) = (f16x2){vv[it][0][i], vv[it][1][i]};
+      }
+    }
+    sync();
+    v8f sc = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+    for (u32 d0 = 0; d0 < D; d0 += 16) {
+      sc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(lds16(Qs[w] + (l & 15) * LDQ + d0), lds16(Ks + (l & 15) * LDK + d0), sc);
+      if ((d0 / 16) % FA2_GRP == FA2_GRP - 1) asm volatile("" ::: "memory");   // bound load hoisting (VGPR pressure)
+    }
+    if (!FA2_NOPF && k0 + BK < nkeys) load(k0 + BK);
+    f32 al[8];
+    bool chg = false;
+#pragma unroll
+    for (u32 v = 0; v < 8; v++) {
+      const u32 row = 2 * v + (l >> 4);
+      const u32 qpos = pos0 + q0 + row;
+      f32 s0 = sc[v];
+      if (k0 + (l & 15) > qpos) s0 = -__builtin_inff();
+      f32 mx = s0;
+      mx = __builtin_fmaxf(mx, shfl_xor(mx, 1)); mx = __builtin_fmaxf(mx, shfl_xor(mx, 2));
+      mx = __builtin_fmaxf(mx, shfl_xor(mx, 4)); mx = __builtin_fmaxf(mx, shfl_xor(mx, 8));
+      const f32 mn = __builtin_fmaxf(m[v], mx);
+      chg |= mn != m[v];
+      al[v] = exp_(m[v] - mn);
+      const f32 p0 = exp_(s0 - mn);
+      ls[v] = ls[v] * al[v] + p0;   // per-lane partial row sum, reduced over the 16 lanes at the end
+      m[v] = mn;
+      Ps[w][row * LDP + (l & 15)] = (f16)p0;
+    }
+    if (FA2_ALWAYS || __builtin_amdgcn_ballot_w32(chg)) {   // alpha == 1 exactly when no max changed: skipping is exact
+#pragma unroll
+      for (u32 v = 0; v < 8; v++)
+#pragma unroll
+        for (u32 dt = 0; dt < 16; dt++) o[dt][v] *= al[v];
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+    const v16h pa = lds16(Ps[w] + (l & 15) * LDP);
+#pragma unroll
+    for (u32 dt = 0; dt < 16; dt++) {
+      o[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, lds16(VTs + (dt * 16 + (l & 15)) * LDV), o[dt]);
+      if (dt % FA2_GRP == FA2_GRP - 1) asm volatile("" ::: "memory");
+    }
+  }
+#pragma unroll
+  for (u32 v = 0; v < 8; v++) {
+    const u32 row = 2 * v + (l >> 4), qi = q0 + row;
+    if (qi >= T) continue;
+    f32 rs = ls[v];
+    rs += shfl_xor(rs, 1); rs += shfl_xor(rs, 2); rs += shfl_xor(rs, 4); rs += shfl_xor(rs, 8);
+    const f32 il = 1.0f / rs;
+#pragma unroll
+    for (u32 dt = 0; dt < 16; dt++) {
+      const u32 d = dt * 16 + (l & 15);
+      const f32 gate = Y[(u64)qi * Q35_AIN + h * 512 + Q35_AHD + d];
+      A[(u64)qi * (Q35_AQ * Q35_AHD) + h * Q35_AHD + d] = (f16)(o[dt][v] * il * sigmoid(gate));
     }
   }
 }
