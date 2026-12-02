@@ -156,9 +156,11 @@ static float *x, *gin, *ob, *hb, *ain, *qr, *logits; static uint64_t *part, *par
 static q35_step *st;
 
 // ---- batched prefill
+#ifndef PT
 #define PT 512u
+#endif
 static hd_kernel p_embed, p_norm, p_swiglu, p_gdn_in, p_attn_in, p_gate_up, p_out, p_down, p_test,
-                 p_conv, p_gprep, p_scan, p_gnorm, p_aprep, p_attn, p_gfused, p_test2, p_gpre, p_gscan3, p_gpre4, p_gscan4, p_gscan5;
+                 p_conv, p_gprep, p_scan, p_gnorm, p_aprep, p_attn, p_gfused, p_test2, p_gpre, p_gscan3, p_gpre4, p_gscan4, p_gscan5, p_fa;
 static uint32_t *ptoks; static float *Xb, *Yb, *Cb, *QKb, *EBb, *Ob, *Gb, *Qrb; static _Float16 *Ab, *Ab2;
 
 static uint64_t *pprof; static const char *pprof_name[1024]; static int pprof_n = -1;
@@ -182,7 +184,8 @@ static void prefill_chunk(const uint32_t *tk, uint32_t T, uint32_t pos0) {
     if (q35_is_attn(l)) {
       { struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab, y->in.qs, y->in.sc, Yb, T }; disp(&p_attn_in, (T + 127) / 128, (Q35_AIN + 63) / 64, 256, &a, 36); }
       { struct { void *y, *qn, *kn, *qr, *kc, *vc; uint32_t pos0; } a = { Yb, y->q_norm, y->k_norm, Qrb, y->kc, y->vc, pos0 }; disp(&p_aprep, T, Q35_AQ + Q35_AKV, 256, &a, 52); }
-      { struct { void *qr, *y, *kc, *vc, *a; uint32_t pos0, t; } a = { Qrb, Yb, y->kc, y->vc, Ab, pos0, T }; disp(&p_attn, (T + 31) / 32, Q35_AQ, 256, &a, 48); }
+      { struct { void *qr, *y, *kc, *vc, *a; uint32_t pos0, t; } a = { Qrb, Yb, y->kc, y->vc, Ab, pos0, T };
+        if (!getenv("Q35_NOFA")) disp(&p_fa, (T + 31) / 32, Q35_AQ, 64, &a, 48); else disp(&p_attn, (T + 31) / 32, Q35_AQ, 256, &a, 48); }
     } else {
       { struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab, y->in.qs, y->in.sc, Yb, T }; disp(&p_gdn_in, (T + 127) / 128, (Q35_GIN + 63) / 64, 256, &a, 36);
         if (getenv("Q35_EXP_DOUBLE")) disp(&p_test2, (T + 127) / 128, (Q35_GIN + 63) / 64, 256, &a, 36); }
@@ -358,7 +361,7 @@ int main(int argc, char **argv) {
   load_model(&g);
   x = dalloc(Q35_D * 4); gin = dalloc(Q35_GIN * 4); ob = dalloc(2048 * 4); hb = dalloc(2 * Q35_FF * 4);
   ain = dalloc(Q35_AIN * 4); qr = dalloc(Q35_AQ * Q35_AHD * 4); logits = dalloc((size_t)Q35_V * 4); part = dalloc(NPART * 8); part2 = dalloc(256 * 8);
-  hd_buf pbuf; if (hd_alloc(dev, (size_t)150 << 20, HD_MEM_CACHED, &pbuf)) DIE("prefill alloc");
+  hd_buf pbuf; if (hd_alloc(dev, (size_t)PT * 300 * 1024, HD_MEM_CACHED, &pbuf)) DIE("prefill alloc");
   {
     uint8_t *pp = pbuf.ptr;
 #define PA(var, bytes) do { var = (void *)pp; pp += (((size_t)(bytes)) + 4095) & ~(size_t)4095; } while (0)
@@ -386,7 +389,7 @@ int main(int argc, char **argv) {
       { &p_embed, "embed_b" }, { &p_norm, "norm_f16" }, { &p_swiglu, "swiglu_f16" }, { &p_gdn_in, "p_gdn_in" },
       { &p_attn_in, "p_attn_in" }, { &p_gate_up, "p_gate_up" }, { &p_out, "p_out" }, { &p_down, "p_down" }, { &p_test, "g_test" },
       { &p_conv, "conv_b" }, { &p_gprep, "gdn_prep_b" }, { &p_scan, "gdn_scan_b" }, { &p_gnorm, "gnorm_b" },
-      { &p_aprep, "attn_prep_b" }, { &p_attn, "attn_b" }, { &p_gfused, "gdn_fused_b" }, { &p_gpre, "gdn_pre_b" }, { &p_gscan3, "gdn_scan3_b" }, { &p_gpre4, "gdn_pre4_b" }, { &p_gscan4, "gdn_scan4_b" }, { &p_gscan5, "gdn_scan5_b" } };
+      { &p_aprep, "attn_prep_b" }, { &p_attn, "attn_b" }, { &p_gfused, "gdn_fused_b" }, { &p_gpre, "gdn_pre_b" }, { &p_gscan3, "gdn_scan3_b" }, { &p_gpre4, "gdn_pre4_b" }, { &p_gscan4, "gdn_scan4_b" }, { &p_gscan5, "gdn_scan5_b" }, { &p_fa, "attn_fa_b" } };
     for (size_t i = 0; i < sizeof kp / sizeof *kp; i++) if (hd_kernel_get(cp, kp[i].n, kp[i].k)) DIE("kernel %s", kp[i].n);
     hd_kernel_get(cp, "p_gdn_in_none", &p_test2);
     if (getenv("Q35_EXP_NOSTORE")) hd_kernel_get(cp, "p_gdn_in_none", &p_gdn_in);   // timing experiment only
