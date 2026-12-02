@@ -1184,3 +1184,535 @@ HD_KERNEL HD_BLOCK(256) void samp_final_r(const u64 *HD_RESTRICT part, const u64
   b = block_max64(b, red);
   if (tid() == 0) out[i] = 0xffffffffu - (u32)b;
 }
+
+// ======================================================================== GDN v7
+// pre8: grid (ceil(T/8), 16), 128 threads: 8 tokens per workgroup (loads of all 8 tokens in flight).
+HD_KERNEL HD_BLOCK(128) void gdn_pre8_b(const f32 *HD_RESTRICT Y, const f32 *HD_RESTRICT conv_w, const f32 *HD_RESTRICT conv_s,
+                                        const f32 *HD_RESTRICT dt_bias, const f32 *HD_RESTRICT ssm_a, f32 *HD_RESTRICT P,
+                                        f32 *HD_RESTRICT EQ, u32 T) {
+  HD_SHARED f32 red[3][8][4];
+  const u32 t0 = bid() * 8, h = bidy(), j = tid(), w = j / 32, l = lane();
+  f32 r[3][8];
+#pragma unroll
+  for (u32 c3 = 0; c3 < 3; c3++) {
+    const u32 c = c3 * Q35_GKD + h * Q35_GHD + j;
+    const f32x4 wv = *(const f32x4 *)(conv_w + c * 4);
+    f32 x[11];   // inputs t0-3 .. t0+7
+#pragma unroll
+    for (u32 d = 0; d < 11; d++) {
+      const i32 tt = (i32)t0 - 3 + (i32)d;
+      x[d] = tt < 0 ? conv_s[(u32)(3 + tt) * Q35_GQKV + c] : (tt < (i32)T ? Y[(u64)tt * Q35_GIN + c] : 0.0f);
+    }
+#pragma unroll
+    for (u32 s_ = 0; s_ < 8; s_++) r[c3][s_] = silu(wv.x * x[s_] + wv.y * x[s_ + 1] + wv.z * x[s_ + 2] + wv.w * x[s_ + 3]);
+  }
+  // per token: |q|^2, |k|^2, q.k  -> wave partials -> LDS
+#pragma unroll
+  for (u32 s_ = 0; s_ < 8; s_++) {
+    f32 a = wave_sum(r[0][s_] * r[0][s_]), b = wave_sum(r[1][s_] * r[1][s_]), cqk = wave_sum(r[0][s_] * r[1][s_]);
+    if (l == 0) { red[0][s_][w] = a; red[1][s_][w] = b; red[2][s_][w] = cqk; }
+  }
+  sync();
+#pragma unroll
+  for (u32 s_ = 0; s_ < 8; s_++) {
+    const u32 t = t0 + s_;
+    if (t >= T) break;
+    const f32 sq = red[0][s_][0] + red[0][s_][1] + red[0][s_][2] + red[0][s_][3];
+    const f32 sk = red[1][s_][0] + red[1][s_][1] + red[1][s_][2] + red[1][s_][3];
+    const f32 sqk = red[2][s_][0] + red[2][s_][1] + red[2][s_][2] + red[2][s_][3];
+    const f32 rq = rsqrt_(sq + Q35_EPS), rk = rsqrt_(sk + Q35_EPS);
+    f32 *o = P + ((u64)t * Q35_GH + h) * 384;
+    o[j] = r[0][s_] * rq; o[128 + j] = r[1][s_] * rk; o[256 + j] = r[2][s_];
+    if (j == 0) {
+      const f32 a = Y[(u64)t * Q35_GIN + Q35_GQKV + Q35_GZ + Q35_GH + h] + dt_bias[h];
+      const f32 sp = a > 20.0f ? a : __builtin_logf(1.0f + exp_(a));
+      f32 *e = EQ + ((u64)t * Q35_GH + h) * 4;
+      e[0] = exp_(sp * ssm_a[h]);
+      e[1] = sigmoid(Y[(u64)t * Q35_GIN + Q35_GQKV + Q35_GZ + h]);
+      e[2] = sqk * rq * rk; e[3] = sp * ssm_a[h];
+    }
+  }
+}
+
+// gnorm8: grid (ceil(T/8), 16), 128 threads
+HD_KERNEL HD_BLOCK(128) void gnorm8_b(const f32 *HD_RESTRICT O, const f32 *HD_RESTRICT Y, const f32 *HD_RESTRICT w, f16 *HD_RESTRICT A, u32 T) {
+  HD_SHARED f32 red[8][4];
+  const u32 t0 = bid() * 8, h = bidy(), j = tid(), wv = j / 32, l = lane();
+  f32 o[8], z[8];
+#pragma unroll
+  for (u32 s_ = 0; s_ < 8; s_++) {
+    const u32 t = t0 + s_ < T ? t0 + s_ : T - 1;
+    o[s_] = O[(u64)t * Q35_GZ + h * Q35_GHD + j];
+    z[s_] = Y[(u64)t * Q35_GIN + Q35_GQKV + h * Q35_GHD + j];
+  }
+#pragma unroll
+  for (u32 s_ = 0; s_ < 8; s_++) { const f32 a = wave_sum(o[s_] * o[s_]); if (l == 0) red[s_][wv] = a; }
+  sync();
+  const f32 ww = w[j];
+#pragma unroll
+  for (u32 s_ = 0; s_ < 8; s_++) {
+    if (t0 + s_ >= T) break;
+    const f32 r = rsqrt_((red[s_][0] + red[s_][1] + red[s_][2] + red[s_][3]) * (1.0f / Q35_GHD) + Q35_EPS);
+    A[(u64)(t0 + s_) * Q35_GZ + h * Q35_GHD + j] = (f16)(o[s_] * r * ww * silu(z[s_]));
+  }
+}
+
+// scan7: grid (16 heads, 4 column groups), one wave; lane = column (128 state registers).
+// q,k of the current token are spread over lanes (4 values each) and broadcast with v_readlane.
+HD_KERNEL HD_BLOCK(32) void gdn_scan7_b(const f32 *HD_RESTRICT P, const f32 *HD_RESTRICT EQ, f32 *HD_RESTRICT S,
+                                        f32 *HD_RESTRICT O, const f32 *HD_RESTRICT Y, f32 *HD_RESTRICT conv_s, u32 T) {
+  const u32 h = bid(), l = lane(), j = bidy() * 32 + l;
+  f32 *Sh = S + (u64)h * Q35_GHD * Q35_GHD + j;
+  f32 st[Q35_GHD];
+#pragma unroll
+  for (u32 i = 0; i < Q35_GHD; i++) st[i] = Sh[i * Q35_GHD];
+  f32 gam = 1.0f;
+  auto ld = [&](u32 t, f32 *kq, f32 &v, f32x4 &e) {
+    const f32 *p = P + ((u64)t * Q35_GH + h) * 384;
+#pragma unroll
+    for (u32 c = 0; c < 4; c++) { kq[c] = p[c * 32 + l]; kq[4 + c] = p[128 + c * 32 + l]; }
+    v = p[256 + j];
+    e = *(const f32x4 *)(EQ + ((u64)t * Q35_GH + h) * 4);
+  };
+  f32 kq[8], v; f32x4 e;
+  ld(0, kq, v, e);
+  for (u32 t = 0; t < T; t++) {
+    f32 kqn[8], vn; f32x4 en;
+    ld(t + 1 < T ? t + 1 : t, kqn, vn, en);     // prefetch next token
+    const f32 eg = e.x, beta = e.y, qk = e.z;
+    f32 kv0 = 0, kv1 = 0, a0 = 0, a1 = 0;
+#pragma unroll
+    for (u32 i = 0; i < Q35_GHD; i += 2) {
+      const f32 k0 = __builtin_bit_cast(f32, __builtin_amdgcn_readlane(__builtin_bit_cast(i32, kq[4 + i / 32]), i % 32));
+      const f32 k1 = __builtin_bit_cast(f32, __builtin_amdgcn_readlane(__builtin_bit_cast(i32, kq[4 + i / 32]), (i + 1) % 32));
+      const f32 q0 = __builtin_bit_cast(f32, __builtin_amdgcn_readlane(__builtin_bit_cast(i32, kq[i / 32]), i % 32));
+      const f32 q1 = __builtin_bit_cast(f32, __builtin_amdgcn_readlane(__builtin_bit_cast(i32, kq[i / 32]), (i + 1) % 32));
+      kv0 += st[i] * k0; kv1 += st[i + 1] * k1; a0 += st[i] * q0; a1 += st[i + 1] * q1;
+    }
+    const f32 kv = (kv0 + kv1) * gam, a = (a0 + a1) * gam;
+    const f32 delta = (v - eg * kv) * beta;
+    O[(u64)t * Q35_GZ + h * Q35_GHD + j] = (eg * a + qk * delta) * 0.08838834764831845f;
+    gam *= eg;
+    const f32 dg = delta / gam;
+#pragma unroll
+    for (u32 i = 0; i < Q35_GHD; i++)
+      st[i] += __builtin_bit_cast(f32, __builtin_amdgcn_readlane(__builtin_bit_cast(i32, kq[4 + i / 32]), i % 32)) * dg;
+    if ((t & 15) == 15) {
+#pragma unroll
+      for (u32 i = 0; i < Q35_GHD; i++) st[i] *= gam;
+      gam = 1.0f;
+    }
+#pragma unroll
+    for (u32 c = 0; c < 8; c++) kq[c] = kqn[c];
+    v = vn; e = en;
+  }
+#pragma unroll
+  for (u32 i = 0; i < Q35_GHD; i++) Sh[i * Q35_GHD] = st[i] * gam;
+  if (bidy() == 0) {
+    for (u32 ee = l; ee < 3 * Q35_GHD; ee += 32) {
+      const u32 c = (ee / Q35_GHD) * Q35_GKD + h * Q35_GHD + (ee % Q35_GHD);
+      const f32 o0 = conv_s[c], o1 = conv_s[Q35_GQKV + c], o2 = conv_s[2 * Q35_GQKV + c];
+      auto at = [&](i32 idx) -> f32 { return idx >= 3 ? Y[(u64)(idx - 3) * Q35_GIN + c] : (idx == 0 ? o0 : idx == 1 ? o1 : o2); };
+      const f32 n0 = at((i32)T), n1 = at((i32)T + 1), n2 = at((i32)T + 2);
+      conv_s[c] = n0; conv_s[Q35_GQKV + c] = n1; conv_s[2 * Q35_GQKV + c] = n2;
+    }
+  }
+}
+
+// scan8: like scan7 but the per-token broadcast of q/k uses DPP row_share (lane reads lane N of its 16-lane row):
+// kq[c] holds k[c*16 + (lane & 15)] (both rows identical), so element i = row_share(i % 16) of kq[i / 16].
+#define DPP_ROW_SHARE(n) (0x150 + (n))
+template <u32 N> HD_DEV f32 bshare(f32 v) {
+  return __builtin_bit_cast(f32, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(i32, v), DPP_ROW_SHARE(N), 0xf, 0xf, true));
+}
+HD_KERNEL HD_BLOCK(32) void gdn_scan8_b(const f32 *HD_RESTRICT P, const f32 *HD_RESTRICT EQ, f32 *HD_RESTRICT S,
+                                        f32 *HD_RESTRICT O, const f32 *HD_RESTRICT Y, f32 *HD_RESTRICT conv_s, u32 T) {
+  const u32 h = bid(), l = lane(), j = bidy() * 32 + l, r = l & 15;
+  f32 *Sh = S + (u64)h * Q35_GHD * Q35_GHD + j;
+  f32 st[Q35_GHD];
+#pragma unroll
+  for (u32 i = 0; i < Q35_GHD; i++) st[i] = Sh[i * Q35_GHD];
+  f32 gam = 1.0f;
+  auto ld = [&](u32 t, f32 *qq, f32 *kk, f32 &v, f32x4 &e) {
+    const f32 *p = P + ((u64)t * Q35_GH + h) * 384;
+#pragma unroll
+    for (u32 c = 0; c < 8; c++) { qq[c] = p[c * 16 + r]; kk[c] = p[128 + c * 16 + r]; }
+    v = p[256 + j];
+    e = *(const f32x4 *)(EQ + ((u64)t * Q35_GH + h) * 4);
+  };
+  f32 qq[8], kk[8], v; f32x4 e;
+  for (u32 t = 0; t < T; t++) {
+    ld(t, qq, kk, v, e);
+    const f32 eg = e.x, beta = e.y, qk = e.z;
+    f32 kv0 = 0, kv1 = 0, a0 = 0, a1 = 0;
+    kv0 += st[0] * bshare<0>(kk[0]); kv1 += st[1] * bshare<1>(kk[0]); a0 += st[0] * bshare<0>(qq[0]); a1 += st[1] * bshare<1>(qq[0]);
+    kv0 += st[2] * bshare<2>(kk[0]); kv1 += st[3] * bshare<3>(kk[0]); a0 += st[2] * bshare<2>(qq[0]); a1 += st[3] * bshare<3>(qq[0]);
+    kv0 += st[4] * bshare<4>(kk[0]); kv1 += st[5] * bshare<5>(kk[0]); a0 += st[4] * bshare<4>(qq[0]); a1 += st[5] * bshare<5>(qq[0]);
+    kv0 += st[6] * bshare<6>(kk[0]); kv1 += st[7] * bshare<7>(kk[0]); a0 += st[6] * bshare<6>(qq[0]); a1 += st[7] * bshare<7>(qq[0]);
+    kv0 += st[8] * bshare<8>(kk[0]); kv1 += st[9] * bshare<9>(kk[0]); a0 += st[8] * bshare<8>(qq[0]); a1 += st[9] * bshare<9>(qq[0]);
+    kv0 += st[10] * bshare<10>(kk[0]); kv1 += st[11] * bshare<11>(kk[0]); a0 += st[10] * bshare<10>(qq[0]); a1 += st[11] * bshare<11>(qq[0]);
+    kv0 += st[12] * bshare<12>(kk[0]); kv1 += st[13] * bshare<13>(kk[0]); a0 += st[12] * bshare<12>(qq[0]); a1 += st[13] * bshare<13>(qq[0]);
+    kv0 += st[14] * bshare<14>(kk[0]); kv1 += st[15] * bshare<15>(kk[0]); a0 += st[14] * bshare<14>(qq[0]); a1 += st[15] * bshare<15>(qq[0]);
+    kv0 += st[16] * bshare<0>(kk[1]); kv1 += st[17] * bshare<1>(kk[1]); a0 += st[16] * bshare<0>(qq[1]); a1 += st[17] * bshare<1>(qq[1]);
+    kv0 += st[18] * bshare<2>(kk[1]); kv1 += st[19] * bshare<3>(kk[1]); a0 += st[18] * bshare<2>(qq[1]); a1 += st[19] * bshare<3>(qq[1]);
+    kv0 += st[20] * bshare<4>(kk[1]); kv1 += st[21] * bshare<5>(kk[1]); a0 += st[20] * bshare<4>(qq[1]); a1 += st[21] * bshare<5>(qq[1]);
+    kv0 += st[22] * bshare<6>(kk[1]); kv1 += st[23] * bshare<7>(kk[1]); a0 += st[22] * bshare<6>(qq[1]); a1 += st[23] * bshare<7>(qq[1]);
+    kv0 += st[24] * bshare<8>(kk[1]); kv1 += st[25] * bshare<9>(kk[1]); a0 += st[24] * bshare<8>(qq[1]); a1 += st[25] * bshare<9>(qq[1]);
+    kv0 += st[26] * bshare<10>(kk[1]); kv1 += st[27] * bshare<11>(kk[1]); a0 += st[26] * bshare<10>(qq[1]); a1 += st[27] * bshare<11>(qq[1]);
+    kv0 += st[28] * bshare<12>(kk[1]); kv1 += st[29] * bshare<13>(kk[1]); a0 += st[28] * bshare<12>(qq[1]); a1 += st[29] * bshare<13>(qq[1]);
+    kv0 += st[30] * bshare<14>(kk[1]); kv1 += st[31] * bshare<15>(kk[1]); a0 += st[30] * bshare<14>(qq[1]); a1 += st[31] * bshare<15>(qq[1]);
+    kv0 += st[32] * bshare<0>(kk[2]); kv1 += st[33] * bshare<1>(kk[2]); a0 += st[32] * bshare<0>(qq[2]); a1 += st[33] * bshare<1>(qq[2]);
+    kv0 += st[34] * bshare<2>(kk[2]); kv1 += st[35] * bshare<3>(kk[2]); a0 += st[34] * bshare<2>(qq[2]); a1 += st[35] * bshare<3>(qq[2]);
+    kv0 += st[36] * bshare<4>(kk[2]); kv1 += st[37] * bshare<5>(kk[2]); a0 += st[36] * bshare<4>(qq[2]); a1 += st[37] * bshare<5>(qq[2]);
+    kv0 += st[38] * bshare<6>(kk[2]); kv1 += st[39] * bshare<7>(kk[2]); a0 += st[38] * bshare<6>(qq[2]); a1 += st[39] * bshare<7>(qq[2]);
+    kv0 += st[40] * bshare<8>(kk[2]); kv1 += st[41] * bshare<9>(kk[2]); a0 += st[40] * bshare<8>(qq[2]); a1 += st[41] * bshare<9>(qq[2]);
+    kv0 += st[42] * bshare<10>(kk[2]); kv1 += st[43] * bshare<11>(kk[2]); a0 += st[42] * bshare<10>(qq[2]); a1 += st[43] * bshare<11>(qq[2]);
+    kv0 += st[44] * bshare<12>(kk[2]); kv1 += st[45] * bshare<13>(kk[2]); a0 += st[44] * bshare<12>(qq[2]); a1 += st[45] * bshare<13>(qq[2]);
+    kv0 += st[46] * bshare<14>(kk[2]); kv1 += st[47] * bshare<15>(kk[2]); a0 += st[46] * bshare<14>(qq[2]); a1 += st[47] * bshare<15>(qq[2]);
+    kv0 += st[48] * bshare<0>(kk[3]); kv1 += st[49] * bshare<1>(kk[3]); a0 += st[48] * bshare<0>(qq[3]); a1 += st[49] * bshare<1>(qq[3]);
+    kv0 += st[50] * bshare<2>(kk[3]); kv1 += st[51] * bshare<3>(kk[3]); a0 += st[50] * bshare<2>(qq[3]); a1 += st[51] * bshare<3>(qq[3]);
+    kv0 += st[52] * bshare<4>(kk[3]); kv1 += st[53] * bshare<5>(kk[3]); a0 += st[52] * bshare<4>(qq[3]); a1 += st[53] * bshare<5>(qq[3]);
+    kv0 += st[54] * bshare<6>(kk[3]); kv1 += st[55] * bshare<7>(kk[3]); a0 += st[54] * bshare<6>(qq[3]); a1 += st[55] * bshare<7>(qq[3]);
+    kv0 += st[56] * bshare<8>(kk[3]); kv1 += st[57] * bshare<9>(kk[3]); a0 += st[56] * bshare<8>(qq[3]); a1 += st[57] * bshare<9>(qq[3]);
+    kv0 += st[58] * bshare<10>(kk[3]); kv1 += st[59] * bshare<11>(kk[3]); a0 += st[58] * bshare<10>(qq[3]); a1 += st[59] * bshare<11>(qq[3]);
+    kv0 += st[60] * bshare<12>(kk[3]); kv1 += st[61] * bshare<13>(kk[3]); a0 += st[60] * bshare<12>(qq[3]); a1 += st[61] * bshare<13>(qq[3]);
+    kv0 += st[62] * bshare<14>(kk[3]); kv1 += st[63] * bshare<15>(kk[3]); a0 += st[62] * bshare<14>(qq[3]); a1 += st[63] * bshare<15>(qq[3]);
+    kv0 += st[64] * bshare<0>(kk[4]); kv1 += st[65] * bshare<1>(kk[4]); a0 += st[64] * bshare<0>(qq[4]); a1 += st[65] * bshare<1>(qq[4]);
+    kv0 += st[66] * bshare<2>(kk[4]); kv1 += st[67] * bshare<3>(kk[4]); a0 += st[66] * bshare<2>(qq[4]); a1 += st[67] * bshare<3>(qq[4]);
+    kv0 += st[68] * bshare<4>(kk[4]); kv1 += st[69] * bshare<5>(kk[4]); a0 += st[68] * bshare<4>(qq[4]); a1 += st[69] * bshare<5>(qq[4]);
+    kv0 += st[70] * bshare<6>(kk[4]); kv1 += st[71] * bshare<7>(kk[4]); a0 += st[70] * bshare<6>(qq[4]); a1 += st[71] * bshare<7>(qq[4]);
+    kv0 += st[72] * bshare<8>(kk[4]); kv1 += st[73] * bshare<9>(kk[4]); a0 += st[72] * bshare<8>(qq[4]); a1 += st[73] * bshare<9>(qq[4]);
+    kv0 += st[74] * bshare<10>(kk[4]); kv1 += st[75] * bshare<11>(kk[4]); a0 += st[74] * bshare<10>(qq[4]); a1 += st[75] * bshare<11>(qq[4]);
+    kv0 += st[76] * bshare<12>(kk[4]); kv1 += st[77] * bshare<13>(kk[4]); a0 += st[76] * bshare<12>(qq[4]); a1 += st[77] * bshare<13>(qq[4]);
+    kv0 += st[78] * bshare<14>(kk[4]); kv1 += st[79] * bshare<15>(kk[4]); a0 += st[78] * bshare<14>(qq[4]); a1 += st[79] * bshare<15>(qq[4]);
+    kv0 += st[80] * bshare<0>(kk[5]); kv1 += st[81] * bshare<1>(kk[5]); a0 += st[80] * bshare<0>(qq[5]); a1 += st[81] * bshare<1>(qq[5]);
+    kv0 += st[82] * bshare<2>(kk[5]); kv1 += st[83] * bshare<3>(kk[5]); a0 += st[82] * bshare<2>(qq[5]); a1 += st[83] * bshare<3>(qq[5]);
+    kv0 += st[84] * bshare<4>(kk[5]); kv1 += st[85] * bshare<5>(kk[5]); a0 += st[84] * bshare<4>(qq[5]); a1 += st[85] * bshare<5>(qq[5]);
+    kv0 += st[86] * bshare<6>(kk[5]); kv1 += st[87] * bshare<7>(kk[5]); a0 += st[86] * bshare<6>(qq[5]); a1 += st[87] * bshare<7>(qq[5]);
+    kv0 += st[88] * bshare<8>(kk[5]); kv1 += st[89] * bshare<9>(kk[5]); a0 += st[88] * bshare<8>(qq[5]); a1 += st[89] * bshare<9>(qq[5]);
+    kv0 += st[90] * bshare<10>(kk[5]); kv1 += st[91] * bshare<11>(kk[5]); a0 += st[90] * bshare<10>(qq[5]); a1 += st[91] * bshare<11>(qq[5]);
+    kv0 += st[92] * bshare<12>(kk[5]); kv1 += st[93] * bshare<13>(kk[5]); a0 += st[92] * bshare<12>(qq[5]); a1 += st[93] * bshare<13>(qq[5]);
+    kv0 += st[94] * bshare<14>(kk[5]); kv1 += st[95] * bshare<15>(kk[5]); a0 += st[94] * bshare<14>(qq[5]); a1 += st[95] * bshare<15>(qq[5]);
+    kv0 += st[96] * bshare<0>(kk[6]); kv1 += st[97] * bshare<1>(kk[6]); a0 += st[96] * bshare<0>(qq[6]); a1 += st[97] * bshare<1>(qq[6]);
+    kv0 += st[98] * bshare<2>(kk[6]); kv1 += st[99] * bshare<3>(kk[6]); a0 += st[98] * bshare<2>(qq[6]); a1 += st[99] * bshare<3>(qq[6]);
+    kv0 += st[100] * bshare<4>(kk[6]); kv1 += st[101] * bshare<5>(kk[6]); a0 += st[100] * bshare<4>(qq[6]); a1 += st[101] * bshare<5>(qq[6]);
+    kv0 += st[102] * bshare<6>(kk[6]); kv1 += st[103] * bshare<7>(kk[6]); a0 += st[102] * bshare<6>(qq[6]); a1 += st[103] * bshare<7>(qq[6]);
+    kv0 += st[104] * bshare<8>(kk[6]); kv1 += st[105] * bshare<9>(kk[6]); a0 += st[104] * bshare<8>(qq[6]); a1 += st[105] * bshare<9>(qq[6]);
+    kv0 += st[106] * bshare<10>(kk[6]); kv1 += st[107] * bshare<11>(kk[6]); a0 += st[106] * bshare<10>(qq[6]); a1 += st[107] * bshare<11>(qq[6]);
+    kv0 += st[108] * bshare<12>(kk[6]); kv1 += st[109] * bshare<13>(kk[6]); a0 += st[108] * bshare<12>(qq[6]); a1 += st[109] * bshare<13>(qq[6]);
+    kv0 += st[110] * bshare<14>(kk[6]); kv1 += st[111] * bshare<15>(kk[6]); a0 += st[110] * bshare<14>(qq[6]); a1 += st[111] * bshare<15>(qq[6]);
+    kv0 += st[112] * bshare<0>(kk[7]); kv1 += st[113] * bshare<1>(kk[7]); a0 += st[112] * bshare<0>(qq[7]); a1 += st[113] * bshare<1>(qq[7]);
+    kv0 += st[114] * bshare<2>(kk[7]); kv1 += st[115] * bshare<3>(kk[7]); a0 += st[114] * bshare<2>(qq[7]); a1 += st[115] * bshare<3>(qq[7]);
+    kv0 += st[116] * bshare<4>(kk[7]); kv1 += st[117] * bshare<5>(kk[7]); a0 += st[116] * bshare<4>(qq[7]); a1 += st[117] * bshare<5>(qq[7]);
+    kv0 += st[118] * bshare<6>(kk[7]); kv1 += st[119] * bshare<7>(kk[7]); a0 += st[118] * bshare<6>(qq[7]); a1 += st[119] * bshare<7>(qq[7]);
+    kv0 += st[120] * bshare<8>(kk[7]); kv1 += st[121] * bshare<9>(kk[7]); a0 += st[120] * bshare<8>(qq[7]); a1 += st[121] * bshare<9>(qq[7]);
+    kv0 += st[122] * bshare<10>(kk[7]); kv1 += st[123] * bshare<11>(kk[7]); a0 += st[122] * bshare<10>(qq[7]); a1 += st[123] * bshare<11>(qq[7]);
+    kv0 += st[124] * bshare<12>(kk[7]); kv1 += st[125] * bshare<13>(kk[7]); a0 += st[124] * bshare<12>(qq[7]); a1 += st[125] * bshare<13>(qq[7]);
+    kv0 += st[126] * bshare<14>(kk[7]); kv1 += st[127] * bshare<15>(kk[7]); a0 += st[126] * bshare<14>(qq[7]); a1 += st[127] * bshare<15>(qq[7]);
+    const f32 kv = (kv0 + kv1) * gam, a = (a0 + a1) * gam;
+    const f32 delta = (v - eg * kv) * beta;
+    O[(u64)t * Q35_GZ + h * Q35_GHD + j] = (eg * a + qk * delta) * 0.08838834764831845f;
+    gam *= eg;
+    const f32 dg = delta / gam;
+#pragma unroll
+    for (u32 c = 0; c < 8; c++) asm volatile("" : "+v"(kk[c]));   // no reuse of pass-A broadcasts (register pressure)
+    st[0] += bshare<0>(kk[0]) * dg;
+    st[1] += bshare<1>(kk[0]) * dg;
+    st[2] += bshare<2>(kk[0]) * dg;
+    st[3] += bshare<3>(kk[0]) * dg;
+    st[4] += bshare<4>(kk[0]) * dg;
+    st[5] += bshare<5>(kk[0]) * dg;
+    st[6] += bshare<6>(kk[0]) * dg;
+    st[7] += bshare<7>(kk[0]) * dg;
+    st[8] += bshare<8>(kk[0]) * dg;
+    st[9] += bshare<9>(kk[0]) * dg;
+    st[10] += bshare<10>(kk[0]) * dg;
+    st[11] += bshare<11>(kk[0]) * dg;
+    st[12] += bshare<12>(kk[0]) * dg;
+    st[13] += bshare<13>(kk[0]) * dg;
+    st[14] += bshare<14>(kk[0]) * dg;
+    st[15] += bshare<15>(kk[0]) * dg;
+    st[16] += bshare<0>(kk[1]) * dg;
+    st[17] += bshare<1>(kk[1]) * dg;
+    st[18] += bshare<2>(kk[1]) * dg;
+    st[19] += bshare<3>(kk[1]) * dg;
+    st[20] += bshare<4>(kk[1]) * dg;
+    st[21] += bshare<5>(kk[1]) * dg;
+    st[22] += bshare<6>(kk[1]) * dg;
+    st[23] += bshare<7>(kk[1]) * dg;
+    st[24] += bshare<8>(kk[1]) * dg;
+    st[25] += bshare<9>(kk[1]) * dg;
+    st[26] += bshare<10>(kk[1]) * dg;
+    st[27] += bshare<11>(kk[1]) * dg;
+    st[28] += bshare<12>(kk[1]) * dg;
+    st[29] += bshare<13>(kk[1]) * dg;
+    st[30] += bshare<14>(kk[1]) * dg;
+    st[31] += bshare<15>(kk[1]) * dg;
+    st[32] += bshare<0>(kk[2]) * dg;
+    st[33] += bshare<1>(kk[2]) * dg;
+    st[34] += bshare<2>(kk[2]) * dg;
+    st[35] += bshare<3>(kk[2]) * dg;
+    st[36] += bshare<4>(kk[2]) * dg;
+    st[37] += bshare<5>(kk[2]) * dg;
+    st[38] += bshare<6>(kk[2]) * dg;
+    st[39] += bshare<7>(kk[2]) * dg;
+    st[40] += bshare<8>(kk[2]) * dg;
+    st[41] += bshare<9>(kk[2]) * dg;
+    st[42] += bshare<10>(kk[2]) * dg;
+    st[43] += bshare<11>(kk[2]) * dg;
+    st[44] += bshare<12>(kk[2]) * dg;
+    st[45] += bshare<13>(kk[2]) * dg;
+    st[46] += bshare<14>(kk[2]) * dg;
+    st[47] += bshare<15>(kk[2]) * dg;
+    st[48] += bshare<0>(kk[3]) * dg;
+    st[49] += bshare<1>(kk[3]) * dg;
+    st[50] += bshare<2>(kk[3]) * dg;
+    st[51] += bshare<3>(kk[3]) * dg;
+    st[52] += bshare<4>(kk[3]) * dg;
+    st[53] += bshare<5>(kk[3]) * dg;
+    st[54] += bshare<6>(kk[3]) * dg;
+    st[55] += bshare<7>(kk[3]) * dg;
+    st[56] += bshare<8>(kk[3]) * dg;
+    st[57] += bshare<9>(kk[3]) * dg;
+    st[58] += bshare<10>(kk[3]) * dg;
+    st[59] += bshare<11>(kk[3]) * dg;
+    st[60] += bshare<12>(kk[3]) * dg;
+    st[61] += bshare<13>(kk[3]) * dg;
+    st[62] += bshare<14>(kk[3]) * dg;
+    st[63] += bshare<15>(kk[3]) * dg;
+    st[64] += bshare<0>(kk[4]) * dg;
+    st[65] += bshare<1>(kk[4]) * dg;
+    st[66] += bshare<2>(kk[4]) * dg;
+    st[67] += bshare<3>(kk[4]) * dg;
+    st[68] += bshare<4>(kk[4]) * dg;
+    st[69] += bshare<5>(kk[4]) * dg;
+    st[70] += bshare<6>(kk[4]) * dg;
+    st[71] += bshare<7>(kk[4]) * dg;
+    st[72] += bshare<8>(kk[4]) * dg;
+    st[73] += bshare<9>(kk[4]) * dg;
+    st[74] += bshare<10>(kk[4]) * dg;
+    st[75] += bshare<11>(kk[4]) * dg;
+    st[76] += bshare<12>(kk[4]) * dg;
+    st[77] += bshare<13>(kk[4]) * dg;
+    st[78] += bshare<14>(kk[4]) * dg;
+    st[79] += bshare<15>(kk[4]) * dg;
+    st[80] += bshare<0>(kk[5]) * dg;
+    st[81] += bshare<1>(kk[5]) * dg;
+    st[82] += bshare<2>(kk[5]) * dg;
+    st[83] += bshare<3>(kk[5]) * dg;
+    st[84] += bshare<4>(kk[5]) * dg;
+    st[85] += bshare<5>(kk[5]) * dg;
+    st[86] += bshare<6>(kk[5]) * dg;
+    st[87] += bshare<7>(kk[5]) * dg;
+    st[88] += bshare<8>(kk[5]) * dg;
+    st[89] += bshare<9>(kk[5]) * dg;
+    st[90] += bshare<10>(kk[5]) * dg;
+    st[91] += bshare<11>(kk[5]) * dg;
+    st[92] += bshare<12>(kk[5]) * dg;
+    st[93] += bshare<13>(kk[5]) * dg;
+    st[94] += bshare<14>(kk[5]) * dg;
+    st[95] += bshare<15>(kk[5]) * dg;
+    st[96] += bshare<0>(kk[6]) * dg;
+    st[97] += bshare<1>(kk[6]) * dg;
+    st[98] += bshare<2>(kk[6]) * dg;
+    st[99] += bshare<3>(kk[6]) * dg;
+    st[100] += bshare<4>(kk[6]) * dg;
+    st[101] += bshare<5>(kk[6]) * dg;
+    st[102] += bshare<6>(kk[6]) * dg;
+    st[103] += bshare<7>(kk[6]) * dg;
+    st[104] += bshare<8>(kk[6]) * dg;
+    st[105] += bshare<9>(kk[6]) * dg;
+    st[106] += bshare<10>(kk[6]) * dg;
+    st[107] += bshare<11>(kk[6]) * dg;
+    st[108] += bshare<12>(kk[6]) * dg;
+    st[109] += bshare<13>(kk[6]) * dg;
+    st[110] += bshare<14>(kk[6]) * dg;
+    st[111] += bshare<15>(kk[6]) * dg;
+    st[112] += bshare<0>(kk[7]) * dg;
+    st[113] += bshare<1>(kk[7]) * dg;
+    st[114] += bshare<2>(kk[7]) * dg;
+    st[115] += bshare<3>(kk[7]) * dg;
+    st[116] += bshare<4>(kk[7]) * dg;
+    st[117] += bshare<5>(kk[7]) * dg;
+    st[118] += bshare<6>(kk[7]) * dg;
+    st[119] += bshare<7>(kk[7]) * dg;
+    st[120] += bshare<8>(kk[7]) * dg;
+    st[121] += bshare<9>(kk[7]) * dg;
+    st[122] += bshare<10>(kk[7]) * dg;
+    st[123] += bshare<11>(kk[7]) * dg;
+    st[124] += bshare<12>(kk[7]) * dg;
+    st[125] += bshare<13>(kk[7]) * dg;
+    st[126] += bshare<14>(kk[7]) * dg;
+    st[127] += bshare<15>(kk[7]) * dg;
+    if ((t & 15) == 15) {
+#pragma unroll
+      for (u32 i = 0; i < Q35_GHD; i++) st[i] *= gam;
+      gam = 1.0f;
+    }
+  }
+#pragma unroll
+  for (u32 i = 0; i < Q35_GHD; i++) Sh[i * Q35_GHD] = st[i] * gam;
+  if (bidy() == 0) {
+    for (u32 ee = l; ee < 3 * Q35_GHD; ee += 32) {
+      const u32 c = (ee / Q35_GHD) * Q35_GKD + h * Q35_GHD + (ee % Q35_GHD);
+      const f32 o0 = conv_s[c], o1 = conv_s[Q35_GQKV + c], o2 = conv_s[2 * Q35_GQKV + c];
+      auto at = [&](i32 idx) -> f32 { return idx >= 3 ? Y[(u64)(idx - 3) * Q35_GIN + c] : (idx == 0 ? o0 : idx == 1 ? o1 : o2); };
+      const f32 n0 = at((i32)T), n1 = at((i32)T + 1), n2 = at((i32)T + 2);
+      conv_s[c] = n0; conv_s[Q35_GQKV + c] = n1; conv_s[2 * Q35_GQKV + c] = n2;
+    }
+  }
+}
+
+// scan9: grid (16 heads, 4 column groups of 32), 64 threads = 2 waves; wave w owns rows [64w, 64w+64) of 32 columns.
+// q/k broadcast by DPP row_share; the two row halves combine kv / S^T q through LDS (one barrier per token).
+HD_KERNEL HD_BLOCK(64) void gdn_scan9_b(const f32 *HD_RESTRICT P, const f32 *HD_RESTRICT EQ, f32 *HD_RESTRICT S,
+                                        f32 *HD_RESTRICT O, const f32 *HD_RESTRICT Y, f32 *HD_RESTRICT conv_s, u32 T) {
+  HD_SHARED f32 part[2][2][2][32];   // [parity][wave][kv|a][lane]
+  const u32 h = bid(), w = tid() / 32, l = lane(), j = bidy() * 32 + l, r = l & 15, i0 = w * 64;
+  f32 *Sh = S + (u64)h * Q35_GHD * Q35_GHD + (u64)i0 * Q35_GHD + j;
+  f32 st[64];
+#pragma unroll
+  for (u32 i = 0; i < 64; i++) st[i] = Sh[i * Q35_GHD];
+  f32 gam = 1.0f;
+  auto ld = [&](u32 t, f32 *qq, f32 *kk, f32 &v, f32x4 &e) {
+    const f32 *p = P + ((u64)t * Q35_GH + h) * 384;
+#pragma unroll
+    for (u32 c = 0; c < 4; c++) { qq[c] = p[i0 + c * 16 + r]; kk[c] = p[128 + i0 + c * 16 + r]; }
+    v = p[256 + j];
+    e = *(const f32x4 *)(EQ + ((u64)t * Q35_GH + h) * 4);
+  };
+  f32 qq[4], kk[4], v; f32x4 e;
+  ld(0, qq, kk, v, e);
+  for (u32 t = 0; t < T; t++) {
+    f32 qn[4], kn[4], vn; f32x4 en;
+    ld(t + 1 < T ? t + 1 : t, qn, kn, vn, en);
+    const f32 eg = e.x, beta = e.y, qk = e.z;
+    f32 kv0 = 0, kv1 = 0, a0 = 0, a1 = 0;
+      kv0 += st[0] * bshare<0>(kk[0]); kv1 += st[1] * bshare<1>(kk[0]); a0 += st[0] * bshare<0>(qq[0]); a1 += st[1] * bshare<1>(qq[0]);
+      kv0 += st[2] * bshare<2>(kk[0]); kv1 += st[3] * bshare<3>(kk[0]); a0 += st[2] * bshare<2>(qq[0]); a1 += st[3] * bshare<3>(qq[0]);
+      kv0 += st[4] * bshare<4>(kk[0]); kv1 += st[5] * bshare<5>(kk[0]); a0 += st[4] * bshare<4>(qq[0]); a1 += st[5] * bshare<5>(qq[0]);
+      kv0 += st[6] * bshare<6>(kk[0]); kv1 += st[7] * bshare<7>(kk[0]); a0 += st[6] * bshare<6>(qq[0]); a1 += st[7] * bshare<7>(qq[0]);
+      kv0 += st[8] * bshare<8>(kk[0]); kv1 += st[9] * bshare<9>(kk[0]); a0 += st[8] * bshare<8>(qq[0]); a1 += st[9] * bshare<9>(qq[0]);
+      kv0 += st[10] * bshare<10>(kk[0]); kv1 += st[11] * bshare<11>(kk[0]); a0 += st[10] * bshare<10>(qq[0]); a1 += st[11] * bshare<11>(qq[0]);
+      kv0 += st[12] * bshare<12>(kk[0]); kv1 += st[13] * bshare<13>(kk[0]); a0 += st[12] * bshare<12>(qq[0]); a1 += st[13] * bshare<13>(qq[0]);
+      kv0 += st[14] * bshare<14>(kk[0]); kv1 += st[15] * bshare<15>(kk[0]); a0 += st[14] * bshare<14>(qq[0]); a1 += st[15] * bshare<15>(qq[0]);
+      kv0 += st[16] * bshare<0>(kk[1]); kv1 += st[17] * bshare<1>(kk[1]); a0 += st[16] * bshare<0>(qq[1]); a1 += st[17] * bshare<1>(qq[1]);
+      kv0 += st[18] * bshare<2>(kk[1]); kv1 += st[19] * bshare<3>(kk[1]); a0 += st[18] * bshare<2>(qq[1]); a1 += st[19] * bshare<3>(qq[1]);
+      kv0 += st[20] * bshare<4>(kk[1]); kv1 += st[21] * bshare<5>(kk[1]); a0 += st[20] * bshare<4>(qq[1]); a1 += st[21] * bshare<5>(qq[1]);
+      kv0 += st[22] * bshare<6>(kk[1]); kv1 += st[23] * bshare<7>(kk[1]); a0 += st[22] * bshare<6>(qq[1]); a1 += st[23] * bshare<7>(qq[1]);
+      kv0 += st[24] * bshare<8>(kk[1]); kv1 += st[25] * bshare<9>(kk[1]); a0 += st[24] * bshare<8>(qq[1]); a1 += st[25] * bshare<9>(qq[1]);
+      kv0 += st[26] * bshare<10>(kk[1]); kv1 += st[27] * bshare<11>(kk[1]); a0 += st[26] * bshare<10>(qq[1]); a1 += st[27] * bshare<11>(qq[1]);
+      kv0 += st[28] * bshare<12>(kk[1]); kv1 += st[29] * bshare<13>(kk[1]); a0 += st[28] * bshare<12>(qq[1]); a1 += st[29] * bshare<13>(qq[1]);
+      kv0 += st[30] * bshare<14>(kk[1]); kv1 += st[31] * bshare<15>(kk[1]); a0 += st[30] * bshare<14>(qq[1]); a1 += st[31] * bshare<15>(qq[1]);
+      kv0 += st[32] * bshare<0>(kk[2]); kv1 += st[33] * bshare<1>(kk[2]); a0 += st[32] * bshare<0>(qq[2]); a1 += st[33] * bshare<1>(qq[2]);
+      kv0 += st[34] * bshare<2>(kk[2]); kv1 += st[35] * bshare<3>(kk[2]); a0 += st[34] * bshare<2>(qq[2]); a1 += st[35] * bshare<3>(qq[2]);
+      kv0 += st[36] * bshare<4>(kk[2]); kv1 += st[37] * bshare<5>(kk[2]); a0 += st[36] * bshare<4>(qq[2]); a1 += st[37] * bshare<5>(qq[2]);
+      kv0 += st[38] * bshare<6>(kk[2]); kv1 += st[39] * bshare<7>(kk[2]); a0 += st[38] * bshare<6>(qq[2]); a1 += st[39] * bshare<7>(qq[2]);
+      kv0 += st[40] * bshare<8>(kk[2]); kv1 += st[41] * bshare<9>(kk[2]); a0 += st[40] * bshare<8>(qq[2]); a1 += st[41] * bshare<9>(qq[2]);
+      kv0 += st[42] * bshare<10>(kk[2]); kv1 += st[43] * bshare<11>(kk[2]); a0 += st[42] * bshare<10>(qq[2]); a1 += st[43] * bshare<11>(qq[2]);
+      kv0 += st[44] * bshare<12>(kk[2]); kv1 += st[45] * bshare<13>(kk[2]); a0 += st[44] * bshare<12>(qq[2]); a1 += st[45] * bshare<13>(qq[2]);
+      kv0 += st[46] * bshare<14>(kk[2]); kv1 += st[47] * bshare<15>(kk[2]); a0 += st[46] * bshare<14>(qq[2]); a1 += st[47] * bshare<15>(qq[2]);
+      kv0 += st[48] * bshare<0>(kk[3]); kv1 += st[49] * bshare<1>(kk[3]); a0 += st[48] * bshare<0>(qq[3]); a1 += st[49] * bshare<1>(qq[3]);
+      kv0 += st[50] * bshare<2>(kk[3]); kv1 += st[51] * bshare<3>(kk[3]); a0 += st[50] * bshare<2>(qq[3]); a1 += st[51] * bshare<3>(qq[3]);
+      kv0 += st[52] * bshare<4>(kk[3]); kv1 += st[53] * bshare<5>(kk[3]); a0 += st[52] * bshare<4>(qq[3]); a1 += st[53] * bshare<5>(qq[3]);
+      kv0 += st[54] * bshare<6>(kk[3]); kv1 += st[55] * bshare<7>(kk[3]); a0 += st[54] * bshare<6>(qq[3]); a1 += st[55] * bshare<7>(qq[3]);
+      kv0 += st[56] * bshare<8>(kk[3]); kv1 += st[57] * bshare<9>(kk[3]); a0 += st[56] * bshare<8>(qq[3]); a1 += st[57] * bshare<9>(qq[3]);
+      kv0 += st[58] * bshare<10>(kk[3]); kv1 += st[59] * bshare<11>(kk[3]); a0 += st[58] * bshare<10>(qq[3]); a1 += st[59] * bshare<11>(qq[3]);
+      kv0 += st[60] * bshare<12>(kk[3]); kv1 += st[61] * bshare<13>(kk[3]); a0 += st[60] * bshare<12>(qq[3]); a1 += st[61] * bshare<13>(qq[3]);
+      kv0 += st[62] * bshare<14>(kk[3]); kv1 += st[63] * bshare<15>(kk[3]); a0 += st[62] * bshare<14>(qq[3]); a1 += st[63] * bshare<15>(qq[3]);
+    const u32 pb = t & 1;
+    part[pb][w][0][l] = kv0 + kv1;
+    part[pb][w][1][l] = a0 + a1;
+    sync();
+    const f32 kv = (part[pb][0][0][l] + part[pb][1][0][l]) * gam, a = (part[pb][0][1][l] + part[pb][1][1][l]) * gam;
+    const f32 delta = (v - eg * kv) * beta;
+    if (w == 0) O[(u64)t * Q35_GZ + h * Q35_GHD + j] = (eg * a + qk * delta) * 0.08838834764831845f;
+    gam *= eg;
+    const f32 dg = delta / gam;
+#pragma unroll
+    for (u32 c = 0; c < 4; c++) asm volatile("" : "+v"(kk[c]));
+      st[0] += bshare<0>(kk[0]) * dg;
+      st[1] += bshare<1>(kk[0]) * dg;
+      st[2] += bshare<2>(kk[0]) * dg;
+      st[3] += bshare<3>(kk[0]) * dg;
+      st[4] += bshare<4>(kk[0]) * dg;
+      st[5] += bshare<5>(kk[0]) * dg;
+      st[6] += bshare<6>(kk[0]) * dg;
+      st[7] += bshare<7>(kk[0]) * dg;
+      st[8] += bshare<8>(kk[0]) * dg;
+      st[9] += bshare<9>(kk[0]) * dg;
+      st[10] += bshare<10>(kk[0]) * dg;
+      st[11] += bshare<11>(kk[0]) * dg;
+      st[12] += bshare<12>(kk[0]) * dg;
+      st[13] += bshare<13>(kk[0]) * dg;
+      st[14] += bshare<14>(kk[0]) * dg;
+      st[15] += bshare<15>(kk[0]) * dg;
+      st[16] += bshare<0>(kk[1]) * dg;
+      st[17] += bshare<1>(kk[1]) * dg;
+      st[18] += bshare<2>(kk[1]) * dg;
+      st[19] += bshare<3>(kk[1]) * dg;
+      st[20] += bshare<4>(kk[1]) * dg;
+      st[21] += bshare<5>(kk[1]) * dg;
+      st[22] += bshare<6>(kk[1]) * dg;
+      st[23] += bshare<7>(kk[1]) * dg;
+      st[24] += bshare<8>(kk[1]) * dg;
+      st[25] += bshare<9>(kk[1]) * dg;
+      st[26] += bshare<10>(kk[1]) * dg;
+      st[27] += bshare<11>(kk[1]) * dg;
+      st[28] += bshare<12>(kk[1]) * dg;
+      st[29] += bshare<13>(kk[1]) * dg;
+      st[30] += bshare<14>(kk[1]) * dg;
+      st[31] += bshare<15>(kk[1]) * dg;
+      st[32] += bshare<0>(kk[2]) * dg;
+      st[33] += bshare<1>(kk[2]) * dg;
+      st[34] += bshare<2>(kk[2]) * dg;
+      st[35] += bshare<3>(kk[2]) * dg;
+      st[36] += bshare<4>(kk[2]) * dg;
+      st[37] += bshare<5>(kk[2]) * dg;
+      st[38] += bshare<6>(kk[2]) * dg;
+      st[39] += bshare<7>(kk[2]) * dg;
+      st[40] += bshare<8>(kk[2]) * dg;
+      st[41] += bshare<9>(kk[2]) * dg;
+      st[42] += bshare<10>(kk[2]) * dg;
+      st[43] += bshare<11>(kk[2]) * dg;
+      st[44] += bshare<12>(kk[2]) * dg;
+      st[45] += bshare<13>(kk[2]) * dg;
+      st[46] += bshare<14>(kk[2]) * dg;
+      st[47] += bshare<15>(kk[2]) * dg;
+      st[48] += bshare<0>(kk[3]) * dg;
+      st[49] += bshare<1>(kk[3]) * dg;
+      st[50] += bshare<2>(kk[3]) * dg;
+      st[51] += bshare<3>(kk[3]) * dg;
+      st[52] += bshare<4>(kk[3]) * dg;
+      st[53] += bshare<5>(kk[3]) * dg;
+      st[54] += bshare<6>(kk[3]) * dg;
+      st[55] += bshare<7>(kk[3]) * dg;
+      st[56] += bshare<8>(kk[3]) * dg;
+      st[57] += bshare<9>(kk[3]) * dg;
+      st[58] += bshare<10>(kk[3]) * dg;
+      st[59] += bshare<11>(kk[3]) * dg;
+      st[60] += bshare<12>(kk[3]) * dg;
+      st[61] += bshare<13>(kk[3]) * dg;
+      st[62] += bshare<14>(kk[3]) * dg;
+      st[63] += bshare<15>(kk[3]) * dg;
+    if ((t & 15) == 15) {
+#pragma unroll
+      for (u32 i = 0; i < 64; i++) st[i] *= gam;
+      gam = 1.0f;
+    }
+#pragma unroll
+    for (u32 c = 0; c < 4; c++) { qq[c] = qn[c]; kk[c] = kn[c]; }
+    v = vn; e = en;
+  }
+#pragma unroll
+  for (u32 i = 0; i < 64; i++) Sh[i * Q35_GHD] = st[i] * gam;
+  if (bidy() == 0) {
+    for (u32 ee = tid(); ee < 3 * Q35_GHD; ee += 64) {
+      const u32 c = (ee / Q35_GHD) * Q35_GKD + h * Q35_GHD + (ee % Q35_GHD);
+      const f32 o0 = conv_s[c], o1 = conv_s[Q35_GQKV + c], o2 = conv_s[2 * Q35_GQKV + c];
+      auto at = [&](i32 idx) -> f32 { return idx >= 3 ? Y[(u64)(idx - 3) * Q35_GIN + c] : (idx == 0 ? o0 : idx == 1 ? o1 : o2); };
+      const f32 n0 = at((i32)T), n1 = at((i32)T + 1), n2 = at((i32)T + 2);
+      conv_s[c] = n0; conv_s[Q35_GQKV + c] = n1; conv_s[2 * Q35_GQKV + c] = n2;
+    }
+  }
+}
