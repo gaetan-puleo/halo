@@ -13,6 +13,13 @@ typedef i32 i32x4 __attribute__((ext_vector_type(4)));
 typedef i32 i32x2 __attribute__((ext_vector_type(2)));
 typedef i32 i32x8 __attribute__((ext_vector_type(8)));
 // 16 halves from LDS as a WMMA operand without per-element shuffles
+// WMMA on raw 32-bit register tuples: avoids the compiler's f16-lane repacking copies around the builtin.
+// Safe w.r.t. the only required WMMA hazard (D of one WMMA feeding A/B of the next): A/B always come from LDS here.
+HD_DEV i32x8 ldsi8(const f16 *p) { return *(const i32x8 *)p; }
+HD_DEV v8f wmma_ii(i32x8 a, i32x8 b, v8f c) {
+  asm("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+v"(c) : "v"(a), "v"(b));
+  return c;
+}
 HD_DEV v16h lds16(const f16 *p) {
   const i32x4 a = *(const i32x4 *)p, b = *(const i32x4 *)(p + 8);
   return __builtin_bit_cast(v16h, (i32x8){a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w});
@@ -156,6 +163,9 @@ HD_KERNEL HD_BLOCK(256) void gb_3584_64_n(const f16 *A, const i8 *qs, const f16 
 HD_KERNEL HD_BLOCK(256) void g_test(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm<1024, 128, EPI_STORE>(A, qs, sc, Y, M, Q35_GIN); }
 
 
+#ifndef GX
+#define GX 0
+#endif
 // ======================================================================== GEMM v2: BM x BN tiles, BK = 64 (two Q8 blocks per step)
 // 8 waves as 2 (M) x 4 (N); wave tile (BM/2) x (BN/4) -> TM x TN WMMA 16x16 tiles.
 template <u32 K, u32 BM, u32 BN, int EPI, u32 BK_ = 64>
@@ -220,28 +230,34 @@ HD_DEV void gemm2(const f16 *HD_RESTRICT A, const i8 *HD_RESTRICT qs, const f16 
 #pragma unroll
     for (u32 j = 0; j < TN; j++) acc[i][j] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
 
+  constexpr bool RAW = TM * TN >= 8;   // raw-register asm WMMA pays off only with enough independent accumulators
+  typedef __attribute__((ext_vector_type(8))) i32 frag_t;
+  frag_t a[TM], b[TN];
   gload(0);
   for (u32 ks = 0; ks < NK; ks++) {
-    sstore();
+    if ((GX != 4 && GX != 5 && GX != 6) || ks == 0) sstore();
     sync();
-    if (ks + 1 < NK) gload(ks + 1);
+    if (GX != 1 && GX != 5 && GX != 6 && ks + 1 < NK) gload(ks + 1);
 #pragma unroll
     for (u32 kk = 0; kk < BK; kk += 16) {
-      v16h a[TM], b[TN];
+      if (GX != 6 || ks == 0)
 #pragma unroll
       for (u32 i = 0; i < TM; i++) {
         const f16 *p = As + (wm * (BM / 2) + i * 16 + (l & 15)) * LD + kk;
-        a[i] = lds16(p);
+        a[i] = ldsi8(p);
       }
+      if (GX != 6 || ks == 0)
 #pragma unroll
       for (u32 j = 0; j < TN; j++) {
         const f16 *p = Bs + (wn * (BN / 4) + j * 16 + (l & 15)) * LD + kk;
-        b[j] = lds16(p);
+        b[j] = ldsi8(p);
       }
 #pragma unroll
       for (u32 i = 0; i < TM; i++)
 #pragma unroll
-        for (u32 j = 0; j < TN; j++) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[i], b[j], acc[i][j]);
+        for (u32 j = 0; j < TN; j++) {
+          if constexpr (RAW) acc[i][j] = wmma_ii(a[i], b[j], acc[i][j]);
+          else acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_bit_cast(v16h, a[i]), __builtin_bit_cast(v16h, b[j]), acc[i][j]); }
     }
     sync();
   }
@@ -277,9 +293,117 @@ HD_KERNEL HD_BLOCK(256) void p_gdn_in(const f16 *A, const i8 *qs, const f16 *sc,
 HD_KERNEL HD_BLOCK(256) void p_gdn_in_none(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<1024, 128, 64, EPI_NONE>(A, qs, sc, Y, M, Q35_GIN); }
 HD_KERNEL HD_BLOCK(256) void p_attn_in(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<1024, 128, 128, EPI_STORE>(A, qs, sc, Y, M, Q35_AIN); }
 HD_KERNEL HD_BLOCK(256) void p_gate_up(const f16 *A, const i8 *qs, const f16 *sc, f16 *Y, u32 M) { gemm2<1024, 128, 128, EPI_SWIGLU>(A, qs, sc, Y, M, 2 * Q35_FF); }
-HD_KERNEL HD_BLOCK(256) void p_out(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<2048, 64, 64, EPI_ADD>(A, qs, sc, Y, M, Q35_D); }
-HD_KERNEL HD_BLOCK(256) void p_down(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<3584, 64, 64, EPI_ADD>(A, qs, sc, Y, M, Q35_D); }
+HD_KERNEL HD_BLOCK(256) void p_out(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<2048, 128, 128, EPI_ADD>(A, qs, sc, Y, M, Q35_D); }
+HD_KERNEL HD_BLOCK(256) void p_down(const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M) { gemm2<3584, 128, 128, EPI_ADD>(A, qs, sc, Y, M, Q35_D); }
 GB2(3584, 64, 64) GB2(3584, 64, 128) GB2(3584, 128, 64) GB2(3584, 128, 128)
+
+
+// ======================================================================== GEMM v3: double-buffered LDS, one barrier per K step,
+// configurable wave grid. Per output element the WMMA chain (K ascending) and the dequant are identical to gemm2 -> bit-exact.
+template <u32 K, u32 BM, u32 BN, int EPI, u32 BK, u32 WGM, u32 WGN>
+HD_DEV void gemm3(const f16 *HD_RESTRICT A, const i8 *HD_RESTRICT qs, const f16 *HD_RESTRICT sc, void *HD_RESTRICT Yv,
+                  u32 M, u32 N) {
+  constexpr u32 NT = 32 * WGM * WGN, LD = BK + 8, NB = K / 32, NK = K / BK;
+  constexpr u32 WTM = BM / WGM, WTN = BN / WGN, TM = WTM / 16, TN = WTN / 16;
+  constexpr u32 EA = BM * BK / NT, EB = BN * BK / NT;
+  constexpr u32 RA = BK / EA, RB = BK / EB;
+  static_assert(K % BK == 0 && EA % 8 == 0 && EB % 16 == 0 && BK % EB == 0, "cfg");
+  HD_SHARED f16 As[2][BM * LD];
+  HD_SHARED f16 Bs[2][BN * LD];
+  f32 *Y = (f32 *)Yv;
+  const u32 t = tid(), w = t / 32, l = lane();
+  const u32 m0 = bid() * BM, n0 = bidy() * BN;
+  const u32 wm = w / WGN, wn = w % WGN;
+  const u32 ar = t / RA, ac = (t % RA) * EA;
+  const u32 br = t / RB, bc = (t % RB) * EB;
+  const bool bvalid = n0 + br < N;
+  const f16 *ap = A + (u64)(m0 + ar) * K + ac;
+  const i8 *bp = qs + (u64)(n0 + br) * K + bc;
+  const f16 *sp = sc + (u64)(n0 + br) * NB + bc / 32;
+  v8h ra[EA / 8];
+  i32x4 rb[EB / 16];
+  f16 rs[(EB + 31) / 32];
+  auto gload = [&](u32 ks) {
+#pragma unroll
+    for (u32 i = 0; i < EA / 8; i++) ra[i] = *(const v8h *)(ap + ks * BK + i * 8);
+#pragma unroll
+    for (u32 i = 0; i < EB / 16; i++) rb[i] = bvalid ? *(const i32x4 *)(bp + ks * BK + i * 16) : (i32x4){0, 0, 0, 0};
+#pragma unroll
+    for (u32 i = 0; i < (EB + 31) / 32; i++) rs[i] = bvalid ? sp[ks * (BK / 32) + i] : (f16)0;
+  };
+  auto sstore = [&](u32 bf) {
+#pragma unroll
+    for (u32 i = 0; i < EA / 8; i++) *(v8h *)(As[bf] + ar * LD + ac + i * 8) = ra[i];
+    typedef f16 f16x2 __attribute__((ext_vector_type(2)));
+    const f16x2 off = {(f16)1152.0f, (f16)1152.0f};
+#pragma unroll
+    for (u32 i = 0; i < EB / 16; i++) {
+      const f16x2 s2 = {rs[(i * 16) / 32], rs[(i * 16) / 32]};
+      u32 o[8];
+#pragma unroll
+      for (u32 wd = 0; wd < 4; wd++) {
+        const u32 u = (u32)rb[i][wd] ^ 0x80808080u;
+        const u32 lo = __builtin_amdgcn_perm(0x64646464u, u, 0x05010400u);
+        const u32 hi = __builtin_amdgcn_perm(0x64646464u, u, 0x05030402u);
+        const f16x2 a = (__builtin_bit_cast(f16x2, lo) - off) * s2, b = (__builtin_bit_cast(f16x2, hi) - off) * s2;
+        o[wd * 2] = __builtin_bit_cast(u32, a); o[wd * 2 + 1] = __builtin_bit_cast(u32, b);
+      }
+      *(i32x4 *)(Bs[bf] + br * LD + bc + i * 16) = (i32x4){(i32)o[0], (i32)o[1], (i32)o[2], (i32)o[3]};
+      *(i32x4 *)(Bs[bf] + br * LD + bc + i * 16 + 8) = (i32x4){(i32)o[4], (i32)o[5], (i32)o[6], (i32)o[7]};
+    }
+  };
+  v8f acc[TM][TN];
+#pragma unroll
+  for (u32 i = 0; i < TM; i++)
+#pragma unroll
+    for (u32 j = 0; j < TN; j++) acc[i][j] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
+  gload(0);
+  sstore(0);
+  sync();
+  for (u32 ks = 0; ks < NK; ks++) {
+    const u32 bf = ks & 1;
+    if (ks + 1 < NK) gload(ks + 1);
+#pragma unroll
+    for (u32 kk = 0; kk < BK; kk += 16) {
+      v16h a[TM], b[TN];
+#pragma unroll
+      for (u32 i = 0; i < TM; i++) a[i] = lds16(As[bf] + (wm * WTM + i * 16 + (l & 15)) * LD + kk);
+#pragma unroll
+      for (u32 j = 0; j < TN; j++) b[j] = lds16(Bs[bf] + (wn * WTN + j * 16 + (l & 15)) * LD + kk);
+#pragma unroll
+      for (u32 i = 0; i < TM; i++)
+#pragma unroll
+        for (u32 j = 0; j < TN; j++) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[i], b[j], acc[i][j]);
+    }
+    if (ks + 1 < NK) sstore(bf ^ 1);
+    sync();
+  }
+#pragma unroll
+  for (u32 i = 0; i < TM; i++)
+#pragma unroll
+    for (u32 j = 0; j < TN; j++) {
+      const u32 n = n0 + wn * WTN + j * 16 + (l & 15);
+#pragma unroll
+      for (u32 v = 0; v < 8; v++) {
+        const u32 m = m0 + wm * WTM + i * 16 + 2 * v + (l >> 4);
+        if constexpr (EPI == EPI_SWIGLU) {
+          const f32 up = shfl_xor(acc[i][j][v], 1);
+          if ((l & 1) == 0 && m < M && n < N) ((f16 *)Yv)[(u64)m * (N / 2) + n / 2] = (f16)(silu(acc[i][j][v]) * up);
+        } else {
+          if (n >= N || m >= M) continue;
+          if constexpr (EPI == EPI_NONE) { if (acc[i][j][v] == 12345.678f) Y[0] = 1; }
+          else if constexpr (EPI == EPI_STORE) Y[(u64)m * N + n] = acc[i][j][v];
+          else Y[(u64)m * N + n] += acc[i][j][v];
+        }
+      }
+    }
+}
+// bench instances: g4_<K>_<BM>_<BN>_<BK>_<WGM>x<WGN>
+#define GB4(K, BM, BN, BK, WGM, WGN) HD_KERNEL HD_BLOCK(32 * WGM * WGN) void g4_##K##_##BM##_##BN##_##BK##_##WGM##x##WGN( \
+  const f16 *A, const i8 *qs, const f16 *sc, f32 *Y, u32 M, u32 N) { gemm3<K, BM, BN, EPI_NONE, BK, WGM, WGN>(A, qs, sc, Y, M, N); }
+#define GB4K(BM, BN, BK, WGM, WGN) GB4(1024, BM, BN, BK, WGM, WGN) GB4(3584, BM, BN, BK, WGM, WGN)
+GB4K(128, 128, 32, 2, 4) GB4K(128, 128, 32, 2, 2) GB4K(64, 64, 32, 2, 2) GB4K(64, 128, 32, 2, 2)
+GB4K(128, 64, 32, 2, 2) GB4K(256, 128, 32, 4, 2) GB4K(128, 256, 32, 2, 4) GB4K(64, 64, 64, 2, 2) GB4K(64, 128, 64, 2, 2) GB4K(128, 64, 64, 2, 2)
 
 // ======================================================================== elementwise / per-token
 // grid T
@@ -1852,4 +1976,23 @@ HD_KERNEL HD_BLOCK(128) void attn_fa2_b(const f32 *HD_RESTRICT Qr, const f32 *HD
       A[(u64)qi * (Q35_AQ * Q35_AHD) + h * Q35_AHD + d] = (f16)(o[dt][v] * il * sigmoid(gate));
     }
   }
+}
+
+// WMMA peak probe: 8 independent accumulator chains per wave, registers only
+HD_KERNEL HD_BLOCK(256) void wmma_peak(f32 *Y, u32 iters) {
+  const u32 l = lane();
+  v16h a, b;
+#pragma unroll
+  for (u32 i = 0; i < 16; i++) { a[i] = (f16)(0.001f * (l + i)); b[i] = (f16)(0.002f * (l ^ i)); }
+  v8f acc[8];
+#pragma unroll
+  for (u32 j = 0; j < 8; j++) acc[j] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
+  for (u32 it = 0; it < iters; it++) {
+#pragma unroll
+    for (u32 j = 0; j < 8; j++) acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc[j]);
+  }
+  f32 sum = 0;
+#pragma unroll
+  for (u32 j = 0; j < 8; j++) sum += acc[j][0];
+  if (sum == 12345.0f) Y[0] = sum;
 }

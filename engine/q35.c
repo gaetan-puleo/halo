@@ -209,10 +209,10 @@ static void prefill_chunk(const uint32_t *tk, uint32_t T, uint32_t pos0) {
           { struct { void *o, *y, *w, *a; } b = { Ob, Yb, y->ssm_norm, Ab }; disp(&p_gnorm, T, Q35_GH, 128, &b, sizeof b); }
         } }
     }
-    { struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab, y->out.qs, y->out.sc, Xb, T }; disp(&p_out, (T + 63) / 64, Q35_D / 64, 256, &a, 36); }
+    { struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab, y->out.qs, y->out.sc, Xb, T }; disp(&p_out, (T + 127) / 128, Q35_D / 128, 256, &a, 36); }
     { struct { void *x; const void *w; void *a; } a = { Xb, y->post_norm, Ab }; disp(&p_norm, T, 1, 256, &a, sizeof a); }
     { struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab, y->gate_up.qs, y->gate_up.sc, Ab2, T }; disp(&p_gate_up, (T + 127) / 128, (2 * Q35_FF) / 128, 256, &a, 36); }
-    { struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab2, y->down.qs, y->down.sc, Xb, T }; disp(&p_down, (T + 63) / 64, Q35_D / 64, 256, &a, 36); }
+    { struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab2, y->down.qs, y->down.sc, Xb, T }; disp(&p_down, (T + 127) / 128, Q35_D / 128, 256, &a, 36); }
   }
 }
 
@@ -475,6 +475,49 @@ int main(int argc, char **argv) {
         double us = (ts[1] - ts[0]) / hd_gpu_ticks_per_us(); if (us < best) best = us;
       }
       printf("  %-16s %s: %7.1f us/call  %5.1f TFLOP/s\n", kn, shp == 1 ? "down 1024x3584" : shp == 2 ? "gdn_in 8224x1024" : "gate_up 7168x1024", best / (shp == 2 ? 18 : 24), fl / (best * 1e-6) / 1e12);
+    }
+  }
+  if (getenv("Q35_G4")) {        // gemm3 configs: name list in Q35_G4 = "BMxBNxBKxWGMxWGN,..."
+    hd_buf pb; hd_alloc(dev, 4096, HD_MEM_UNCACHED, &pb); uint64_t *ts = pb.ptr;
+    hd_code *cp2 = hd_load(dev, "build/q35p.hsaco");
+    uint32_t r = 12345; for (size_t i = 0; i < (size_t)PT * Q35_FF; i++) { r = r * 1664525u + 1013904223u; Ab[i] = (_Float16)(((float)(r >> 9) / 8388608.0f - 1.0f) * 3.0f); }
+    char lst[512]; snprintf(lst, sizeof lst, "%s", getenv("Q35_G4"));
+    for (char *tok = strtok(lst, ","); tok; tok = strtok(NULL, ",")) {
+      uint32_t bm, bn, bk, wgm, wgn; if (sscanf(tok, "%ux%ux%ux%ux%u", &bm, &bn, &bk, &wgm, &wgn) != 5) continue;
+      for (int shp = 0; shp < 3; shp++) {
+        const uint32_t K = shp == 1 ? 3584 : 1024, M = 512;
+        char kn[64]; snprintf(kn, sizeof kn, "g4_%u_%u_%u_%u_%ux%u", K, bm, bn, bk, wgm, wgn);
+        hd_kernel kk; if (hd_kernel_get(cp2, kn, &kk)) { printf("  %s missing\n", kn); continue; }
+        double best = 1e30, fl = 0;
+        for (int rep = 0; rep < 3; rep++) {
+          fl = 0; hd_timestamp(q, &ts[0]);
+          for (uint32_t l = 0; l < Q35_NL; l++) {
+            qmat *m = shp == 1 ? &L[l].down : shp == 2 ? &L[l].in : &L[l].gate_up;
+            if (shp == 2 && q35_is_attn(l)) continue;
+            struct { void *a, *qs, *sc, *y; uint32_t m, n; } a = { Ab, m->qs, m->sc, Yb, M, m->n };
+            hd_dispatch(q, &kk, &a, 40, M / bm, (m->n + bn - 1) / bn, 1, 32 * wgm * wgn, 1, 1); hd_barrier(q);
+            fl += 2.0 * M * m->n * m->k;
+          }
+          hd_timestamp(q, &ts[1]); hd_finish(q);
+          double us = (ts[1] - ts[0]) / hd_gpu_ticks_per_us(); if (us < best) best = us;
+        }
+        printf("  %-26s %s: %7.1f us/call  %5.1f TFLOP/s\n", kn, shp == 1 ? "down   " : shp == 2 ? "gdn_in " : "gate_up", best / (shp == 2 ? 18 : 24), fl / (best * 1e-6) / 1e12);
+      }
+    }
+  }
+  if (getenv("Q35_WPEAK")) {     // WMMA f16 peak probe
+    hd_buf pb; hd_alloc(dev, 4096, HD_MEM_UNCACHED, &pb); uint64_t *ts = pb.ptr;
+    hd_code *cp2 = hd_load(dev, "build/q35p.hsaco");
+    hd_kernel kk; if (hd_kernel_get(cp2, "wmma_peak", &kk)) { printf("wmma_peak missing\n"); exit(1); }
+    const uint32_t iters = 4096;
+    for (uint32_t wg = 40; wg <= 640; wg *= 2) {
+      struct { void *y; uint32_t it; } a = { Yb, iters };
+      double best = 1e30;
+      for (int rep = 0; rep < 3; rep++) {
+        hd_timestamp(q, &ts[0]); hd_dispatch(q, &kk, &a, 12, wg, 1, 1, 256, 1, 1); hd_barrier(q); hd_timestamp(q, &ts[1]); hd_finish(q);
+        double us = (ts[1] - ts[0]) / hd_gpu_ticks_per_us(); if (us < best) best = us;
+      }
+      printf("wmma peak: %u WGs x 8 waves: %.1f TFLOP/s\n", wg, (double)wg * 8 * iters * 8 * 8192.0 / (best * 1e-6) / 1e12);
     }
   }
   if (getenv("Q35_PP")) {        // prefill throughput: N tokens through the trunk

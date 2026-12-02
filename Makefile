@@ -3,7 +3,8 @@ CC      ?= gcc
 CFLAGS  ?= -O2 -g -Wall -Wextra -march=znver5 -Iinclude
 GPUCC   ?= /opt/rocm/llvm/bin/clang
 GPUFLAGS = -x hip --cuda-device-only --offload-arch=gfx1151 -nogpulib -nogpuinc --no-gpu-bundle-output \
-           -O3 -std=c++20 -ffast-math -fgpu-flush-denormals-to-zero -mcode-object-version=5
+           -O3 -std=c++20 -ffast-math -fgpu-flush-denormals-to-zero -mcode-object-version=5 \
+           -Xclang -target-feature -Xclang -real-true16
 
 B := build
 
