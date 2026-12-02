@@ -162,13 +162,27 @@ static q35_step *st;
 static hd_kernel p_embed, p_norm, p_swiglu, p_gdn_in, p_attn_in, p_gate_up, p_out, p_down, p_test,
                  p_conv, p_gprep, p_scan, p_gnorm, p_aprep, p_attn, p_gfused, p_test2, p_gpre, p_gscan3, p_gpre4, p_gscan4, p_gscan5, p_fa, p_cprep, p_cscan, p_gpre8, p_gscan7, p_gnorm8, p_gscan8, p_gscan9, p_fa2, p_gscan10, p_gscan11, p_gscan12, p_gscan13, p_gscan14, p_gnorm8c;
 static uint32_t *ptoks; static float *Xb, *Yb, *Cb, *QKb, *EBb, *Ob, *Gb, *Qrb; static _Float16 *Ab, *Ab2; static float *CHb;
+typedef struct { float *Xb, *Yb, *Cb, *QKb, *EBb, *Ob, *Gb, *Qrb, *CHb; _Float16 *Ab, *Ab2; } bufset;
+static bufset bset[2];
+static void use_set(int i) {
+  const bufset *b = &bset[i];
+  Xb = b->Xb; Yb = b->Yb; Cb = b->Cb; QKb = b->QKb; EBb = b->EBb; Ob = b->Ob; Gb = b->Gb; Qrb = b->Qrb; CHb = b->CHb; Ab = b->Ab; Ab2 = b->Ab2;
+}
 
 static uint64_t *pprof; static const char *pprof_name[1024]; static int pprof_n = -1;
 static const char *skip_list;
+typedef struct { hd_kernel *k; uint32_t gx, gy, blk, n; uint8_t a[72]; } rec_op;
+#define REC_MAX 256
+static rec_op *rec; static int rec_n;
 static void disp(hd_kernel *k, uint32_t gx, uint32_t gy, uint32_t blk, const void *a, uint32_t n) {
   if (skip_list) {   // timing experiments: Q35_SKIP=name1,name2
     const char *p = strstr(skip_list, k->name); size_t kl = strlen(k->name);
     if (p && (p == skip_list || p[-1] == ',') && (p[kl] == 0 || p[kl] == ',')) return;
+  }
+  if (rec) {   // recording a chunk's op list for the pipelined prefill
+    if (rec_n >= REC_MAX) { fprintf(stderr, "halo: op list overflow\n"); exit(1); }
+    rec_op *o = &rec[rec_n++]; o->k = k; o->gx = gx; o->gy = gy; o->blk = blk; o->n = n; memcpy(o->a, a, n);
+    return;
   }
   hd_dispatch(q, k, a, n, gx, gy, 1, blk, 1, 1);
   hd_barrier(q);
@@ -220,9 +234,56 @@ static void prefill_chunk(const uint32_t *tk, uint32_t T, uint32_t pos0) {
 }
 
 // Run tokens tk[0..n) at positions pos0.. through the trunk (KV cache + recurrent state updated, no logits).
+// Several chunks: software-pipelined. Chunk c+1 runs LAG ops behind chunk c (about half the model), so two chunks are in
+// flight and each phase pairs ops of different kinds (e.g. GDN scan with a GEMM) under one barrier. Every kernel computes
+// exactly what it computes in sequential order: per-layer state (S, conv_s, KV rows) of chunk c is always produced
+// LAG >= half a model earlier than chunk c+1 reads it.
 static void prefill(const uint32_t *tk, uint32_t n, uint32_t pos0) {
   memcpy(ptoks, tk, n * 4);
-  for (uint32_t off = 0; off < n; off += PT) prefill_chunk(ptoks + off, n - off < PT ? n - off : PT, pos0 + off);
+  const uint32_t nc = (n + PT - 1) / PT;
+  if (nc < 2 || !getenv("Q35_PIPE") || pprof_n >= 0) {   // pipelining measured neutral-to-worse: opt-in
+    use_set(0);
+    for (uint32_t off = 0; off < n; off += PT) prefill_chunk(ptoks + off, n - off < PT ? n - off : PT, pos0 + off);
+    return;
+  }
+  static rec_op *ops[2]; static int nops[2];
+  for (int i = 0; i < 2; i++) if (!ops[i]) ops[i] = malloc(sizeof(rec_op) * REC_MAX);
+  const int lag_env = getenv("Q35_LAG") ? atoi(getenv("Q35_LAG")) : -1;
+  int N = 0, lag = 0;
+  int64_t start[64];   // phase at which chunk c starts
+  // record chunk c lazily into slot c & 1 (its buffer set) right before it starts
+  int next_rec = 0;
+  for (int64_t ph = 0;; ph++) {
+    // record chunks that start at this phase
+    while (next_rec < (int)nc && (next_rec == 0 || ph >= start[next_rec])) {
+      const int c = next_rec, sl = c & 1;
+      const uint32_t off = (uint32_t)c * PT, T = n - off < PT ? n - off : PT;
+      use_set(sl); rec = ops[sl]; rec_n = 0;
+      prefill_chunk(ptoks + off, T, pos0 + off);
+      rec = NULL; nops[sl] = rec_n;
+      if (c == 0) {
+        N = rec_n;
+        lag = lag_env > 0 ? lag_env : ((N + 1) / 2 + 7) / 8 * 8 + 4;   // >= N/2 and == 4 (mod 8): pairs op k with op k+4 of a layer
+        if (2 * lag < N) lag = (N + 1) / 2;
+        start[0] = 0;
+      }
+      start[c] = (int64_t)c * lag;
+      next_rec++;
+      if (next_rec < (int)nc) start[next_rec] = (int64_t)next_rec * lag;
+    }
+    int any = 0;
+    // older chunk first: its (latency-bound) op grabs CUs before the other chunk's GEMM floods them
+    for (int c = 0; c < (int)nc; c++) {
+      const int64_t i = ph - start[c];
+      if (i < 0 || i >= nops[c & 1] || c >= next_rec) continue;
+      const rec_op *o = &ops[c & 1][i];
+      hd_dispatch(q, o->k, o->a, o->n, o->gx, o->gy, 1, o->blk, 1, 1);
+      any = 1;
+    }
+    if (any) hd_barrier(q);
+    if (!any && next_rec >= (int)nc && ph >= start[nc - 1] + nops[(nc - 1) & 1]) break;
+  }
+  use_set(0);
 }
 
 #define NPART (Q35_V / 2)
@@ -373,13 +434,18 @@ int main(int argc, char **argv) {
   load_model(&g);
   x = dalloc(Q35_D * 4); gin = dalloc(Q35_GIN * 4); ob = dalloc(2048 * 4); hb = dalloc(2 * Q35_FF * 4);
   ain = dalloc(Q35_AIN * 4); qr = dalloc(Q35_AQ * Q35_AHD * 4); logits = dalloc((size_t)Q35_V * 4); part = dalloc(NPART * 8); part2 = dalloc(256 * 8);
-  hd_buf pbuf; if (hd_alloc(dev, (size_t)PT * 300 * 1024, HD_MEM_CACHED, &pbuf)) DIE("prefill alloc");
+  hd_buf pbuf; if (hd_alloc(dev, (size_t)PT * 600 * 1024, HD_MEM_CACHED, &pbuf)) DIE("prefill alloc");
   {
     uint8_t *pp = pbuf.ptr;
 #define PA(var, bytes) do { var = (void *)pp; pp += (((size_t)(bytes)) + 4095) & ~(size_t)4095; } while (0)
-    PA(ptoks, Q35_MAXCTX * 4); PA(Xb, PT * Q35_D * 4); PA(Yb, PT * Q35_GIN * 4); PA(Cb, PT * Q35_GH * 384 * 4);
-    PA(QKb, PT * Q35_GH * 256 * 4); PA(EBb, PT * Q35_GH * 4 * 4); PA(Ob, PT * Q35_GZ * 4); PA(Gb, PT * 2 * Q35_FF * 4);
-    PA(Qrb, PT * Q35_AQ * Q35_AHD * 4); PA(Ab, PT * Q35_FF * 2); PA(Ab2, PT * Q35_FF * 2); PA(CHb, (PT / 32) * Q35_GH * (32 * 128 * 2 + 32 * 32 + 64) * 4);
+    PA(ptoks, Q35_MAXCTX * 4);
+    for (int i = 0; i < 2; i++) {
+      PA(Xb, PT * Q35_D * 4); PA(Yb, PT * Q35_GIN * 4); PA(Cb, PT * Q35_GH * 384 * 4);
+      PA(QKb, PT * Q35_GH * 256 * 4); PA(EBb, PT * Q35_GH * 4 * 4); PA(Ob, PT * Q35_GZ * 4); PA(Gb, PT * 2 * Q35_FF * 4);
+      PA(Qrb, PT * Q35_AQ * Q35_AHD * 4); PA(Ab, PT * Q35_FF * 2); PA(Ab2, PT * Q35_FF * 2); PA(CHb, (PT / 32) * Q35_GH * (32 * 128 * 2 + 32 * 32 + 64) * 4);
+      bset[i] = (bufset){ Xb, Yb, Cb, QKb, EBb, Ob, Gb, Qrb, CHb, Ab, Ab2 };
+    }
+    use_set(0);
     if ((size_t)(pp - (uint8_t *)pbuf.ptr) > pbuf.size) DIE("prefill buffers too small");
   }
   hd_buf stb; if (hd_alloc(dev, sizeof(q35_step), HD_MEM_UNCACHED, &stb)) DIE("step alloc");
