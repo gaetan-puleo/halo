@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "halo.h"
 #include "ink.h"
+#include "llama.h"
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -524,8 +525,115 @@ static void reset_state(void) {
   for (uint32_t s = 0; s < INK_NSLOT; s++) memset(cs[s], 0, (size_t)INK_CS_N * 3 * 4);
 }
 
+
+// ============================================================ chat
+#define TOK_SYS 200002u
+#define TOK_USER 200000u
+#define TOK_MODEL 200001u
+#define TOK_TEXT 200004u
+#define TOK_THINK 200008u
+#define TOK_END 200010u
+#define TOK_EOS 200006u
+static const struct llama_vocab *vocab;
+static void quiet_log(enum ggml_log_level l, const char *t, void *u) { (void)l; (void)t; (void)u; }
+static int tokenize(const char *text, uint32_t *out, int cap) {
+  int n = llama_tokenize(vocab, text, (int32_t)strlen(text), (llama_token *)out, cap, false, true);
+  if (n < 0) DIE("prompt too long");
+  return n;
+}
+static uint64_t rng = 88172645463325252ull;
+static double urand(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (rng >> 11) * (1.0 / 9007199254740992.0); }
+// sample from the softcapped logits (k_argmax wrote them for i < VU); temp 0 -> argmax
+static uint32_t sample(float temp, float min_p) {
+  const uint32_t am = outtok[0];
+  if (temp <= 0.0f) return am;
+  const float mx = logits[am];
+  static float pr[INK_VU];
+  double sum = 0;
+  const float thr = min_p > 0 ? logf(min_p) : -1e30f;   // p/pmax >= min_p  <=>  (l - mx)/temp >= log(min_p)
+  for (uint32_t i = 0; i < INK_VU; i++) {
+    const float z = (logits[i] - mx) / temp;
+    pr[i] = z >= thr ? expf(z) : 0.0f;
+    sum += pr[i];
+  }
+  double r = urand() * sum;
+  for (uint32_t i = 0; i < INK_VU; i++) { r -= pr[i]; if (r <= 0) return i; }
+  return am;
+}
+static uint32_t pos_c, pending;
+static void turn(const uint32_t *toks, int n, int max_gen, int first, float temp, float min_p, int show_think) {
+  static uint32_t P[INK_MAXCTX + 1];
+  uint32_t np = 0;
+  if (!first) P[np++] = pending;
+  for (int i = 0; i < n; i++) P[np++] = toks[i];
+  if (pos_c + np + (uint32_t)max_gen >= INK_MAXCTX) { printf("[context full — /reset]\n"); return; }
+  double t0 = now();
+  if (np > 1) prefill(P, np - 1, pos_c);
+  pos_c += np - 1;
+  forward(P[np - 1], pos_c++); hd_finish(q);
+  double t1 = now();
+  int ngen = 0, thinking = 0;
+  char piece[256];
+  for (;;) {
+    const uint32_t t = sample(temp, min_p);
+    ngen++;
+    pending = t;
+    if (t == TOK_EOS || ngen >= max_gen) break;
+    if (t == TOK_THINK) { thinking = 1; if (show_think) { fputs("\033[2m", stdout); fflush(stdout); } }
+    else if (t == TOK_END) { if (thinking && show_think) { fputs("\033[0m\n", stdout); fflush(stdout); } thinking = 0; }
+    else if (t == TOK_TEXT || t == TOK_MODEL) { }
+    else if (!thinking || show_think) {
+      int k = llama_token_to_piece(vocab, (llama_token)t, piece, sizeof piece, 0, false);
+      if (k > 0) { fwrite(piece, 1, (size_t)k, stdout); fflush(stdout); }
+    }
+    forward(t, pos_c++); hd_finish(q);
+  }
+  double t2 = now();
+  fprintf(stderr, "\n\033[2m[prompt %u tok %.0f tok/s | gen %d tok %.1f tok/s | ctx %u]\033[0m\n", np,
+          np / (t1 - t0), ngen, ngen > 1 ? (ngen - 1) / (t2 - t1) : 0.0, pos_c);
+}
+static void chat(int argc, char **argv) {
+  float temp = 0.7f, min_p = 0.05f; int max_gen = 4096, show_think = 1; const char *once = NULL, *sys = NULL, *effort = "0";
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--temp") && i + 1 < argc) temp = (float)atof(argv[++i]);
+    else if (!strcmp(argv[i], "--min-p") && i + 1 < argc) min_p = (float)atof(argv[++i]);
+    else if (!strcmp(argv[i], "--effort") && i + 1 < argc) effort = argv[++i];
+    else if (!strcmp(argv[i], "--hide-think")) show_think = 0;
+    else if (!strcmp(argv[i], "-n") && i + 1 < argc) max_gen = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "-p") && i + 1 < argc) once = argv[++i];
+    else if (!strcmp(argv[i], "-s") && i + 1 < argc) sys = argv[++i];
+  }
+  rng ^= (uint64_t)time(NULL) * 2654435761ull;
+  static uint32_t toks[INK_MAXCTX];
+  static char text[65536], line[16384];
+  int first = 1;
+  reset_state(); pos_c = 0;
+  if (!once) fprintf(stderr, "halo chat — Inkling-2-Mini on Strix Halo (temp %.2f, min_p %.2f, effort %s). /reset, /quit\n", temp, min_p, effort);
+  for (;;) {
+    const char *msg = once;
+    if (!msg) {
+      fprintf(stderr, "\033[1m> \033[0m"); fflush(stderr);
+      if (!fgets(line, sizeof line, stdin)) break;
+      line[strcspn(line, "\n")] = 0;
+      if (!strcmp(line, "/quit")) break;
+      if (!strcmp(line, "/reset")) { reset_state(); pos_c = 0; first = 1; continue; }
+      if (!line[0]) continue;
+      msg = line;
+    }
+    int off = 0;
+    if (first && sys) off += snprintf(text + off, sizeof text - off, "<|message_system|><|content_text|>%s<|end_message|>", sys);
+    if (first) off += snprintf(text + off, sizeof text - off, "<|message_system|><|content_text|>Thinking effort level: %s<|end_message|>", effort);
+    off += snprintf(text + off, sizeof text - off, "<|message_user|><|content_text|>%s<|end_message|><|message_model|>", msg);
+    int n = tokenize(text, toks, INK_MAXCTX);
+    turn(toks, n, max_gen, first, temp, min_p, show_think);
+    first = 0;
+    if (once) break;
+  }
+}
+
 int main(int argc, char **argv) {
-  if (argc < 5) DIE("usage: ink model.gguf ink.hsaco <n_gen> tok0 [tok1 ...]");
+  if (argc < 4) DIE("usage: ink model.gguf ink.hsaco chat [--temp T] [--min-p P] [--effort E] [--hide-think] [-n N] [-p prompt] [-s system]\n"
+                    "       ink model.gguf ink.hsaco <n_gen> tok0 [tok1 ...]");
   gguf_open(&G, argv[1]);
   dev = hd_open();
   q = hd_queue_create(dev);
@@ -599,6 +707,15 @@ int main(int argc, char **argv) {
     prof_n = 0; hd_timestamp(q, &prof_ts[0]);
     forward(outtok[0], pos++); hd_finish(q);
     prof_report(); prof_n = -1;
+    return 0;
+  }
+  if (!strcmp(argv[3], "chat")) {
+    llama_log_set(quiet_log, NULL);
+    struct llama_model_params mp = llama_model_default_params(); mp.vocab_only = true;
+    struct llama_model *vm = llama_model_load_from_file(argv[1], mp);
+    if (!vm) DIE("vocab load failed");
+    vocab = llama_model_get_vocab(vm);
+    chat(argc - 4, argv + 4);
     return 0;
   }
   const int n_gen = atoi(argv[3]);

@@ -1,0 +1,5 @@
+#!/bin/sh
+# halo chat — Inkling-2-Mini on Strix Halo
+D=$(dirname "$(readlink -f "$0")")
+M=${HALO_INK_MODEL:-$HOME/models/inkling-2-mini/Inkling-2-Mini-UD-Q8_K_XL.gguf}
+exec env HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES=-1 "$D/build/ink" "$M" "$D/build/ink.hsaco" chat "$@"
