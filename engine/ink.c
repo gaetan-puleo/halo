@@ -163,7 +163,7 @@ static void load_model(void) {
 
 // ============================================================ kernels
 static hd_kernel k_embed, k_rmsnorm, k_mix, k_control, k_mv_bf16, k_mv_f32, k_conv, k_prep, k_attn, k_gate, k_add,
-                 k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax, k_ctl_h, k_ctl_o,
+                 k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax, k_ctl_h, k_ctl_o, k_head_q, k_head_s, k_head_t, k_head_x,
                  k_embed_b, k_rmsnorm_b, k_mix_b, k_control_b, k_gemm_bf16, k_mv_f32_b, k_conv_b, k_prep_b, k_attn_b, k_gate_b,
                  k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b;
 // INK_PROF: per-kernel GPU time (timestamp after every dispatch)
@@ -355,6 +355,44 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
   return out;
 }
 
+// lm_head. head_delta < 0: full matvec. Otherwise screened: int8 pass + exact recompute of the rows that can reach
+// softcap(max) - head_delta (0 for greedy, temp * ln(1 / min_p) for min_p sampling). head_flag[r] marks exact rows.
+static float head_delta = 0.0f; static int8_t *head_q; static float *head_sc, *head_bd, *head_ap, *head_thr; static uint8_t *head_flag;
+static int head_all;   // 1 when logits[] holds every row (full path)
+static void head_full(void) {
+  mv(lm_head, mn, logits, INK_V, INK_D);
+  { struct { float *l; uint32_t *t; } a = { logits, outtok }; D(&k_argmax, 1, 1, 1024, &a, sizeof a); }
+  head_all = 1;
+}
+static void head_screen(int with_argmax) {
+  { struct { const int8_t *q; const float *sc, *x; float *ap; } a = { head_q, head_sc, mn, head_ap }; D(&k_head_s, (INK_VU + 7) / 8, 1, 256, &a, sizeof a); }
+  { struct { const float *ap, *bd, *x; float *thr; float delta; } a = { head_ap, head_bd, mn, head_thr, head_delta }; D(&k_head_t, 1, 1, 1024, &a, sizeof a); }
+  { struct { const void *w; const float *x, *ap, *bd, *thr; float *y; uint8_t *flag; } a = { lm_head, mn, head_ap, head_bd, head_thr, logits, head_flag };
+    D(&k_head_x, (INK_VU + 7) / 8, 1, 256, &a, sizeof a); }
+  if (with_argmax) { struct { float *l; uint32_t *t; } a = { logits, outtok }; D(&k_argmax, 1, 1, 1024, &a, sizeof a); }
+  head_all = 0;
+}
+static void head(void) {
+  static int mode = -1; static float *chk;
+  if (mode < 0) { mode = getenv("INK_HEAD_FULL") ? 0 : getenv("INK_HEADCHK") ? 2 : 1; if (mode == 2) chk = malloc((size_t)INK_VU * 4); }
+  if (head_delta < 0 || mode == 0) { head_full(); return; }
+  if (mode == 2) {   // verification: screened rows must be bit-identical to the full head, dropped rows below the window
+    head_screen(0); hd_finish(q);
+    memcpy(chk, logits, (size_t)INK_VU * 4);
+    static uint8_t fl[INK_VU]; memcpy(fl, head_flag, INK_VU);
+    head_full(); hd_finish(q);   // logits now softcapped, all rows
+    uint32_t nc = 0, bad = 0, miss = 0; const float mx = logits[outtok[0]];
+    for (uint32_t i = 0; i < INK_VU; i++) {
+      if (fl[i]) { nc++; const float v = tanhf(chk[i] * (1.0f / INK_SOFTCAP)) * INK_SOFTCAP; if (fabsf(v - logits[i]) > 1e-4f) bad++; }
+      else if (logits[i] >= mx - head_delta) miss++;
+    }
+    fprintf(stderr, "headchk: %u candidates, %u value mismatches, %u missed rows\n", nc, bad, miss);
+    if (bad || miss) DIE("head screening check failed");
+    return;
+  }
+  head_screen(1);
+}
+
 // full forward of one token at pos; leaves the argmax in outtok[0]
 static void forward(uint32_t tok, uint32_t pos) {
   tokb[0] = tok;
@@ -382,8 +420,7 @@ static void forward(uint32_t tok, uint32_t pos) {
   for (uint32_t il = INK_LE; il < INK_NPHYS; il++) { cur = visit(il, il, il, cur, &bl, NULL, xcur[v], pos); v++; }
   mix(bl.b, bl.n, cur, out_res_q, 1, mb);
   rms(mb, out_norm, mn);
-  mv(lm_head, mn, logits, INK_V, INK_D);
-  { struct { float *l; uint32_t *t; } a = { logits, outtok }; D(&k_argmax, 1, 1, 1024, &a, sizeof a); }
+  head();
 }
 
 // ============================================================ batched prefill (chunks of PT tokens)
@@ -583,7 +620,7 @@ static uint32_t sample(float temp, float min_p) {
   const float thr = min_p > 0 ? logf(min_p) : -1e30f;   // p/pmax >= min_p  <=>  (l - mx)/temp >= log(min_p)
   for (uint32_t i = 0; i < INK_VU; i++) {
     const float z = (logits[i] - mx) / temp;
-    pr[i] = z >= thr ? expf(z) : 0.0f;
+    pr[i] = z >= thr && (head_all || head_flag[i]) ? expf(z) : 0.0f;
     sum += pr[i];
   }
   double r = urand() * sum;
@@ -633,6 +670,7 @@ static void chat(int argc, char **argv) {
     else if (!strcmp(argv[i], "-p") && i + 1 < argc) once = argv[++i];
     else if (!strcmp(argv[i], "-s") && i + 1 < argc) sys = argv[++i];
   }
+  head_delta = temp <= 0 ? 0.0f : min_p > 0 ? temp * logf(1.0f / min_p) : -1.0f;   // sampling window for the head screening
   rng ^= (uint64_t)time(NULL) * 2654435761ull;
   static uint32_t toks[INK_MAXCTX];
   static char text[65536], line[16384];
@@ -668,7 +706,7 @@ int main(int argc, char **argv) {
   dev = hd_open();
   q = hd_queue_create(dev);
   const size_t wbytes = G.size - G.data_off;
-  const size_t extra = (size_t)INK_NSLOT * INK_MAXCTX * INK_KVD * 2 * 2 + ((size_t)1024 << 20);
+  const size_t extra = (size_t)INK_NSLOT * INK_MAXCTX * INK_KVD * 2 * 2 + ((size_t)1024 << 20) + (size_t)INK_V * INK_D + ((size_t)16 << 20);
   if (hd_alloc(dev, wbytes + extra, HD_MEM_CACHED, &arena)) DIE("arena alloc (%zu MiB)", (wbytes + extra) >> 20);
   double t0 = now();
   wbase = dalloc(wbytes);
@@ -700,6 +738,8 @@ int main(int argc, char **argv) {
   gub = dalloc(INK_TOPK * 2 * INK_FF * 4); actb = dalloc(INK_TOPK * INK_FF * 4); dnb = dalloc(INK_TOPK * INK_D * 4); moe = dalloc(INK_D * 4);
   xq = dalloc(INK_TOPK * INK_FF + INK_D); xd = dalloc((INK_TOPK * INK_FF + INK_D) / 32 * 4);
   logits = dalloc((size_t)INK_V * 4);
+  head_q = dalloc((size_t)INK_V * INK_D); head_sc = dalloc((size_t)INK_V * 4); head_bd = dalloc((size_t)INK_V * 4);
+  head_ap = dalloc((size_t)INK_V * 4); head_thr = dalloc(64); head_flag = dalloc(INK_V);
   hd_buf ub; if (hd_alloc(dev, 4096, HD_MEM_UNCACHED, &ub)) DIE("ub"); tokb = ub.ptr; outtok = tokb + 16;
   prefill_alloc();
 
@@ -708,12 +748,17 @@ int main(int argc, char **argv) {
     { &k_embed, "k_embed" }, { &k_rmsnorm, "k_rmsnorm" }, { &k_mix, "k_mix" }, { &k_control, "k_control" }, { &k_mv_bf16, "k_mv_bf16" },
     { &k_mv_f32, "k_mv_f32" }, { &k_conv, "k_conv" }, { &k_prep, "k_prep" }, { &k_attn, "k_attn" }, { &k_gate, "k_gate" }, { &k_add, "k_add" },
     { &k_router, "k_router" }, { &k_q8, "k_q8" }, { &k_mv_nvfp4, "k_mv_nvfp4" }, { &k_mv_bf16x, "k_mv_bf16x" }, { &k_situ, "k_situ" },
-    { &k_combine, "k_combine" }, { &k_argmax, "k_argmax" }, { &k_ctl_h, "k_ctl_h" }, { &k_ctl_o, "k_ctl_o" },
+    { &k_combine, "k_combine" }, { &k_argmax, "k_argmax" }, { &k_ctl_h, "k_ctl_h" }, { &k_ctl_o, "k_ctl_o" }, { &k_head_q, "k_head_q" }, { &k_head_s, "k_head_s" }, { &k_head_t, "k_head_t" }, { &k_head_x, "k_head_x" },
     { &k_embed_b, "k_embed_b" }, { &k_rmsnorm_b, "k_rmsnorm_b" }, { &k_mix_b, "k_mix_b" }, { &k_control_b, "k_control_b" },
     { &k_gemm_bf16, "k_gemm_bf16" }, { &k_mv_f32_b, "k_mv_f32_b" }, { &k_conv_b, "k_conv_b" }, { &k_prep_b, "k_prep_b" },
     { &k_attn_b, "k_attn_b" }, { &k_gate_b, "k_gate_b" }, { &k_router_b, "k_router_b" }, { &k_moe_sort, "k_moe_sort" },
     { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
+  if (!getenv("INK_HEAD_FULL")) {   // int8 screening copy of the lm_head
+    struct { const void *w; int8_t *q; float *sc, *bd; } a = { lm_head, head_q, head_sc, head_bd };
+    D(&k_head_q, (INK_V + 7) / 8, 1, 256, &a, sizeof a); hd_finish(q);
+  }
+  if (getenv("INK_MARGINS")) head_delta = -1.0f;
 
   if (getenv("INK_PP")) {   // prefill benchmark: INK_PP=n tokens (+ INK_PROF for per-kernel time)
     const uint32_t n = (uint32_t)atoi(getenv("INK_PP"));

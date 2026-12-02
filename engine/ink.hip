@@ -1096,3 +1096,94 @@ HD_KERNEL HD_BLOCK(96) void k_fa_b(fab_args a) {
     for (u32 dt = 0; dt < 8; dt++) a.out[(u64)qi * INK_QD + h * D + dt * 16 + (l & 15)] = o[dt][v] * il;
   }
 }
+
+// ======================================================================== lm_head screening (decode)
+// The head is 926 MB of BF16 per token. Screen it with an int8 copy (half the bytes) and a rigorous per-row error
+// bound, then recompute exactly (same op sequence as k_mv_bf16) only the rows that can still reach the sampling
+// window. Every row that matters gets the bit-exact logit; the others are provably below the window.
+// build (once at load): grid ceil(V/8), wave per row. q = round(w / s), s = amax / 127;
+// bd = 1.02 * ||w - q s||_2 + 1e-3 * ||w||_2  (quantization error + float accumulation slack of both dot products)
+HD_KERNEL HD_BLOCK(256) void k_head_q(const bf16 *W, i8 *Q, f32 *sc, f32 *bd) {
+  const u32 n = bid() * 8 + tid() / 32, l = lane();
+  if (n >= INK_V) return;
+  const bf16 *row = W + (u64)n * INK_D;
+  f32 am = 0;
+  for (u32 k = l * 8; k < INK_D; k += 256) for (u32 i = 0; i < 8; i++) am = __builtin_fmaxf(am, __builtin_fabsf(bf(row[k + i])));
+  am = wave_max(am);
+  const f32 s = am / 127.0f, inv = am > 0 ? 127.0f / am : 0.0f;
+  f32 e2 = 0, w2 = 0;
+  for (u32 k = l * 8; k < INK_D; k += 256) {
+    u32 pk[2] = {0, 0};
+    for (u32 i = 0; i < 8; i++) {
+      const f32 w = bf(row[k + i]);
+      f32 qf = __builtin_roundf(w * inv);
+      qf = __builtin_fminf(__builtin_fmaxf(qf, -127.0f), 127.0f);
+      const f32 d = w - qf * s;
+      e2 += d * d; w2 += w * w;
+      pk[i / 4] |= ((u32)(i32)qf & 0xffu) << (8 * (i % 4));
+    }
+    *(u32x2 *)(Q + (u64)n * INK_D + k) = (u32x2){pk[0], pk[1]};
+  }
+  e2 = wave_sum(e2); w2 = wave_sum(w2);
+  if (l == 0) { sc[n] = s; bd[n] = 1.02f * __builtin_sqrtf(e2) + 1.0e-3f * __builtin_sqrtf(w2); }
+}
+// approximate logits: grid ceil(VU/8), wave per row
+HD_KERNEL HD_BLOCK(256) void k_head_s(const i8 *Q, const f32 *sc, const f32 *x, f32 *ap) {
+  const u32 n = bid() * 8 + tid() / 32, l = lane();
+  if (n >= INK_VU) return;
+  const i8 *row = Q + (u64)n * INK_D;
+  f32 acc = 0;
+  for (u32 k = l * 8; k < INK_D; k += 256) {
+    const u32x2 v = *(const u32x2 *)(row + k);
+    const f32x4 x0 = *(const f32x4 *)(x + k), x1 = *(const f32x4 *)(x + k + 4);
+    acc += (f32)(i8)(v.x) * x0.x; acc += (f32)(i8)(v.x >> 8) * x0.y; acc += (f32)(i8)(v.x >> 16) * x0.z; acc += (f32)((i32)v.x >> 24) * x0.w;
+    acc += (f32)(i8)(v.y) * x1.x; acc += (f32)(i8)(v.y >> 8) * x1.y; acc += (f32)(i8)(v.y >> 16) * x1.z; acc += (f32)((i32)v.y >> 24) * x1.w;
+  }
+  acc = wave_sum(acc);
+  if (l == 0) ap[n] = acc * sc[n];
+}
+// threshold: 1 WG of 1024. thr[0] = softcap(max_r (ap - B_r)) - delta - slack, thr[1] = ||x|| (rounded up); B_r = bd[r] * ||x||
+HD_KERNEL HD_BLOCK(1024) void k_head_t(const f32 *ap, const f32 *bd, const f32 *x, f32 *thr, f32 delta) {
+  HD_SHARED f32 red[32];
+  const u32 t = tid(), w = t / 32;
+  f32 ss = 0;
+  for (u32 i = t; i < INK_D; i += 1024) ss += x[i] * x[i];
+  ss = wave_sum(ss);
+  if (lane() == 0) red[w] = ss;
+  sync();
+  f32 tot = 0;
+  for (u32 i = 0; i < 32; i++) tot += red[i];
+  const f32 xn = __builtin_sqrtf(tot) * 1.001f;
+  sync();
+  f32 best = -3.0e38f;
+  for (u32 i = t; i < INK_VU; i += 1024) best = __builtin_fmaxf(best, ap[i] - bd[i] * xn);
+  best = wave_max(best);
+  if (lane() == 0) red[w] = best;
+  sync();
+  if (t == 0) {
+    for (u32 i = 1; i < 32; i++) best = __builtin_fmaxf(best, red[i]);
+    thr[0] = tanh_(best * (1.0f / INK_SOFTCAP)) * INK_SOFTCAP - delta - 2.0e-3f;
+    thr[1] = xn;
+  }
+}
+// exact pass: grid ceil(VU/8), wave per row. Candidate rows get the k_mv_bf16 dot product, the others -3e38.
+HD_KERNEL HD_BLOCK(256) void k_head_x(const bf16 *W, const f32 *x, const f32 *ap, const f32 *bd, const f32 *thr, f32 *y, u8 *flag) {
+  const u32 n = bid() * 8 + tid() / 32, l = lane();
+  if (n >= INK_VU) return;
+  const f32 hi = ap[n] + bd[n] * thr[1];
+  const bool cand = tanh_(hi * (1.0f / INK_SOFTCAP)) * INK_SOFTCAP >= thr[0];
+  if (l == 0) flag[n] = cand;
+  if (!cand) { if (l == 0) y[n] = -3.0e38f; return; }
+  const bf16 *row = W + (u64)n * INK_D;
+  f32 acc = 0;
+  for (u32 k = l * 8; k < INK_D; k += 256) {
+    const u32x4 v = *(const u32x4 *)(row + k);
+    const f32x4 x0 = *(const f32x4 *)(x + k), x1 = *(const f32x4 *)(x + k + 4);
+    acc += __builtin_bit_cast(f32, v.x << 16) * x0.x; acc += __builtin_bit_cast(f32, v.x & 0xffff0000u) * x0.y;
+    acc += __builtin_bit_cast(f32, v.y << 16) * x0.z; acc += __builtin_bit_cast(f32, v.y & 0xffff0000u) * x0.w;
+    acc += __builtin_bit_cast(f32, v.z << 16) * x1.x; acc += __builtin_bit_cast(f32, v.z & 0xffff0000u) * x1.y;
+    acc += __builtin_bit_cast(f32, v.w << 16) * x1.z; acc += __builtin_bit_cast(f32, v.w & 0xffff0000u) * x1.w;
+  }
+  acc = wave_sum(acc);
+  if (l == 0) y[n] = acc;
+}
