@@ -26,7 +26,11 @@ HD_DEV u32 bid()  { return __builtin_amdgcn_workgroup_id_x(); }
 HD_DEV u32 bidy() { return __builtin_amdgcn_workgroup_id_y(); }
 HD_DEV u32 bidz() { return __builtin_amdgcn_workgroup_id_z(); }
 HD_DEV u32 lane() { return __builtin_amdgcn_mbcnt_lo(~0u, 0u); }   // wave32
-HD_DEV void sync() { __builtin_amdgcn_s_barrier(); __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "workgroup"); }
+HD_DEV void sync() {   // == __syncthreads: release LDS/global writes, barrier, acquire
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+}
 
 template <typename T> HD_DEV T ld_nt(const T *p) { return __builtin_nontemporal_load(p); }
 template <typename T> HD_DEV void st_nt(T *p, T v) { __builtin_nontemporal_store(v, p); }

@@ -34,12 +34,15 @@ clean:
 
 # ---- engine: Qwen3.5-0.8B
 LLAMA ?= $(HOME)/dev/wt_master
-engine: $(B)/q35 $(B)/q35.hsaco $(B)/ref
+engine: $(B)/q35 $(B)/q35.hsaco $(B)/q35p.hsaco $(B)/ref
 
 $(B)/q35: engine/q35.c engine/q35.h $(B)/libhalo.a
 	$(CC) $(CFLAGS) -Iengine -I$(LLAMA)/include -I$(LLAMA)/ggml/include $< -L$(B) -lhalo -lm -L$(LLAMA)/build/bin -lllama -Wl,-rpath,$(LLAMA)/build/bin -o $@
 
 $(B)/q35.hsaco: engine/q35.hip engine/q35.h kernels/halo_dev.h | $(B)
+	$(GPUCC) $(GPUFLAGS) $< -o $@
+
+$(B)/q35p.hsaco: engine/q35p.hip engine/q35.h kernels/halo_dev.h | $(B)
 	$(GPUCC) $(GPUFLAGS) $< -o $@
 
 $(B)/ref: engine/ref.cpp | $(B)

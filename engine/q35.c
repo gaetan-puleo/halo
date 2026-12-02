@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <math.h>
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + t.tv_nsec * 1e-9; }
 #define DIE(...) do { fprintf(stderr, "q35: " __VA_ARGS__); fputc('\n', stderr); exit(1); } while (0)
@@ -154,6 +155,61 @@ static hd_kernel k_embed, k_gdn_in, k_attn_in, k_out_add, k_gate_up, k_down_add,
 static float *x, *gin, *ob, *hb, *ain, *qr, *logits; static uint64_t *part, *part2;
 static q35_step *st;
 
+// ---- batched prefill
+#define PT 512u
+static hd_kernel p_embed, p_norm, p_swiglu, p_gdn_in, p_attn_in, p_gate_up, p_out, p_down, p_test,
+                 p_conv, p_gprep, p_scan, p_gnorm, p_aprep, p_attn, p_gfused, p_test2, p_gpre, p_gscan3, p_gpre4, p_gscan4, p_gscan5;
+static uint32_t *ptoks; static float *Xb, *Yb, *Cb, *QKb, *EBb, *Ob, *Gb, *Qrb; static _Float16 *Ab, *Ab2;
+
+static uint64_t *pprof; static const char *pprof_name[1024]; static int pprof_n = -1;
+static const char *skip_list;
+static void disp(hd_kernel *k, uint32_t gx, uint32_t gy, uint32_t blk, const void *a, uint32_t n) {
+  if (skip_list) {   // timing experiments: Q35_SKIP=name1,name2
+    const char *p = strstr(skip_list, k->name); size_t kl = strlen(k->name);
+    if (p && (p == skip_list || p[-1] == ',') && (p[kl] == 0 || p[kl] == ',')) return;
+  }
+  hd_dispatch(q, k, a, n, gx, gy, 1, blk, 1, 1);
+  hd_barrier(q);
+  if (pprof_n >= 0) { pprof_name[pprof_n] = k->name; hd_timestamp(q, &pprof[++pprof_n]); }
+}
+
+static uint32_t bn1024 = 128;
+static void prefill_chunk(const uint32_t *tk, uint32_t T, uint32_t pos0) {
+  { struct { const void *qs, *sc, *tk; void *x; } a = { lm.qs, lm.sc, tk, Xb }; disp(&p_embed, T, 1, 256, &a, sizeof a); }
+  for (uint32_t l = 0; l < Q35_NL; l++) {
+    layer *y = &L[l];
+    { struct { void *x; const void *w; void *a; } a = { Xb, y->attn_norm, Ab }; disp(&p_norm, T, 1, 256, &a, sizeof a); }
+    if (q35_is_attn(l)) {
+      { struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab, y->in.qs, y->in.sc, Yb, T }; disp(&p_attn_in, (T + 127) / 128, (Q35_AIN + 63) / 64, 256, &a, 36); }
+      { struct { void *y, *qn, *kn, *qr, *kc, *vc; uint32_t pos0; } a = { Yb, y->q_norm, y->k_norm, Qrb, y->kc, y->vc, pos0 }; disp(&p_aprep, T, Q35_AQ + Q35_AKV, 256, &a, 52); }
+      { struct { void *qr, *y, *kc, *vc, *a; uint32_t pos0, t; } a = { Qrb, Yb, y->kc, y->vc, Ab, pos0, T }; disp(&p_attn, (T + 31) / 32, Q35_AQ, 256, &a, 48); }
+    } else {
+      { struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab, y->in.qs, y->in.sc, Yb, T }; disp(&p_gdn_in, (T + 127) / 128, (Q35_GIN + 63) / 64, 256, &a, 36);
+        if (getenv("Q35_EXP_DOUBLE")) disp(&p_test2, (T + 127) / 128, (Q35_GIN + 63) / 64, 256, &a, 36); }
+      { struct { void *cw, *cs, *y, *dt, *sa, *nw, *s, *a; uint32_t t; } a = { y->conv_w, y->conv_s, Yb, y->dt_bias, y->ssm_a, y->ssm_norm, y->S, Ab, T }; if (getenv("Q35_GDN4") || getenv("Q35_GDN5")) {
+          { struct { void *y, *cw, *cs, *dt, *sa, *p, *eg; } b = { Yb, y->conv_w, y->conv_s, y->dt_bias, y->ssm_a, Cb, EBb }; disp(&p_gpre4, T, Q35_GH, 128, &b, sizeof b); }
+          { struct { void *p, *eg, *s, *o, *y, *cs; uint32_t t; } b = { Cb, EBb, y->S, Ob, Yb, y->conv_s, T }; disp(getenv("Q35_GDN5") ? &p_gscan5 : &p_gscan4, Q35_GH, 4, 32, &b, 52); }
+          { struct { void *o, *y, *w, *a; } b = { Ob, Yb, y->ssm_norm, Ab }; disp(&p_gnorm, T, Q35_GH, 128, &b, sizeof b); }
+        } else if (!getenv("Q35_GDN3")) disp(&p_gfused, Q35_GH, 1, 256, &a, 68);   // default: fused (fastest measured)
+        else {
+          { struct { void *y, *cw, *cs, *dt, *sa, *p, *eg; } b = { Yb, y->conv_w, y->conv_s, y->dt_bias, y->ssm_a, Cb, EBb }; disp(&p_gpre, T, Q35_GH, 128, &b, sizeof b); }
+          { struct { void *p, *eg, *s, *o, *y, *cs; uint32_t t; } b = { Cb, EBb, y->S, Ob, Yb, y->conv_s, T }; disp(&p_gscan3, Q35_GH, 4, 32, &b, 52); }
+          { struct { void *o, *y, *w, *a; } b = { Ob, Yb, y->ssm_norm, Ab }; disp(&p_gnorm, T, Q35_GH, 128, &b, sizeof b); }
+        } }
+    }
+    { struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab, y->out.qs, y->out.sc, Xb, T }; disp(&p_out, (T + 63) / 64, Q35_D / 64, 256, &a, 36); }
+    { struct { void *x; const void *w; void *a; } a = { Xb, y->post_norm, Ab }; disp(&p_norm, T, 1, 256, &a, sizeof a); }
+    { struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab, y->gate_up.qs, y->gate_up.sc, Ab2, T }; disp(&p_gate_up, (T + 127) / 128, (2 * Q35_FF) / 64, 256, &a, 36); }
+    { struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab2, y->down.qs, y->down.sc, Xb, T }; disp(&p_down, (T + 63) / 64, Q35_D / 64, 256, &a, 36); }
+  }
+}
+
+// Run tokens tk[0..n) at positions pos0.. through the trunk (KV cache + recurrent state updated, no logits).
+static void prefill(const uint32_t *tk, uint32_t n, uint32_t pos0) {
+  memcpy(ptoks, tk, n * 4);
+  for (uint32_t off = 0; off < n; off += PT) prefill_chunk(ptoks + off, n - off < PT ? n - off : PT, pos0 + off);
+}
+
 #define NPART (Q35_V / 2)
 static uint32_t mv_blocks(uint32_t n, uint32_t r) { return (n / r + 7) / 8; }
 static uint64_t *prof_ts; static const char *prof_name[512]; static int prof_n = -1;
@@ -220,14 +276,17 @@ static int tokenize(const char *text, uint32_t *out, int cap) {
 
 // Feed tokens after the pending one (st->token at st->pos), then generate until end-of-turn. Streams text to stdout.
 static void turn(const uint32_t *toks, int n, int max_gen, int first) {
-  uint32_t p = st->pos;
-  if (first) { for (int i = 0; i < n; i++) st->prompt[i] = toks[i]; st->n_prompt = (uint32_t)n; st->token = toks[0]; }
-  else { st->prompt[p] = st->token; for (int i = 0; i < n; i++) st->prompt[p + 1 + i] = toks[i]; st->n_prompt = p + 1 + (uint32_t)n; }
-  if (st->n_prompt + (uint32_t)max_gen >= Q35_MAXCTX) { printf("[context full — /reset]\n"); return; }
-  st->n_done = 0;
-  __sync_synchronize();
+  static uint32_t P[Q35_MAXCTX + 1];
+  const uint32_t p = st->pos;
+  uint32_t np = 0;
+  if (!first) P[np++] = st->token;          // pending token (end of previous answer) not yet processed
+  for (int i = 0; i < n; i++) P[np++] = toks[i];
+  if (p + np + (uint32_t)max_gen >= Q35_MAXCTX) { printf("[context full — /reset]\n"); return; }
   double t0 = now();
-  for (uint32_t i = st->pos; i < st->n_prompt; i++) hd_graph_launch(q, g_step);   // prefill; last launch samples token 0
+  if (np > 1) prefill(P, np - 1, p);
+  st->token = P[np - 1]; st->pos = p + np - 1; st->n_prompt = 0; st->n_done = 0;
+  __sync_synchronize();
+  hd_graph_launch(q, g_step);                // last prompt token: decode path samples the first answer token
   hd_finish(q);
   double t1 = now();
   int ngen = 0;
@@ -242,8 +301,8 @@ static void turn(const uint32_t *toks, int n, int max_gen, int first) {
     hd_finish(q);
   }
   double t2 = now();
-  fprintf(stderr, "\n\033[2m[prompt %u tok %.0f tok/s | gen %d tok %.1f tok/s | ctx %u]\033[0m\n", st->n_prompt - p,
-          (st->n_prompt - p) / (t1 - t0), ngen, ngen > 1 ? (ngen - 1) / (t2 - t1) : 0.0, st->pos);
+  fprintf(stderr, "\n\033[2m[prompt %u tok %.0f tok/s | gen %d tok %.1f tok/s | ctx %u]\033[0m\n", np,
+          np / (t1 - t0), ngen, ngen > 1 ? (ngen - 1) / (t2 - t1) : 0.0, st->pos);
 }
 
 static void chat(int argc, char **argv) {
@@ -299,6 +358,15 @@ int main(int argc, char **argv) {
   load_model(&g);
   x = dalloc(Q35_D * 4); gin = dalloc(Q35_GIN * 4); ob = dalloc(2048 * 4); hb = dalloc(2 * Q35_FF * 4);
   ain = dalloc(Q35_AIN * 4); qr = dalloc(Q35_AQ * Q35_AHD * 4); logits = dalloc((size_t)Q35_V * 4); part = dalloc(NPART * 8); part2 = dalloc(256 * 8);
+  hd_buf pbuf; if (hd_alloc(dev, (size_t)150 << 20, HD_MEM_CACHED, &pbuf)) DIE("prefill alloc");
+  {
+    uint8_t *pp = pbuf.ptr;
+#define PA(var, bytes) do { var = (void *)pp; pp += (((size_t)(bytes)) + 4095) & ~(size_t)4095; } while (0)
+    PA(ptoks, Q35_MAXCTX * 4); PA(Xb, PT * Q35_D * 4); PA(Yb, PT * Q35_GIN * 4); PA(Cb, PT * Q35_GH * 384 * 4);
+    PA(QKb, PT * Q35_GH * 256 * 4); PA(EBb, PT * Q35_GH * 4 * 4); PA(Ob, PT * Q35_GZ * 4); PA(Gb, PT * 2 * Q35_FF * 4);
+    PA(Qrb, PT * Q35_AQ * Q35_AHD * 4); PA(Ab, PT * Q35_FF * 2); PA(Ab2, PT * Q35_FF * 2);
+    if ((size_t)(pp - (uint8_t *)pbuf.ptr) > pbuf.size) DIE("prefill buffers too small");
+  }
   hd_buf stb; if (hd_alloc(dev, sizeof(q35_step), HD_MEM_UNCACHED, &stb)) DIE("step alloc");
   st = stb.ptr;
 
@@ -309,6 +377,21 @@ int main(int argc, char **argv) {
     { &k_prep, "attn_prep" }, { &k_attn, "attn_decode" }, { &k_rmax, "reduce_max" }, { &k_sample, "sample" },
     { &k_fin, "finalize" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(c, ks[i].n, ks[i].k)) DIE("kernel %s", ks[i].n);
+  {
+    char pp[4096]; snprintf(pp, sizeof pp, "%s", argv[2]);
+    char *dot = strstr(pp, "q35.hsaco"); if (!dot) DIE("kernel path must end with q35.hsaco");
+    strcpy(dot, "q35p.hsaco");
+    hd_code *cp = hd_load(dev, pp);
+    struct { hd_kernel *k; const char *n; } kp[] = {
+      { &p_embed, "embed_b" }, { &p_norm, "norm_f16" }, { &p_swiglu, "swiglu_f16" }, { &p_gdn_in, "p_gdn_in" },
+      { &p_attn_in, "p_attn_in" }, { &p_gate_up, "p_gate_up" }, { &p_out, "p_out" }, { &p_down, "p_down" }, { &p_test, "g_test" },
+      { &p_conv, "conv_b" }, { &p_gprep, "gdn_prep_b" }, { &p_scan, "gdn_scan_b" }, { &p_gnorm, "gnorm_b" },
+      { &p_aprep, "attn_prep_b" }, { &p_attn, "attn_b" }, { &p_gfused, "gdn_fused_b" }, { &p_gpre, "gdn_pre_b" }, { &p_gscan3, "gdn_scan3_b" }, { &p_gpre4, "gdn_pre4_b" }, { &p_gscan4, "gdn_scan4_b" }, { &p_gscan5, "gdn_scan5_b" } };
+    for (size_t i = 0; i < sizeof kp / sizeof *kp; i++) if (hd_kernel_get(cp, kp[i].n, kp[i].k)) DIE("kernel %s", kp[i].n);
+    hd_kernel_get(cp, "p_gdn_in_none", &p_test2);
+    if (getenv("Q35_EXP_NOSTORE")) hd_kernel_get(cp, "p_gdn_in_none", &p_gdn_in);   // timing experiment only
+
+  }
   hd_graph *step = record_step();
   g_step = step;
   if (chat_mode) {
@@ -323,15 +406,89 @@ int main(int argc, char **argv) {
   }
   fprintf(stderr, "load: %.0f ms (weights %.0f MiB)\n", (now() - t0) * 1e3, arena_off / 1048576.0);
 
-  for (int run = 0; run < 2; run++) {   // run 0 = warmup
+  if (getenv("Q35_GEMMTEST")) {   // WMMA GEMM vs CPU on layer-0 gdn_in weights
+    const uint32_t M = 100; layer *y = &L[0];
+    for (uint32_t i = 0; i < M * Q35_D; i++) Ab[i] = (_Float16)((float)((i * 2654435761u) >> 20 & 1023) / 512.0f - 1.0f);
+    struct { void *a, *qs, *sc, *y; uint32_t m; } a = { Ab, y->in.qs, y->in.sc, Yb, M };
+    hd_dispatch(q, &p_test, &a, 36, (M + 63) / 64, (Q35_GIN + 127) / 128, 1, 256, 1, 1); hd_finish(q);
+    double maxerr = 0, maxref = 0; int bad = 0, badm[2] = {0, 0}, badw[8] = {0}, badrow16[16] = {0};
+    for (uint32_t m = 0; m < M; m++) for (uint32_t n = 0; n < Q35_GIN; n += 3) {
+      double r = 0;
+      for (uint32_t k = 0; k < Q35_D; k++) r += (double)Ab[m * Q35_D + k] * (double)y->in.qs[(size_t)n * Q35_D + k] * (double)y->in.sc[(size_t)n * 32 + k / 32];
+      double e = fabs(r - Yb[(size_t)m * Q35_GIN + n]); if (fabs(r) > maxref) maxref = fabs(r); if (e > maxerr) maxerr = e;
+      if (e > 0.01) { bad++; badm[m / 64]++; badw[(m % 64) / 32 * 4 + (n % 128) / 32]++; badrow16[m % 16]++; }
+    }
+    printf("  bad %d / %u  by m-tile %d %d | by wave", bad, M * Q35_GIN / 3, badm[0], badm[1]);
+    for (int i = 0; i < 8; i++) printf(" %d", badw[i]);
+    printf(" | by row%%16"); for (int i = 0; i < 16; i++) printf(" %d", badrow16[i]); printf("\n");
+    printf("gemm test: max abs err %.5f (max |ref| %.3f) -> %s\n", maxerr, maxref, maxerr < 1e-2 * (maxref > 1 ? maxref : 1) ? "OK" : "FAIL");
+  }
+  skip_list = getenv("Q35_SKIP");
+  if (getenv("Q35_PPROF")) {     // per-kernel profile of one prefill chunk
+    const uint32_t N = (uint32_t)atoi(getenv("Q35_PPROF"));
+    static uint32_t tk[Q35_MAXCTX]; for (uint32_t i = 0; i < N; i++) tk[i] = 1000 + (i * 7919) % 50000;
+    hd_buf pb; hd_alloc(dev, 16384, HD_MEM_UNCACHED, &pb); pprof = pb.ptr;
+    reset_state(); prefill(tk, N, 0); hd_finish(q);
+    reset_state(); pprof_n = 0; hd_timestamp(q, &pprof[0]); prefill(tk, N, 0); hd_finish(q);
+    double tot[32] = {0}; int cnt[32] = {0}; const char *names[32]; int nn = 0; double all = 0;
+    for (int i = 0; i < pprof_n; i++) {
+      int e = 0; while (e < nn && strcmp(names[e], pprof_name[i])) e++;
+      if (e == nn) names[nn++] = pprof_name[i];
+      double us = (double)(pprof[i + 1] - pprof[i]) / hd_gpu_ticks_per_us(); tot[e] += us; cnt[e]++; all += us;
+    }
+    for (int e = 0; e < nn; e++) printf("  %-12s x%-4d %8.1f us %5.1f%%  (%.1f us each)\n", names[e], cnt[e], tot[e], 100 * tot[e] / all, tot[e] / cnt[e]);
+    printf("  total %.1f us for %u tokens -> %.0f tok/s\n", all, N, N / (all * 1e-6));
+    pprof_n = -1;
+  }
+  if (getenv("Q35_GBENCH")) {    // GEMM shapes in isolation (M = 512), weights rotated over layers
+    hd_buf pb; hd_alloc(dev, 4096, HD_MEM_UNCACHED, &pb); uint64_t *ts = pb.ptr;
+    hd_code *cp2 = hd_load(dev, "build/q35p.hsaco");
+    const uint32_t cfg[4][2] = { { 64, 64 }, { 64, 128 }, { 128, 64 }, { 128, 128 } };
+    if (getenv("Q35_GBENCH_RAND")) { uint32_t r = 12345; for (size_t i = 0; i < (size_t)PT * Q35_FF; i++) { r = r * 1664525u + 1013904223u; Ab[i] = (_Float16)(((float)(r >> 9) / 8388608.0f - 1.0f) * 3.0f); } }
+    for (int shp = 0; shp < 3; shp++) for (int ci = 0; ci < 4; ci++) {
+      const uint32_t K = shp == 1 ? 3584 : 1024, bm = cfg[ci][0], bn = cfg[ci][1], M = 512;
+      char kn[64]; snprintf(kn, sizeof kn, "g2_%u_%u_%u", K, bm, bn);
+      hd_kernel kk; if (hd_kernel_get(cp2, kn, &kk)) { printf("  %s missing\n", kn); continue; }
+      double best = 1e30, fl = 0;
+      for (int rep = 0; rep < 3; rep++) {
+        fl = 0; hd_timestamp(q, &ts[0]);
+        for (uint32_t l = 0; l < Q35_NL; l++) {
+          qmat *m = shp == 1 ? &L[l].down : shp == 2 ? &L[l].in : &L[l].gate_up;
+          if (shp == 2 && q35_is_attn(l)) continue;
+          struct { void *a, *qs, *sc, *y; uint32_t m, n; } a = { Ab, m->qs, m->sc, Yb, M, m->n };
+          hd_dispatch(q, &kk, &a, 40, M / bm, (m->n + bn - 1) / bn, 1, 256, 1, 1); hd_barrier(q);
+          fl += 2.0 * M * m->n * m->k;
+        }
+        hd_timestamp(q, &ts[1]); hd_finish(q);
+        double us = (ts[1] - ts[0]) / hd_gpu_ticks_per_us(); if (us < best) best = us;
+      }
+      printf("  %-16s %s: %7.1f us/call  %5.1f TFLOP/s\n", kn, shp == 1 ? "down 1024x3584" : shp == 2 ? "gdn_in 8224x1024" : "gate_up 7168x1024", best / (shp == 2 ? 18 : 24), fl / (best * 1e-6) / 1e12);
+    }
+  }
+  if (getenv("Q35_PP")) {        // prefill throughput: N tokens through the trunk
+    const uint32_t N = (uint32_t)atoi(getenv("Q35_PP"));
+    static uint32_t tk[Q35_MAXCTX]; for (uint32_t i = 0; i < N; i++) tk[i] = 1000 + (i * 7919) % 50000;
+    for (int r = 0; r < 3; r++) {
+      reset_state(); double t1 = now(); prefill(tk, N, 0); hd_finish(q); double t2 = now();
+      printf("prefill %u tok: %.2f ms -> %.0f tok/s\n", N, (t2 - t1) * 1e3, N / (t2 - t1));
+    }
+  }
+  const int old_path = getenv("Q35_NOPREFILL") != NULL;
+  for (int run = 0; run < 2 && n_prompt; run++) {   // run 0 = warmup
     reset_state();
     memset(st, 0, sizeof *st);
-    for (uint32_t i = 0; i < n_prompt; i++) st->prompt[i] = (uint32_t)atoi(argv[4 + i]);
-    st->n_prompt = n_prompt; st->token = st->prompt[0];
+    static uint32_t P[Q35_MAXCTX];
+    for (uint32_t i = 0; i < n_prompt; i++) P[i] = st->prompt[i] = (uint32_t)atoi(argv[4 + i]);
     __sync_synchronize();
-
     double t1 = now();
-    for (uint32_t i = 0; i < n_prompt; i++) hd_graph_launch(q, step);    // last one emits out[0]
+    if (old_path) {
+      st->n_prompt = n_prompt; st->token = P[0];
+      for (uint32_t i = 0; i < n_prompt; i++) hd_graph_launch(q, step);    // last one emits out[0]
+    } else {
+      if (n_prompt > 1) prefill(P, n_prompt - 1, 0);
+      st->token = P[n_prompt - 1]; st->pos = n_prompt - 1; st->n_prompt = 0;
+      hd_graph_launch(q, step);
+    }
     hd_finish(q);
     double t2 = now();
     for (uint32_t i = 1; i < n_gen; i++) hd_graph_launch(q, step);
