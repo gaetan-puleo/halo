@@ -9,6 +9,7 @@
 #define HD_SHARED       __attribute__((shared))
 #define HD_RESTRICT     __restrict__
 
+typedef signed char        i8;
 typedef unsigned char      u8;
 typedef unsigned short     u16;
 typedef unsigned int       u32;

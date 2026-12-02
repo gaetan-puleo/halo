@@ -34,3 +34,22 @@ HD_KERNEL HD_BLOCK(256) void k_write(u32x4 *HD_RESTRICT dst, u64 n16, u64 nthrea
   u32x4 val = {v, v, v, v};
   for (u64 i = (u64)bid() * 256 + tid(); i < n16; i += nthreads) st_nt(dst + i, val);
 }
+
+// Read BW variants for tuning: plain (cached) loads, U vectors per thread per iteration.
+template <int U, bool NT>
+__attribute__((device)) static inline void read_impl(const u32x4 *HD_RESTRICT src, u64 n16, u64 s, u32 *out) {
+  u64 i = (u64)bid() * 256 + tid();
+  u32x4 acc[U];
+  for (int u = 0; u < U; u++) acc[u] = (u32x4){0, 0, 0, 0};
+  for (; i + (U - 1) * s < n16; i += U * s)
+    for (int u = 0; u < U; u++) acc[u] ^= NT ? ld_nt(src + i + u * s) : src[i + u * s];
+  for (; i < n16; i += s) acc[0] ^= src[i];
+  for (int u = 1; u < U; u++) acc[0] ^= acc[u];
+  u32 x = acc[0].x ^ acc[0].y ^ acc[0].z ^ acc[0].w;
+  for (int o = 16; o; o >>= 1) x ^= __builtin_amdgcn_ds_bpermute((int)((lane() ^ o) << 2), (int)x);
+  if (lane() == 0) __hip_atomic_fetch_xor(out, x, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+HD_KERNEL HD_BLOCK(256) void k_read4c(const u32x4 *s, u64 n, u64 t, u32 *o) { read_impl<4, false>(s, n, t, o); }
+HD_KERNEL HD_BLOCK(256) void k_read8n(const u32x4 *s, u64 n, u64 t, u32 *o) { read_impl<8, true>(s, n, t, o); }
+HD_KERNEL HD_BLOCK(256) void k_read8c(const u32x4 *s, u64 n, u64 t, u32 *o) { read_impl<8, false>(s, n, t, o); }
+HD_KERNEL HD_BLOCK(256) void k_read16n(const u32x4 *s, u64 n, u64 t, u32 *o) { read_impl<16, true>(s, n, t, o); }

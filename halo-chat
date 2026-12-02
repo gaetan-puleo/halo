@@ -1,0 +1,5 @@
+#!/bin/sh
+# halo chat — Qwen3.5-0.8B Q8_0 on Strix Halo
+D=$(dirname "$(readlink -f "$0")")
+M=${HALO_MODEL:-$HOME/models/qwen35-0.8b-mtp/Qwen3.5-0.8B-Q8_0.gguf}
+exec env HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES=-1 "$D/build/q35" "$M" "$D/build/q35.hsaco" chat "$@"
