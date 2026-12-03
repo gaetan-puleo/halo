@@ -1029,6 +1029,7 @@ HD_DEV void moe_mm(const moemm_args &a) {
   const u32 t = tid(), w = t / 32, l = lane(), wm = w / WN, wn = w % WN;
   const u32 n0 = bn * BN;
   const u32 ne = a.off[e + 1] - a.off[e];   // off has NE+1 entries
+  const u32 nval = ne - m0 < BM ? ne - m0 : BM;   // valid rows of the tile
   if (t < BM) rows[t] = m0 + t < ne ? a.lst[a.off[e] + m0 + t] : 0xffffffffu;
   sync();
   v8f acc[MI][2];
@@ -1133,6 +1134,9 @@ HD_DEV void moe_mm(const moemm_args &a) {
       if (!(EXP & 8) && k0 + BK < a.K) load(k0 + BK);
     }
     const u32 mrow = wm * (MI * 16);
+    // a wave whose rows are all padding (past the expert's last assignment) only keeps the barriers: no fragment
+    // loads, no WMMA (its outputs are never stored). The padding of a 64-row tile costs at most 31 rows instead of 63.
+    if (mrow >= nval) { } else
     if constexpr (EXP & 2) { } else if constexpr (EXP & 1) {
       for (u32 kk = 0; kk < BK; kk += 16) {
         i32x8 fa[MI], fb[2];
