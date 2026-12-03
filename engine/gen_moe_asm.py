@@ -54,10 +54,11 @@ def sload_vec(dst_s, base, idx_s, tmpv):
     e("\ts_waitcnt vmcnt(0)")
     e(f"\tv_readfirstlane_b32 {dst_s}, v{tmpv}")
 
+FAST = 0   # fast-mode kernels (k_moe_*_fs): activations arrive as f16(q8 x block scale), the WMMAs accumulate straight into acc
 def prefetch_a(sa, sx):
     for c in range(4):
         e(f"\tglobal_load_b128 {vr(RA + c * 4, 4)}, v{VGA}, s[{sa}:{sa + 1}] offset:{c * 16}")
-    e(f"\tglobal_load_b32 v{RX}, v{VXD}, s[{sx}:{sx + 1}]")
+    if not FAST: e(f"\tglobal_load_b32 v{RX}, v{VXD}, s[{sx}:{sx + 1}]")
 
 def prefetch_b(st, sb):
     rq, rs = (RQ, RS) if st == 0 else (RQ2, RS2)
@@ -153,7 +154,9 @@ def mma(st, p, first):
     for q in range(2):
         for j in range(2):
             c = ZERO if first else part(q, j)
-            e(f"\tv_wmma_f32_16x16x16_f16 {vr(part(q, j), 8)}, {vr(FRA + st * 16 + q * 8, 8)}, {vr(FRB + st * 16 + j * 8, 8)}, {vr(c, 8)}")
+            d = part(q, j)
+            if FAST: c = d = acc(2 * p + q, j)
+            e(f"\tv_wmma_f32_16x16x16_f16 {vr(d, 8)}, {vr(FRA + st * 16 + q * 8, 8)}, {vr(FRB + st * 16 + j * 8, 8)}, {vr(c, 8)}")
 
 def block(st):
     e("\ts_waitcnt vmcnt(2)")             # everything but the other weight set (just issued, two blocks ahead) has arrived
@@ -163,7 +166,7 @@ def block(st):
         e(f"\tds_store_b128 v{VS}, {vr(RA + c * 4, 4)} offset:{c * 16}")
     for c in range(4):
         e(f"\tds_store_b128 v{VS}, {vr(BP + c * 4, 4)} offset:{BOFF + c * 16}")
-    e(f"\tds_store_b32 v{VXS}, v{RX}")
+    if not FAST: e(f"\tds_store_b32 v{VXS}, v{RX}")
     e("\ts_waitcnt lgkmcnt(0)")
     # prefetch the next block (block 0 again past the end: valid memory, never used)
     # activations of the next block, weights two blocks ahead into the set just consumed
@@ -190,6 +193,13 @@ def block(st):
         for p in range(2):
             mma(0, p, True)                               # pair p, step 0
             if p == 0: load_a(0, 1, kk)                   # next pair's step 0 into set 0 (its WMMAs are issued)
+            if FAST:
+                e("\ts_waitcnt lgkmcnt(%d)" % (4 if p == 0 else 0))
+                mma(1, p, False)
+                if p == 0:
+                    load_a(1, 1, kk + 16)
+                    e("\ts_waitcnt lgkmcnt(4)")
+                continue
             load_xs(0, h, 2 * p); load_xs(1, h, 2 * p + 1)
             e("\ts_waitcnt lgkmcnt(%d)" % (8 if p == 0 else 4))   # A(p, step 1) arrived
             mma(1, p, False)                              # pair p, step 1
@@ -200,8 +210,10 @@ def block(st):
                     for v in range(8):
                         if "nofmac" not in EXP: e(f"\tv_fmac_f32 v{acc(2 * p + q, j) + v}, v{part(q, j) + v}, v{XS + q * 8 + v}")
 
-def kernel(GU):
-  name = "k_moe_gu_as" if GU else "k_moe_dn_as"
+def kernel(GU, fast=0):
+  global FAST
+  FAST = fast
+  name = ("k_moe_gu_" if GU else "k_moe_dn_") + ("fs" if fast else "as")
   KA = 96 if GU else 80
   if 1:
     e("\t.text")
@@ -440,6 +452,7 @@ def kernel(GU):
                 e(f"\tv_add_nc_u32 {W_}, {W_}, v{VFA}")
                 e(f"\tglobal_store_b8 {W_}, {X}, s[18:19]")
                 e(f"\tv_cvt_f32_i32_e32 v{PART}, {X}")        # (16-bit results need a register below v128)
+                if FAST: e(f"\tv_mul_f32_e32 v{PART}, v{PART}, {G}")   # q x d: the scaled activation
                 e(f"\tv_cvt_f16_f32_e32 v{PART}, v{PART}")
                 e(f"\tv_lshlrev_b32 {W_}, 1, {W_}")
                 e(f"\tglobal_store_b16 {W_}, v{PART}, s[54:55]")
@@ -510,9 +523,12 @@ def meta(name, ka, sizes):
 
 kernel(0)
 kernel(1)
+kernel(0, 1)
+kernel(1, 1)
 # the scale bytes: the placeholder load uses the scale offset register (VRR after the prologue)
 text = "\n".join(out) + "\n"
-META = meta("k_moe_dn_as", 80, [8] * 8 + [4, 4, 8]) + meta("k_moe_gu_as", 96, [8] * 10 + [4, 4, 8])
+META = (meta("k_moe_dn_as", 80, [8] * 8 + [4, 4, 8]) + meta("k_moe_gu_as", 96, [8] * 10 + [4, 4, 8]) +
+        meta("k_moe_dn_fs", 80, [8] * 8 + [4, 4, 8]) + meta("k_moe_gu_fs", 96, [8] * 10 + [4, 4, 8]))
 if __name__ == "__main__":
     open(sys.argv[1], "w").write(text)
     open(sys.argv[2], "w").write(META)

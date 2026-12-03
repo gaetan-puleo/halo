@@ -308,7 +308,7 @@ static void add(const float *x, const float *y, float *o, uint32_t n) {
 // Fast mode (INK_FAST=1): results need not be bit-identical to the exact engine. Kernels may reorder sums, change the
 // rounding of intermediates or run on another device (NPU). Accepted when ./ink-fast passes: same tokens as the
 // references, same top-1 and close logits on the long prompts. The default (exact) mode never takes these paths.
-static int ink_fast;
+static int ink_fast, fast_as; static hd_kernel k_q2hs;
 static int dump_on;
 static void dsum(const char *name, uint32_t il, const float *p, uint32_t n) {
   if (!dump_on) return;
@@ -762,7 +762,7 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
     } else {
       { struct { const float *x; int8_t *q; float *d; uint32_t n; } a = { P_mn, P_xq, P_xd, T * INK_D }; D(&k_q8, T * INK_D / 256, 1, 256, &a, sizeof a); }
       static int das = -1; static uint32_t *P_tlB, *P_ntlB, *P_tl16B, *P_ntl16B, *P_tl128, *P_ntl128; static uint16_t *P_xh2, *P_xh;
-      if (das < 0) { das = getenv("INK_MOE_AS") != NULL;
+      if (das < 0) { das = getenv("INK_MOE_AS") != NULL || fast_as;
         if (das) { P_tlB = dalloc((PT * INK_TOPK / 64 + INK_NE) * 4); P_ntlB = dalloc(64); P_tl16B = dalloc((5 * INK_NE) * 4); P_ntl16B = dalloc(64);
                    P_tl128 = dalloc((PT * INK_TOPK / 128 + 1) * 4); P_ntl128 = dalloc(64); P_xh2 = dalloc((size_t)PT * INK_TOPK * INK_FF * 2 + 64); P_xh = dalloc((size_t)PT * INK_D * 2 + 64); } }
       if (getenv("INK_GU_OLD")) {
@@ -772,7 +772,8 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
       } else if (das && na >= 128) {   // full 128-row tiles in assembly (k_moe_gu_as / k_moe_dn_as), the rest as before, on a second tiling
         { struct { const uint32_t *c; uint32_t *tl, *ntl, *tl16, *ntl16; uint32_t thr; uint32_t *tl128, *ntl128; } a = { P_cnt, P_tlB, P_ntlB, P_tl16B, P_ntl16B, (uint32_t)thr, P_tl128, P_ntl128 };
           GB(); D(&k_moe_tiles, 1, 1, 128, &a, sizeof a);
-          struct { const int8_t *q; uint16_t *h; uint32_t n; } c = { P_xq, P_xh, T * INK_D }; D(&k_q2h, T * INK_D / 256, 1, 256, &c, sizeof c); GE(); }
+          struct { const int8_t *q; uint16_t *h; uint32_t n; const float *d; } c = { P_xq, P_xh, T * INK_D, P_xd };
+          if (fast_as) D(&k_q2hs, T * INK_D / 256, 1, 256, &c, sizeof c); else D(&k_q2h, T * INK_D / 256, 1, 256, &c, 20); GE(); }
         mma a_ = { y->gu, y->gu_s, P_off, P_lst, P_tlB, P_ntlB, P_xq, P_xd, NULL, 2 * INK_FF, INK_D, 1, P_xq2, P_xd2, (uint32_t)sw };
         struct { const void *w; const float *s; const uint32_t *off, *lst, *tl; const uint16_t *xh; const float *xd; int8_t *oq; float *od; uint16_t *oh; uint32_t k, pad; const uint32_t *ntl; } b =
           { y->gu, y->gu_s, P_off, P_lst, P_tl128, P_xh, P_xd, P_xq2, P_xd2, P_xh2, INK_D, 0, P_ntl128 };
@@ -1178,7 +1179,9 @@ int main(int argc, char **argv) {
     char *sl = strrchr(ap, '/'); snprintf(sl ? sl + 1 : ap, sizeof ap - (size_t)(sl ? sl + 1 - ap : 0), "ink_asm.hsaco");
     hd_code *ac = hd_load(dev, ap);
     if (hd_kernel_get(ac, "k_gemm_as", &k_gemm_as)) DIE("kernel k_gemm_as missing in %s", ap);
-    if (hd_kernel_get(ac, "k_moe_dn_as", &k_moe_dn_as) || hd_kernel_get(ac, "k_moe_gu_as", &k_moe_gu_as)) DIE("kernel k_moe_*_as missing in %s", ap);
+    fast_as = getenv("INK_FAST") && !getenv("INK_FAST_BF");   // fast mode: block scale folded into f16 activations, 128-row tiles
+    if (hd_kernel_get(ac, fast_as ? "k_moe_dn_fs" : "k_moe_dn_as", &k_moe_dn_as) || hd_kernel_get(ac, fast_as ? "k_moe_gu_fs" : "k_moe_gu_as", &k_moe_gu_as)) DIE("kernel k_moe_*_as missing in %s", ap);
+    if (fast_as && hd_kernel_get(code, "k_q2hs", &k_q2hs)) DIE("k_q2hs");
   }
   if (!getenv("INK_HEAD_FULL")) {   // int8 screening copy of the lm_head
     struct { const void *w; uint8_t *h, *l; float *sc, *bd1, *bd2; float ql; } a = { lm_head, head_h, head_l, head_sc, head_bd1, head_bd, 127.0f };

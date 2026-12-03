@@ -35,6 +35,24 @@ a request's output never depends on the other requests.
 Without the IOMMU the same build decodes at 44.4 tok/s. Method and tools: `docs/METHOD.md`; machine: `docs/STRIX.md`;
 NPU: `docs/NPU.md`. Opt-in: `INK_MOE_AS=1` (expert GEMMs in assembly, bit-identical, no gain yet).
 
+## Fast mode (`INK_FAST=1`, any binary: `ink`, `ink-serve`, `ink-chat`)
+
+Opt-in. Results are close to the exact engine, not identical: tokens may diverge from llama.cpp, and a session's
+output can depend on what else is in its batch. Acceptance: `./ink-fast` (top-1 of the exact engine kept on the 2241-
+and 11010-token prompts, KL <= 0.02; token divergence on the references is reported). The default mode is unchanged.
+
+What it does today: in the 128-row expert tiles the per-32 block scale is folded into f16 activations
+(`k_q2hs`, `k_moe_gu_fs`, `k_moe_dn_fs` from `engine/gen_moe_asm.py`), so the WMMAs accumulate directly.
+
+| tok/s (IOMMU on) | exact | fast |
+|---|---|---|
+| prefill 512 / 2048 | 1531 / 1732 | 1566 / 1825 |
+| prompt 2241 / 11010 tokens | 1533 / 1487 | 1583 / 1545 |
+| 64 sessions, prefill | 1805 | 1884 |
+
+Measured deviation: KL 0.007 on the 2241-token prompt (margin of its top-1: 0.06), logits moved by up to 4.7 on the
+11k prompt (top-1 margin 25). `INK_FAST_BF=1|2` are simulations of lower-precision operands, not optimisations.
+
 ## Results (strix-002, GPU at 2.56 GHz; llama.cpp ROCm b-v1.1.0 on the same GGUF in brackets)
 
 | | halo | llama.cpp |

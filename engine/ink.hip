@@ -1246,6 +1246,12 @@ HD_KERNEL HD_BLOCK(256) void k_q2h(const i8 *q, f16 *h, u32 n) {
   if (i < n) h[i] = (f16)(f32)q[i];
 }
 
+// fast mode: q8 x block scale as f16 (rounded), for k_moe_gu_fs
+HD_KERNEL HD_BLOCK(256) void k_q2hs(const i8 *q, f16 *h, u32 n, const f32 *d) {
+  const u32 i = bid() * 256 + tid();
+  if (i < n) h[i] = (f16)((f32)q[i] * d[i / 32]);
+}
+
 // ======================================================================== flash attention (prefill), WMMA f16
 // grid (ceil(T/16), 8 kv groups), 96 threads = 3 waves = the 3 query heads of the group, 16 queries each.
 // score = scale*q.k + table[q][h][min(dist, EXT)] (table holds -sink), causal, SWA window; the zero sink logit is the
