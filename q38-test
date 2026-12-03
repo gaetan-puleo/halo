@@ -1,22 +1,28 @@
 #!/bin/sh
-# q38 regression against the llama.cpp references: first differing token and the margins there
+# q38 regression against the llama.cpp references (one q38 process for all of them): first differing token, margins there
 cd ~/dev/halo
 M=$(ls ~/models/qwen3.8-flash-next-UD-Q4_K_XL/*00001-of*.gguf)
+J=/tmp/q38_jobs.txt; : > $J
 for r in ${REFS-qref1 qref2 qref5 qref3}; do
   P=$(grep ^prompt: /tmp/$r.txt | cut -d: -f2); N=$(grep ^tokens: /tmp/$r.txt | wc -w); N=$((N - 1))
-  Q38_MARGINS=1 flock ~/gpu.lock timeout 900 ./build/q38 $M build/q38.hsaco $N $P > /tmp/q38_$r.out 2>/tmp/q38_$r.err
-  python3 - $r <<'PY'
-import sys
-r=sys.argv[1]
-ref=open("/tmp/%s.txt"%r).read().split("tokens:")[1].split("\n")[0].split()
-got=open("/tmp/q38_%s.out"%r).read().split("tokens:")[1].split()
-i=next((k for k in range(min(len(ref),len(got))) if ref[k]!=got[k]), None)
-err=open("/tmp/q38_%s.err"%r).read()
-perf=[l for l in err.splitlines() if l.startswith("prompt")]
-if i is None: print(r, "SAME (%d tokens)" % len(got), perf[-1] if perf else err[-300:])
-else:
-  ms=[l for l in err.splitlines() if l.startswith("step %d:"%i)]
-  rl=[l for l in open("/tmp/%s.txt"%r).read().splitlines() if l.startswith("step %d:"%i)]
-  print(r, "first diff at %d of %d | halo %s | llama %s" % (i, len(ref), ms[0][8:] if ms else "?", rl[0][8:] if rl else "?"), perf[-1] if perf else err[-300:])
-PY
+  echo "$r $N $P" >> $J
 done
+Q38_JOBS=$J flock ~/gpu.lock timeout 1800 ./build/q38 $M build/q38.hsaco 1 1 > /tmp/q38_jobs.out 2> /tmp/q38_jobs.err
+python3 - ${REFS-qref1 qref2 qref5 qref3} <<'PY'
+import sys
+out = open("/tmp/q38_jobs.out").read().splitlines()
+err = open("/tmp/q38_jobs.err").read().splitlines()
+for r in sys.argv[1:]:
+    ref = open("/tmp/%s.txt" % r).read().split("tokens:")[1].split("\n")[0].split()
+    tl = [l for l in out if l.startswith(r + " tokens:")]
+    pl = [l for l in out if l.startswith(r + " perf:")]
+    if not tl: print(r, "NO OUTPUT", "\n".join(err[-3:])); continue
+    got = tl[0].split("tokens:")[1].split()
+    i = next((k for k in range(min(len(ref), len(got))) if ref[k] != got[k]), None)
+    perf = pl[0][len(r) + 7:] if pl else ""
+    if i is None: print(r, "SAME (%d tokens)" % len(got), perf)
+    else:
+        ms = [l for l in err if l.startswith("%s step %d:" % (r, i))]
+        rl = [l for l in open("/tmp/%s.txt" % r).read().splitlines() if l.startswith("step %d:" % i)]
+        print(r, "first diff at %d of %d | halo %s | llama %s" % (i, len(ref), ms[0].split(":", 1)[1] if ms else "?", rl[0][8:] if rl else "?"), perf)
+PY

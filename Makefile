@@ -76,3 +76,12 @@ $(B)/ink_asm.hsaco: engine/gen_gemm_asm.py | $(B)
 
 $(B)/ink.hsaco: engine/ink.hip engine/ink.h kernels/halo_dev.h | $(B)
 	$(GPUCC) $(GPUFLAGS) $< -o $@
+
+$(B)/wbench: tools/wbench.c $(B)/libhalo.a
+	$(CC) $(CFLAGS) $< -L$(B) -lhalo -lm -o $@
+
+$(B)/wbench2: tools/wbench2.c $(B)/libhalo.a
+	$(CC) $(CFLAGS) $< -L$(B) -lhalo -lm -o $@
+
+$(B)/wbench3: tools/wbench3.c $(B)/libhalo.a
+	$(CC) $(CFLAGS) $< -L$(B) -lhalo -lm -o $@
