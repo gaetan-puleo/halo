@@ -135,8 +135,8 @@ int hd_alloc(hd_dev *d, size_t size, int kind, hd_buf *out) {
   // every buffer gets its own 2 MiB-aligned VA region (no two GPU mappings share a 2 MiB page-table fragment)
   void *va = reserve_va(size, size >= HUGE ? HUGE : PAGE);
   if (!va) return -ENOMEM;
-  uint32_t flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE |
-                   KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE | KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC;
+  uint32_t flags = (kind == HD_MEM_VRAM ? KFD_IOC_ALLOC_MEM_FLAGS_VRAM : KFD_IOC_ALLOC_MEM_FLAGS_GTT) | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE |
+                   KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE | KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC;
   if (kind == HD_MEM_UNCACHED) flags |= KFD_IOC_ALLOC_MEM_FLAGS_COHERENT | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED;
   struct kfd_ioctl_alloc_memory_of_gpu_args a = { .va_addr = (uint64_t)(uintptr_t)va, .size = size, .gpu_id = d->gpu_id, .flags = flags };
   if (kio(d->kfd, AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, &a)) { int e = -errno; munmap(va, size); return e; }

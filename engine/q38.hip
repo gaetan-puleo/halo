@@ -512,7 +512,7 @@ struct gq_args {
   const i8 *xq; const f32 *xd, *xs, *xu;             // activations (row stride K)
   f32 *y; f32 *res; const f32 *inj;                  // output rows (stride ldy) / residual update
   const u32 *tl, *ntl, *off, *lst;                   // grouped mode
-  u32 M, N, K, ldy, mode, div;
+  u32 M, N, K, ldy, mode, div, nfast;                // nfast (dense v2): grid x = N tile instead of M tile
 };
 HD_DEV v8i wmma_iu8(v4i a, v4i b, v8i c) { return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false); }
 template <int WT, int BM>
@@ -1056,8 +1056,12 @@ template <int WT> HD_DEV void bstore(const braw<WT> &b, i8 *row, f32 *bd, f32 *b
     bd[h * 128 + r] = h16(b.hd.x & 0xffffu) * (f32)sc; bm[h * 128 + r] = h16(b.hd.x >> 16) * (f32)mn;
   }
 }
-template <int WT>
-HD_DEV void gemm_q2(const gq_args &a) {
+// HC = 1: hyper-connection up projection fused with the stream mix (dense, N = 10240, Q8_0): tile nt covers dims
+// 32 nt .. 32 nt + 31 of the 4 streams (column c -> weight row (c / 32) D + 32 nt + c % 32); the epilogue rebuilds
+// xn = (res * rms scale) * norm weight, sums xn sigmoid(gate) over the streams in order, / 4 -> mixed + q8_1.
+struct hcmix_args { const f32 *res, *hsc, *nw; f32 *mixed; i8 *q; f32 *d, *s, *u; };
+template <int WT, int HC = 0>
+HD_DEV void gemm_q2(const gq_args &a, const hcmix_args *hm = nullptr) {
   constexpr u32 BM = 64, BN = 128, BK = 64, LD = BK + 16, WM = 2, WN = 4, MI = BM / WM / 16, NJ = BN / WN / 16;
   HD_SHARED i8 As[BM * LD];
   HD_SHARED i8 Bs[BN * LD];
@@ -1065,15 +1069,19 @@ HD_DEV void gemm_q2(const gq_args &a) {
   HD_SHARED u32 rows[BM];
   const u32 t = tid(), l = lane();
   const u32 w = __builtin_amdgcn_readfirstlane(t / 32), wm = w / WN, wn = w % WN;
-  u32 m0, n0 = bidy() * BN, e = 0, nval;
+  // grouped: grid x = N tile (fastest), y = expert tile, so the N tiles of one expert tile run back to back and re-read
+  // its A rows from L2; dense: x = M tile, y = N tile (the weight tile is the shared one)
+  // HC: x = N tile too, so concurrent workgroups read whole residual rows (sequential) instead of 128 B of every row
+  const bool nf = a.tl || HC || a.nfast;
+  u32 m0, n0 = (nf ? bid() : bidy()) * BN, e = 0, nval;
   if (a.tl) {
-    if (bid() >= a.ntl[0]) return;
-    const u32 tv = a.tl[bid()]; e = tv >> 16; m0 = tv & 0xffff;
+    if (bidy() >= a.ntl[0]) return;
+    const u32 tv = a.tl[bidy()]; e = tv >> 16; m0 = tv & 0xffff;
     const u32 cnt = a.off[e + 1] - a.off[e];
     nval = cnt - m0 < BM ? cnt - m0 : BM;
     if (t < BM) rows[t] = t < nval ? a.lst[a.off[e] + m0 + t] : 0xffffffffu;
   } else {
-    m0 = bid() * BM;
+    m0 = (nf ? bidy() : bid()) * BM;
     nval = a.M - m0 < BM ? a.M - m0 : BM;
     if (t < BM) rows[t] = t < nval ? m0 + t : 0xffffffffu;
   }
@@ -1087,7 +1095,7 @@ HD_DEV void gemm_q2(const gq_args &a) {
   const u32 srr = t < 2 * BM ? rows[sr] : 0xffffffffu;
   const u64 sbase = srr != 0xffffffffu ? (u64)(srr / a.div) * nb + sh : ~0ull;
   const u32 sperm = (sr & ~15u) | ((sr & 1u) << 3) | ((sr & 15u) >> 1);   // fragment-interleaved row order for Ad / Am
-  const u32 bn = n0 + sr;
+  const u32 bn = HC ? (sr / 32) * Q38_D + (n0 / BN) * 32 + (sr % 32) : n0 + sr;
   const u64 rw = (u64)e * a.N + bn;
   const bool bok = bn < a.N;
   v4i av; f32 adx = 0, amx = 0; braw<WT> bw;
@@ -1103,6 +1111,23 @@ HD_DEV void gemm_q2(const gq_args &a) {
   f32 acc[MI][NJ][8];
   #pragma unroll
   for (u32 i = 0; i < MI; i++) for (u32 j = 0; j < NJ; j++) for (u32 v = 0; v < 8; v++) acc[i][j][v] = 0;
+  f32 xnr[HC ? MI : 1][HC ? NJ : 1][HC ? 8 : 1];   // HC: this lane's xn values (stream wn), loaded before the K loop
+  if constexpr (HC) {
+    const u32 d0 = (n0 / BN) * 32;
+    #pragma unroll
+    for (u32 i = 0; i < MI; i++)
+      #pragma unroll
+      for (u32 j = 0; j < NJ; j++) {
+        const u32 dim = wn * Q38_D + d0 + j * 16 + (l & 15);
+        const f32 w = hm->nw[dim];
+        #pragma unroll
+        for (u32 v = 0; v < 8; v++) {
+          const u32 mm = (i * WM + wm) * 16 + 2 * v + (l >> 4), rr = rows[mm];
+          if constexpr (HC == 3) xnr[i][j][v] = w; else
+          xnr[i][j][v] = rr != 0xffffffffu ? (hm->res[(u64)rr * Q38_HCD + dim] * hm->hsc[rr * 4 + wn]) * w : 0.0f;
+        }
+      }
+  }
   fetch(0);
   for (u32 k0 = 0; k0 < a.K; k0 += BK) {
     sync();
@@ -1153,6 +1178,41 @@ HD_DEV void gemm_q2(const gq_args &a) {
       }
     }
   }
+  if constexpr (HC == 2) { if (acc[0][0][0] == 1.2345f) hm->mixed[0] = xnr[0][0][0]; return; }   // timing experiment
+  if constexpr (HC) {
+    f32 *mb = (f32 *)Bs;   // [64 rows][33] partial stream sums (the B tile is no longer needed)
+    const u32 d0 = (n0 / BN) * 32;
+    (void)d0;
+    #pragma unroll
+    for (u32 st = 0; st < Q38_HC; st++) {
+      sync();
+      if (wn == st) {
+        #pragma unroll
+        for (u32 i = 0; i < MI; i++) {
+          if (i * WM + wm >= nfr) continue;
+          #pragma unroll
+          for (u32 j = 0; j < NJ; j++) {
+            const u32 dd = j * 16 + (l & 15);
+            #pragma unroll
+            for (u32 v = 0; v < 8; v++) {
+              const u32 mm = (i * WM + wm) * 16 + 2 * v + (l >> 4);
+              const f32 p = xnr[i][j][v] * sigmoid(acc[i][j][v]);
+              mb[mm * 33 + dd] = st == 0 ? p : mb[mm * 33 + dd] + p;
+            }
+          }
+        }
+      }
+    }
+    sync();
+    for (u32 rw8 = 0; rw8 < BM / 8; rw8++) {   // wave w: rows 8 w .. 8 w + 7, lane = dim in the 32-block
+      const u32 mm = (t / 32) * (BM / 8) + rw8, rr = rows[mm];
+      if (rr == 0xffffffffu) continue;
+      const f32 m = mb[mm * 33 + l] * 0.25f;
+      hm->mixed[(u64)rr * Q38_D + d0 + l] = m;
+      q81u_store(m, rr * Q38_D + d0 + l, hm->q, hm->d, hm->s, hm->u);
+    }
+    return;
+  }
   #pragma unroll
   for (u32 i = 0; i < MI; i++) {
     if (i * WM + wm >= nfr) continue;
@@ -1176,6 +1236,9 @@ HD_DEV void gemm_q2(const gq_args &a) {
   }
 }
 HD_KERNEL HD_BLOCK(256) void k_g2q8(gq_args a) { gemm_q2<WT_Q8>(a); }
+struct gqhc_args { gq_args g; hcmix_args h; };
+HD_KERNEL HD_BLOCK(256) void k_g2hcmix(gqhc_args a) { gemm_q2<WT_Q8, 1>(a.g, &a.h); }
+HD_KERNEL HD_BLOCK(256) void k_g2hcmix_x(gqhc_args a) { gemm_q2<WT_Q8, 3>(a.g, &a.h); }
 HD_KERNEL HD_BLOCK(256) void k_g2q51(gq_args a) { gemm_q2<WT_Q51>(a); }
 HD_KERNEL HD_BLOCK(256) void k_g2q4k(gq_args a) { gemm_q2<WT_Q4K>(a); }
 HD_KERNEL HD_BLOCK(256) void k_g2q5k(gq_args a) { gemm_q2<WT_Q5K>(a); }
@@ -1349,7 +1412,7 @@ HD_KERNEL HD_BLOCK(256) void k_gscan2(gscan_args a) {
 
 // hyper-connection norm of one token (4 streams) + q8_1 + the inject projection (4 x 10240 f32, / 4): grid T.
 // Same xn / q8_1 expressions as k_hcnorm_b; the inject replaces an N = 4 tiled f32 GEMM (94 % padding).
-HD_KERNEL HD_BLOCK(256) void k_hcnorm_inj(const f32 *res, const f32 *w, const f32 *injw, f32 *xn, i8 *xq, f32 *xd, f32 *xs, f32 *xu, f32 *inj) {
+HD_KERNEL HD_BLOCK(256) void k_hcnorm_inj(const f32 *res, const f32 *w, const f32 *injw, f32 *xn, i8 *xq, f32 *xd, f32 *xs, f32 *xu, f32 *inj, f32 *hsc) {
   HD_SHARED f32 red[4][8];
   const u32 t = tid(), tk = bid(), wv = t / 32;
   const f32 *r = res + (u64)tk * Q38_HCD;
@@ -1366,13 +1429,14 @@ HD_KERNEL HD_BLOCK(256) void k_hcnorm_inj(const f32 *res, const f32 *w, const f3
     for (u32 i = 0; i < 8; i++) tot += red[s][i];
     sc[s] = 1.0f / __builtin_sqrtf(tot / Q38_D + Q38_EPS);
   }
+  if (hsc && t < 4) hsc[tk * 4 + t] = t == 0 ? sc[0] : t == 1 ? sc[1] : t == 2 ? sc[2] : sc[3];
   f32 ij[4] = { 0, 0, 0, 0 };
   #pragma unroll
   for (u32 i = 0; i < 40; i++) {
     const u32 j = t + 256 * i;
     const f32 o = (v[i] * sc[i / 10]) * w[j];
     const u64 g = (u64)tk * Q38_HCD + j;
-    xn[g] = o;
+    if (xn) xn[g] = o;
     q81u_store(o, (u32)g, xq, xd, xs, xu);
     if (injw) {
       #pragma unroll

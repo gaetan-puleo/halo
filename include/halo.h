@@ -31,6 +31,7 @@ typedef struct {
 enum {
   HD_MEM_CACHED   = 0,  // GTT, GPU-cached (default for weights / activations)
   HD_MEM_UNCACHED = 1,  // GTT, coherent+uncached (signals, rings, CPU<->GPU mailboxes)
+  HD_MEM_VRAM     = 2,  // the BIOS carve-out (1 GiB here), CPU-visible: physically contiguous chunks, fewer TLB misses
 };
 
 // ---- device ------------------------------------------------------------

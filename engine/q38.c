@@ -290,7 +290,7 @@ static hd_kernel k_q81, k_embed, k_hcnorm, k_hcmix, k_mvq8, k_mvq8_8, k_mvq8_4, 
                  k_aprep, k_adec, k_route, k_moe_act, k_moe_comb, k_ple, k_argmax,
                  k_q81u, k_embed_b, k_hcnorm_b, k_hcmix_b, k_mvf_b, k_gq8, k_gq8_16, k_gq51, k_gq51_16, k_gq4k, k_gq4k_16, k_gq5k, k_gq5k_16,
                  k_gconv_b, k_gl2_b, k_gscan, k_gnorm_b, k_aprep_b, k_adec_b, k_route_b, k_sort_count, k_sort_scan, k_sort_scatter,
-                 k_moe_tiles, k_moe_act_b, k_moe_comb_b, k_ple_b1, k_ple_b2, k_ple_hist, k_touch, k_gemm_f32, k_gl2_t, k_g2q8, k_g2q51, k_g2q4k, k_g2q5k, k_attn_b, k_gscan2, k_attn_b_x1, k_attn_b_x3, k_hcnorm_inj;
+                 k_moe_tiles, k_moe_act_b, k_moe_comb_b, k_ple_b1, k_ple_b2, k_ple_hist, k_touch, k_gemm_f32, k_gl2_t, k_g2q8, k_g2q51, k_g2q4k, k_g2q5k, k_attn_b, k_gscan2, k_attn_b_x1, k_attn_b_x3, k_hcnorm_inj, k_g2hcmix, k_g2hcmix_x;
 static int g1, old_att, old_scan;   // Q38_G1: first GEMM version (64 + 16-row expert tiles); Q38_OLDATT / Q38_OLDSCAN
 static int grp;
 static uint64_t *prof_ts; static const char *prof_nm[262144]; static int prof_n = -1;
@@ -450,13 +450,15 @@ static void dsum(const char *name, int il, const float *p, uint32_t n) {
 typedef struct { int8_t *q; float *d, *s, *u; } q8u;   // q8_1 + integer block sums
 static q8u q8u_alloc(size_t n) { return (q8u){ dalloc(n), dalloc(n / 32 * 4), dalloc(n / 32 * 4), dalloc(n / 32 * 4) }; }
 static float *P_res, *P_xn, *P_lo, *P_gate, *P_mixed, *P_inj_a, *P_inj_f, *P_qkv, *P_z, *P_al, *P_be, *P_cv, *P_o, *P_qf, *P_k, *P_v, *P_qr;
-static float *P_lg, *P_sg, *P_shg, *P_shu, *P_w, *P_gu, *P_dn, *P_sh, *P_key, *P_val, *P_nx, *P_gv, *P_cs, *P_emb;
+static float *P_lg, *P_sg, *P_shg, *P_shu, *P_w, *P_gu, *P_dn, *P_sh, *P_key, *P_val, *P_nx, *P_gv, *P_cs, *P_emb, *P_hsc;
 static uint32_t *P_tok, *P_sel, *P_cc, *P_off, *P_lst, *P_tl, *P_ntl, *P_tl16, *P_ntl16;
 static q8u P_xq, P_loq, P_mq, P_yq, P_oq, P_aq, P_embq;
 static void prefill_alloc(void) {
   const size_t T = PT, NA = (size_t)PT * Q38_TOPK;
-  P_res = dalloc(T * Q38_HCD * 4); P_xn = dalloc(T * Q38_HCD * 4); P_lo = dalloc(T * Q38_HCR * 4); P_gate = dalloc(T * Q38_HCD * 4);
-  P_mixed = dalloc(T * Q38_D * 4); P_inj_a = dalloc(T * 16); P_inj_f = dalloc(T * 16);
+  static hd_buf vb;
+  if (getenv("Q38_VRAM_RES") && hd_alloc(dev, T * Q38_HCD * 4, HD_MEM_VRAM, &vb) == 0) { P_res = vb.ptr; fprintf(stderr, "P_res in VRAM\n"); }
+  else P_res = dalloc(T * Q38_HCD * 4); P_xn = dalloc(T * Q38_HCD * 4); P_lo = dalloc(T * Q38_HCR * 4); P_gate = dalloc(T * Q38_HCD * 4);
+  P_mixed = dalloc(T * Q38_D * 4); P_inj_a = dalloc(T * 16); P_inj_f = dalloc(T * 16); P_hsc = dalloc(T * 16);
   P_xq = q8u_alloc(T * Q38_HCD); P_loq = q8u_alloc(T * Q38_HCR); P_mq = q8u_alloc(T * Q38_D); P_yq = q8u_alloc(T * Q38_GZ);
   P_oq = q8u_alloc(T * Q38_AH * Q38_AHD); P_aq = q8u_alloc((NA + T) * Q38_FF); P_embq = q8u_alloc(T * Q38_D);
   P_qkv = dalloc(T * Q38_GQKV * 4); P_z = dalloc(T * Q38_GZ * 4); P_al = dalloc(T * Q38_GVH * 4); P_be = dalloc(T * Q38_GVH * 4);
@@ -475,7 +477,7 @@ static void quant_u(const float *x, q8u o, uint32_t n) {
   D(&k_q81u, (n + 255) / 256, 1, 256, &a, sizeof a);
 }
 typedef struct { const void *w; const uint16_t *wd; const int8_t *xq; const float *xd, *xs, *xu; float *y, *res; const float *inj;
-                 const uint32_t *tl, *ntl, *off, *lst; uint32_t m, n, k, ldy, mode, div; } gqa;
+                 const uint32_t *tl, *ntl, *off, *lst; uint32_t m, n, k, ldy, mode, div, nfast; } gqa;
 enum { WT_Q8 = 0, WT_Q51 = 1, WT_Q4K = 2, WT_Q5K = 3 };
 enum { GE_STORE = 0, GE_SILU4 = 1, GE_RES = 2 };
 static hd_kernel *gq_kernel(int wt, int small) {
@@ -486,20 +488,25 @@ static hd_kernel *gq_kernel(int wt, int small) {
 // dense GEMM of M rows
 static void gq(int wt, const void *w, const uint16_t *wd, q8u x, float *y, uint32_t ldy, float *res, const float *inj,
                uint32_t M, uint32_t N, uint32_t K, uint32_t mode) {
-  gqa a = { w, wd, x.q, x.d, x.s, x.u, y, res, inj, NULL, NULL, NULL, NULL, M, N, K, ldy, mode, 1 };
+  // grid order: Q38_NFAST = bit mask over modes (1 store, 2 silu, 4 residual) choosing N-tile-fastest
+  static int nfm = -1; if (nfm < 0) nfm = getenv("Q38_NFAST") ? atoi(getenv("Q38_NFAST")) : 0;
+  const uint32_t nfast = !g1 && ((nfm >> mode) & 1);
+  gqa a = { w, wd, x.q, x.d, x.s, x.u, y, res, inj, NULL, NULL, NULL, NULL, M, N, K, ldy, mode, 1, nfast };
   const int small = g1 && M <= 16;
   if (prof_n >= 0) plabel = mklabel(wt == WT_Q8 ? "q8" : wt == WT_Q51 ? "q51" : wt == WT_Q4K ? "q4k" : "q5k", N, K);
-  D(gq_kernel(wt, small), (M + (small ? 15 : 63)) / (small ? 16 : 64), (N + 127) / 128, 256, &a, sizeof a);
+  const uint32_t mt = (M + (small ? 15 : 63)) / (small ? 16 : 64), nt = (N + 127) / 128;
+  if (nfast) D(gq_kernel(wt, small), nt, mt, 256, &a, sizeof a); else D(gq_kernel(wt, small), mt, nt, 256, &a, sizeof a);
 }
 static void gq8(const q8w *w, q8u x, float *y, uint32_t ldy, float *res, const float *inj, uint32_t M, uint32_t N, uint32_t K, uint32_t mode) {
   gq(WT_Q8, w->qs, w->d, x, y, ldy, res, inj, M, N, K, mode);
 }
 // grouped (expert) GEMM over the na assignments: 64-row tiles then 16-row tiles
 static void gq_grouped(int wt, const void *w, const uint16_t *wd, q8u x, uint32_t div, float *y, uint32_t ldy, uint32_t N, uint32_t K, uint32_t na) {
-  gqa a = { w, wd, x.q, x.d, x.s, x.u, y, NULL, NULL, P_tl, P_ntl, P_off, P_lst, na, N, K, ldy, GE_STORE, div };
+  gqa a = { w, wd, x.q, x.d, x.s, x.u, y, NULL, NULL, P_tl, P_ntl, P_off, P_lst, na, N, K, ldy, GE_STORE, div, 0 };
   GB();
   if (prof_n >= 0) plabel = mklabel(wt == WT_Q8 ? "moe-q8" : wt == WT_Q51 ? "moe-q51" : wt == WT_Q4K ? "moe-q4k" : "moe-q5k", N, K);
-  D(gq_kernel(wt, 0), na / 64 + Q38_NE, (N + 127) / 128, 256, &a, sizeof a);
+  if (g1) D(gq_kernel(wt, 0), na / 64 + Q38_NE, (N + 127) / 128, 256, &a, sizeof a);
+  else D(gq_kernel(wt, 0), (N + 127) / 128, na / 64 + Q38_NE, 256, &a, sizeof a);
   if (g1) {
     a.tl = P_tl16; a.ntl = P_ntl16;
     D(gq_kernel(wt, 1), na / 16 + Q38_NE < 4 * Q38_NE ? na / 16 + Q38_NE : 4 * Q38_NE, (N + 127) / 128, 256, &a, sizeof a);
@@ -523,10 +530,18 @@ static void hc_mix_b(const float *nw, const q8w *down, const q8w *up, const floa
     gq8(down, P_xq, P_lo, Q38_HCR, NULL, NULL, T, Q38_HCR, Q38_HCD, GE_SILU4);
     if (injw) mvf_b(injw, P_xn, Q38_HCD, inj, Q38_HC, Q38_HCD, EP_SCALE4, T);
     GE();
-  } else {   // norm + q8_1 + inject in one pass
-    struct { const float *r, *w, *iw; float *xn; int8_t *q; float *d, *s, *u, *inj; } a = { P_res, nw, injw, P_xn, P_xq.q, P_xq.d, P_xq.s, P_xq.u, inj };
+  } else {   // norm + q8_1 + inject in one pass; the up projection rebuilds xn in its epilogue (fused stream mix)
+    struct { const float *r, *w, *iw; float *xn; int8_t *q; float *d, *s, *u, *inj, *hsc; } a =
+      { P_res, nw, injw, NULL, P_xq.q, P_xq.d, P_xq.s, P_xq.u, inj, P_hsc };
     D(&k_hcnorm_inj, T, 1, 256, &a, sizeof a);
     gq8(down, P_xq, P_lo, Q38_HCR, NULL, NULL, T, Q38_HCR, Q38_HCD, GE_SILU4);
+    quant_u(P_lo, P_loq, T * Q38_HCR);
+    struct { gqa g; const float *res, *hsc, *nw; float *mixed; int8_t *q; float *d, *s, *u; } b =
+      { { up->qs, up->d, P_loq.q, P_loq.d, P_loq.s, P_loq.u, NULL, NULL, NULL, NULL, NULL, NULL, NULL, T, Q38_HCD, Q38_HCR, 0, GE_STORE, 1, 1 },
+        P_res, P_hsc, nw, P_mixed, P_mq.q, P_mq.d, P_mq.s, P_mq.u };
+    if (prof_n >= 0) plabel = mklabel("q8+hcmix", Q38_HCD, Q38_HCR);
+    D(getenv("Q38_X_HC") ? &k_g2hcmix_x : &k_g2hcmix, Q38_HCD / 128, (T + 63) / 64, 256, &b, sizeof b);
+    return;
   }
   quant_u(P_lo, P_loq, T * Q38_HCR);
   gq8(up, P_loq, P_gate, Q38_HCD, NULL, NULL, T, Q38_HCD, Q38_HCR, GE_STORE);
@@ -775,7 +790,7 @@ int main(int argc, char **argv) {
     { &k_gscan, "k_gscan" }, { &k_gnorm_b, "k_gnorm_b" }, { &k_aprep_b, "k_aprep_b" }, { &k_adec_b, "k_adec_b" }, { &k_route_b, "k_route_b" },
     { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_moe_tiles, "k_moe_tiles" },
     { &k_moe_act_b, "k_moe_act_b" }, { &k_moe_comb_b, "k_moe_comb_b" }, { &k_ple_b1, "k_ple_b1" }, { &k_ple_b2, "k_ple_b2" }, { &k_ple_hist, "k_ple_hist" }, { &k_touch, "k_touch" }, { &k_gemm_f32, "k_gemm_f32" }, { &k_gl2_t, "k_gl2_t" },
-    { &k_g2q8, "k_g2q8" }, { &k_g2q51, "k_g2q51" }, { &k_g2q4k, "k_g2q4k" }, { &k_g2q5k, "k_g2q5k" }, { &k_attn_b, "k_attn_b" }, { &k_gscan2, "k_gscan2" }, { &k_attn_b_x1, "k_attn_b_x1" }, { &k_attn_b_x3, "k_attn_b_x3" }, { &k_hcnorm_inj, "k_hcnorm_inj" } };
+    { &k_g2q8, "k_g2q8" }, { &k_g2q51, "k_g2q51" }, { &k_g2q4k, "k_g2q4k" }, { &k_g2q5k, "k_g2q5k" }, { &k_attn_b, "k_attn_b" }, { &k_gscan2, "k_gscan2" }, { &k_attn_b_x1, "k_attn_b_x1" }, { &k_attn_b_x3, "k_attn_b_x3" }, { &k_hcnorm_inj, "k_hcnorm_inj" }, { &k_g2hcmix, "k_g2hcmix" }, { &k_g2hcmix_x, "k_g2hcmix_x" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
   { const hd_buf b[5] = { wbuf, arena, hostbuf, phostbuf, *hd_code_mem(code) }; hd_probe(q, &k_touch, b, 5); }
 
