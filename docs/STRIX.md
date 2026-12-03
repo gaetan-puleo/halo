@@ -33,6 +33,23 @@ activations for each of its 18 output tiles (60 GB per 2048-token pass for gate_
 of 128 different rows), plus 36 GB of weights from DRAM per pass. Without the loads gate_up drops from 262 to 182 ms.
 Prefetching the weights two blocks ahead changes nothing.
 
+## NPU (XDNA 2), direct access
+
+No XRT: DRM ioctls of `amdxdna` on `/dev/accel/accel0` (`npu/npu0.c`, `npu/npu1.c`). Needs the IOMMU.
+
+| Fact | Value |
+|---|---|
+| Array | 8 columns x 6 rows: 4 rows of core tiles (32 cores), 1 of mem tiles, 1 of shim tiles |
+| Clocks, capacity | 1800 MHz, 58 TOPS announced, firmware 1.1.2.65 |
+| Toolchain | `mlir-aie` + `llvm-aie` wheels in `~/npu/venv`: `aiecc.py --no-xchesscc --no-xbridge --aie-generate-pdi --aie-generate-npu-insts` builds the PDI and the instruction stream on strix-002 |
+| Device heap | one `DEV_HEAP` BO of 64 MiB, mapped at an address aligned on its size (else the context is refused) |
+| Program | PDI in a `DEV` BO, `CONFIG_HWCTX` with one CU; context: `num_tiles` = columns x 4, `max_opc` 2048 |
+| Command | `CMD` BO: header (state, word count, opcode), CU mask, payload; completion = state 4 in the header |
+| Instruction stream | transaction: header, then ops (0 write32, 1 block write, 3 mask write, 0x80 wait for a DMA token, 0x81 address patch) |
+
+Status: a design runs to completion in ~80 us and the stream is interpreted (a wrong token wait times out, a bad
+opcode errors), but the data buffers are not written yet.
+
 ## Dead ends
 
 - Megakernel (in-dispatch sync 20x a CP barrier).
