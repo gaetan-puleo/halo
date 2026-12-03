@@ -31,6 +31,17 @@ a request's output never depends on the other requests.
 | decode, 255 tokens generated / after a 2202-token prompt | 22.4 / - | 46.5 / 43.5 | same kernels |
 | 64 sessions, prompts of 48-500 tokens: prefill / aggregate decode | | 2164 / 380 | 2285 / 381 |
 
+Sessions decoding together (`INK_MS=S INK_MS_VAR=1`, 32 steps, prompts of 48-500 tokens packed in shared batches):
+
+| sessions | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+|---|---|---|---|---|---|---|---|
+| decode, aggregate tok/s | 46.5 | 50.7 | 75.2 | 110 | 161 | 243 | 380 |
+| decode, per session tok/s | 46.5 | 25.3 | 18.8 | 13.7 | 10.0 | 7.6 | 5.9 |
+| prefill of all the prompts, tok/s | | | 1641 | 2184 | 2192 | 2185 | 2156 |
+
+One forward holds a decode row per session and a piece of every pending prompt, so the 4 GB of weights of a step are
+read once for all. Beyond ~32 sessions every expert is touched at every step.
+
 Measured before the optimisations of 2026-12-03, not re-measured: server with 16 / 64 parallel requests x 128 tokens
 188 / 450 tok/s (first token 0.43 / 1.2 s); 2nd chat turn over a 5.4k-token conversation 109 ms to first token.
 With the IOMMU on (needed by the NPU, see `docs/NPU.md`) the GPU is about 4 % slower: pp2048 2061, decode 44.8.
