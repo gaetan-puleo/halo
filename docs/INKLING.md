@@ -31,6 +31,7 @@ a request's output never depends on the other requests.
 | decode at 2.2k context | 41.7 tok/s | |
 | 8 / 16 / 32 / 64 sessions, aggregate decode | 107 / 157 / 240 / 360 tok/s | |
 | server, 64 parallel requests x 256 tokens | 324 tok/s aggregate | |
+| server, 16 / 64 parallel requests x 128 tokens (all queued requests admitted, every pending prompt prefilled before the next step) | 168 / 338 tok/s, first token 1.0 / 3.5 s median (was 152 / 268 tok/s, 1.3 / 6.0 s) | |
 | 2nd chat turn over a 5.4k-token conversation | 109 ms to first token (4.4 s without the prompt cache) | |
 
 Correctness: greedy tokens equal llama.cpp on the reference prompts except at near-ties where llama.cpp itself differs

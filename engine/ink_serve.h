@@ -243,7 +243,7 @@ static void *engine_thread(void *arg) {
     uint32_t nact = 0, npre = 0;
     for (uint32_t i = 0; i < S_nsess; i++) { if (S_act[i]) nact++; if (S_pre[i]) npre++; }
     while (!S_queue && nact == 0 && npre == 0) pthread_cond_wait(&S_ecv, &S_mu);
-    if (S_queue && nact + npre < S_nsess) {   // admission: the free session with the longest cached prompt prefix, else LRU
+    while (S_queue && nact + npre < S_nsess) {   // admission (all that fit): the free session with the longest cached prompt prefix, else LRU
       req *nr = S_queue; S_queue = nr->next; if (!S_queue) S_qtail = NULL;
       int best = -1; uint32_t bm = 0; double bu = 1e300;
       for (uint32_t i = 0; i < S_nsess; i++) {
@@ -263,23 +263,27 @@ static void *engine_thread(void *arg) {
       npre++;
     }
     pthread_mutex_unlock(&S_mu);
-    if (npre) {   // one prefill chunk of one request (round robin), then a decode step for the others
-      uint32_t i = 0;
-      for (uint32_t k = 0; k < S_nsess; k++) { i = (rr + k) % S_nsess; if (S_pre[i]) break; }
-      rr = i + 1;
-      req *r = S_pre[i];
-      sess_use(i);
+    if (npre) {   // prefill before the next decode step: a chunk of every pending prompt (round robin) within a token budget
       const uint32_t ch = nact ? PCHUNK : swr - 1024;   // short chunks while others decode, the ring maximum otherwise
-      const uint32_t todo = r->ntok - 1 - r->fed, n = todo < ch ? todo : ch;
-      if (n) { prefill(r->toks + r->fed, n, SS[i].pos); SS[i].pos += n; r->fed += n; }
-      if (r->fed == r->ntok - 1) {   // prompt done: the last token is the pending input of the first decode step
-        hd_finish(q);
-        SS[i].pend = r->toks[r->ntok - 1];
-        snap_save(i);
-        pcache *c = &S_pc[i];
-        memcpy(c->toks, r->toks, (size_t)r->ntok * 4); c->n = r->ntok; c->gen = 0; c->used = now();
-        r->t_prefill = now();
-        pthread_mutex_lock(&S_mu); S_pre[i] = NULL; S_act[i] = r; pthread_mutex_unlock(&S_mu);
+      uint32_t budget = nact ? 4 * PCHUNK : 4 * (swr - 1024);
+      const uint32_t rstart = rr;
+      for (uint32_t k = 0; k < S_nsess && budget; k++) {
+        const uint32_t i = (rstart + k) % S_nsess;
+        req *r = S_pre[i];
+        if (!r) continue;
+        rr = i + 1;
+        sess_use(i);
+        const uint32_t todo = r->ntok - 1 - r->fed, lim = ch < budget ? ch : budget, n = todo < lim ? todo : lim;
+        if (n) { prefill(r->toks + r->fed, n, SS[i].pos); SS[i].pos += n; r->fed += n; budget -= n; }
+        if (r->fed == r->ntok - 1) {   // prompt done: the last token is the pending input of the first decode step
+          hd_finish(q);
+          SS[i].pend = r->toks[r->ntok - 1];
+          snap_save(i);
+          pcache *c = &S_pc[i];
+          memcpy(c->toks, r->toks, (size_t)r->ntok * 4); c->n = r->ntok; c->gen = 0; c->used = now();
+          r->t_prefill = now();
+          pthread_mutex_lock(&S_mu); S_pre[i] = NULL; S_act[i] = r; pthread_mutex_unlock(&S_mu);
+        }
       }
     }
     uint32_t S = 0;
