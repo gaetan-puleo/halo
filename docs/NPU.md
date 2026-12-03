@@ -1,7 +1,8 @@
 # NPU (XDNA 2) from scratch
 
 Direct use of the Strix Halo NPU through the `amdxdna` accel driver (`/dev/accel/accel0`), without XRT.
-Needs the IOMMU (no `amd_iommu=off`), which costs the GPU 5-9 %.
+Needs the IOMMU (no `amd_iommu=off`), which costs the GPU 4-5 % (measured again on 2026-12-03: pp2048 2061 -> 2145,
+decode 44.8 -> 46.5 tok/s without it). The machine currently boots with `amd_iommu=off`: `/dev/accel/accel0` is absent.
 
 ## Build a program (on strix-002)
 

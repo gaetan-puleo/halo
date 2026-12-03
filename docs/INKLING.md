@@ -22,6 +22,18 @@ follow-up request that extends the same conversation only prefills the new token
 With one active session the dedicated decode path is used (44 tok/s); `INK_SERVE_INVARIANT=1` keeps the batched path so
 a request's output never depends on the other requests.
 
+## Without the NPU (`amd_iommu=off`, current boot setting since 2026-12-03 12:22)
+
+| tok/s | exact | fast (`INK_FAST=1`) |
+|---|---|---|
+| prefill 512 / 2048 tokens | 1817 / 2145 | 1901 / 2248 |
+| prompt of 2202 / 11010 tokens | 1865 / 1952 | n.m. / 2050 |
+| 64 sessions: prefill / decode | 2164 / 380 | |
+| decode, one session (255 tokens generated; after a 2202-token prompt) | 46.5; 43.5 | same kernels |
+
+To get the NPU back: remove `amd_iommu=off` (`grubby --update-kernel=ALL --remove-args=amd_iommu=off`, `/etc/default/grub`,
+`/etc/kernel/cmdline`; copies of the NPU-mode files: `*.bak-npu`) and reboot. After a reboot: `cp -p ~/halo_tmp/* /tmp/`.
+
 ## State on 2026-12-03 (exact mode; NPU mode: IOMMU on, which costs the GPU 5-9 %)
 
 | tok/s | morning | now |
