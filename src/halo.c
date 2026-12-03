@@ -132,6 +132,7 @@ static void *reserve_va(size_t size, size_t align) {
 
 int hd_alloc(hd_dev *d, size_t size, int kind, hd_buf *out) {
   size = rup(size, PAGE);
+  // every buffer gets its own 2 MiB-aligned VA region (no two GPU mappings share a 2 MiB page-table fragment)
   void *va = reserve_va(size, size >= HUGE ? HUGE : PAGE);
   if (!va) return -ENOMEM;
   uint32_t flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE | KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE |
@@ -456,11 +457,11 @@ done:
 
 void hd_finish(hd_queue *q) { hd_wait(q, hd_submit(q)); }
 
-hd_queue *hd_queue_create(hd_dev *d) {
+static hd_queue *queue_create1(hd_dev *d) {
   hd_queue *q = calloc(1, sizeof *q);
   q->d = d;
   if (hd_alloc(d, RING_BYTES, HD_MEM_UNCACHED, &q->ring)) die("ring alloc");
-  if (hd_alloc(d, PAGE, HD_MEM_UNCACHED, &q->gart)) die("gart alloc");
+  if (hd_alloc(d, PAGE, getenv("HALO_GART_UC") ? HD_MEM_UNCACHED : HD_MEM_CACHED, &q->gart)) die("gart alloc");   // rptr / wptr
   if (hd_alloc(d, PAGE, HD_MEM_CACHED, &q->eop)) die("eop alloc");
   if (hd_alloc(d, rup((size_t)d->cwsr_size + d->debug_mem, PAGE), HD_MEM_CACHED, &q->cwsr)) die("cwsr alloc");
   if (hd_alloc(d, KARG_BYTES, HD_MEM_CACHED, &q->karg)) die("kernarg alloc");
@@ -489,9 +490,50 @@ hd_queue *hd_queue_create(hd_dev *d) {
   q->db_page = mmap(NULL, 0x2000, PROT_READ | PROT_WRITE, MAP_SHARED, d->kfd, (off_t)dbase);
   if (q->db_page == MAP_FAILED) die("doorbell mmap: %s", strerror(errno));
   q->doorbell = (volatile uint64_t *)((uint8_t *)q->db_page + (c.doorbell_offset - dbase));
+  if (getenv("HALO_DEBUG"))
+    fprintf(stderr, "halo queue %u: ring %p+%zx gart %p eop %p cwsr %p+%zx karg %p+%zx sig %p\n", q->queue_id, q->ring.ptr, q->ring.size,
+            q->gart.ptr, q->eop.ptr, q->cwsr.ptr, q->cwsr.size, q->karg.ptr, q->karg.size, q->sig.ptr);
   return q;
 }
 
+static void queue_destroy1(hd_queue *q) {
+  struct kfd_ioctl_destroy_queue_args x = { .queue_id = q->queue_id };
+  kio(q->d->kfd, AMDKFD_IOC_DESTROY_QUEUE, &x);
+  munmap(q->db_page, 0x2000);
+  hd_buf *bufs[] = { &q->ring, &q->gart, &q->eop, &q->cwsr, &q->karg, &q->sig };
+  for (size_t i = 0; i < sizeof bufs / sizeof *bufs; i++) hd_free(q->d, bufs[i]);
+  free(q);
+}
+// The first command of a fresh queue sometimes faults in the CP on the rptr/wptr page (kernel 7.2 / gfx1151 after a GPU
+// reset: GCVM permission fault from client CPF on VMID 8, dead queue). It is decided per process (every later queue of the
+// process faults too), so probe the queue with a fence and, when it does not come back, re-exec the program: a new
+// process gets a working VM most of the time. HALO_NO_REEXEC=1 disables it.
+static void reexec_self(void) {
+  const char *c = getenv("HALO_REEXEC");
+  const int n = c ? atoi(c) : 0;
+  if (n >= 16 || getenv("HALO_NO_REEXEC")) return;
+  char buf[65536]; int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  const ssize_t k = read(fd, buf, sizeof buf - 1); close(fd);
+  if (k <= 0) return;
+  buf[k] = 0;
+  static char *av[4096]; int na = 0;
+  for (char *p = buf; p < buf + k && na < 4095; p += strlen(p) + 1) av[na++] = p;
+  av[na] = NULL;
+  char v[16]; snprintf(v, sizeof v, "%d", n + 1); setenv("HALO_REEXEC", v, 1);
+  if (getenv("HALO_DEBUG")) fprintf(stderr, "halo: queue faulted at start, re-exec %d\n", n + 1);
+  execv("/proc/self/exe", av);
+}
+hd_queue *hd_queue_create(hd_dev *d) {
+  hd_queue *q = queue_create1(d);
+  hd_barrier(q);
+  const uint64_t f = hd_submit(q);
+  const double t0 = now_s();
+  while (*q->fence_mem < f && now_s() - t0 < 0.25) _mm_pause();
+  if (*q->fence_mem < f) { reexec_self(); die("the GPU queue does not answer (CP fault at start; see dmesg)"); }
+  q->koff = 0;
+  return q;
+}
 void hd_queue_destroy(hd_queue *q) {
   hd_finish(q);
   struct kfd_ioctl_destroy_queue_args x = { .queue_id = q->queue_id };

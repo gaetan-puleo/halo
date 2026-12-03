@@ -170,7 +170,7 @@ static void load_model(void) {
 static hd_kernel k_embed, k_rmsnorm, k_mix, k_control, k_mv_bf16, k_mv_f32, k_conv, k_prep, k_attn, k_gate, k_add,
                  k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax, k_ctl_h, k_ctl_o, k_head_q, k_head_s1, k_head_t1, k_head_s2, k_head_t, k_head_x, k_mv_p12, k_mv_p12x, k_xperm,
                  k_embed_b, k_rmsnorm_b, k_mix_b, k_control_b, k_gemm_bf16, k_mv_f32_b, k_conv_b, k_prep_b, k_attn_b, k_gate_b,
-                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as, k_conv_p, k_router_mm, k_sort_count, k_sort_scan, k_sort_scatter, k_ctl_o_t, k_moe_gu_nv, k_moe_gu_nv16, k_rmsnorm_bb, k_prep_m, k_attn_m, k_attn_mg, k_argmax_m, k_cand_m;
+                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as, k_conv_p, k_router_mm, k_sort_count, k_sort_scan, k_sort_scatter, k_ctl_o_t, k_moe_gu_nv, k_moe_gu_nv16, k_rmsnorm_bb, k_prep_m, k_attn_m, k_attn_mg, k_argmax_m, k_cand_m, k_gemm_sk16, k_gemm_sk32, k_gemm_sk64, k_gemm_skp16, k_gemm_skp32, k_gemm_skp64;
 // INK_PROF: per-kernel GPU time (timestamp after every dispatch)
 static uint64_t *prof_ts; static const char *prof_nm[65536]; static int prof_n = -1;
 // GB()..GE(): the dispatches in between are independent (no barrier between them, they overlap on the GPU)
@@ -510,7 +510,19 @@ static void f2bf_b(const float *X, uint32_t ldx, uint16_t *Xb, uint32_t T, uint3
   struct { const float *x; uint16_t *xb; uint32_t k, ldx; } a = { X, Xb, K, ldx };
   D(&k_f2bf_b, (K + 2047) / 2048, T, 256, &a, sizeof a);
 }
-static void gemm(const uint16_t *Xb, const void *Wt, float *Y, uint32_t ldy, uint32_t T, uint32_t N, uint32_t K) {
+// small batches: skinny kernel (same WMMA chains, identical results), packed 12-bit weights when available
+static void gemm_k(const uint16_t *Xb, const void *Wt, const pk12 *p, float *Y, uint32_t ldy, uint32_t T, uint32_t N, uint32_t K);
+static void gemm(const uint16_t *Xb, const void *Wt, float *Y, uint32_t ldy, uint32_t T, uint32_t N, uint32_t K) { gemm_k(Xb, Wt, NULL, Y, ldy, T, N, K); }
+static void gemm_k(const uint16_t *Xb, const void *Wt, const pk12 *p, float *Y, uint32_t ldy, uint32_t T, uint32_t N, uint32_t K) {
+  static int sk = -1; if (sk < 0) sk = getenv("INK_NO_SKINNY") == NULL;
+  if (sk && T <= 64 && K % 64 == 0) {
+    const int pk = p && p->P;
+    hd_kernel *k = T <= 16 ? (pk ? &k_gemm_skp16 : &k_gemm_sk16) : T <= 32 ? (pk ? &k_gemm_skp32 : &k_gemm_sk32) : (pk ? &k_gemm_skp64 : &k_gemm_sk64);
+    struct { const uint16_t *x; const void *w; const uint32_t *rb; const uint8_t *ovf; float *y; uint32_t t, n, k, ldy; } a =
+      { Xb, pk ? (const void *)p->P : Wt, pk ? p->rb : NULL, pk ? p->ovf : NULL, Y, T, N, K, ldy };
+    D(k, (N + 31) / 32, 1, 64, &a, sizeof a);
+    return;
+  }
   struct { const uint16_t *x; const void *w; float *y; uint32_t t, n, k, ldy; } a = { Xb, Wt, Y, T, N, K, ldy };
   static int use_as = -1; if (use_as < 0) use_as = getenv("INK_GEMM_C") == NULL;   // hand-scheduled assembly GEMM (same bits)
   D(use_as && K % 128 == 0 ? &k_gemm_as : &k_gemm_bb, (T + 127) / 128, (N + 127) / 128, 256, &a, sizeof a);
@@ -575,12 +587,12 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
   else { RMS_BB(in[0], ldi[0], y->q_norm, 0); RMS_BB(in[1], ldi[1], y->k_norm, 1); RMS_BB(in[2], ldi[2], y->v_norm, 2); }
 #undef RMS_BB
   GE(); GB();
-  gemm(ib[0], y->wq, P_Q, INK_QD, T, INK_QD, INK_D);
-  gemm(ib[1], y->wk, P_Kp, INK_KVD, T, INK_KVD, INK_D);
-  gemm(ib[2], y->wv, P_Vp, INK_KVD, T, INK_KVD, INK_D);
-  gemm(ib[0], y->wrel, P_R, INK_NREL * INK_NH, T, INK_NREL * INK_NH, INK_D);
+  gemm_k(ib[0], y->wq, &y->pq, P_Q, INK_QD, T, INK_QD, INK_D);
+  gemm_k(ib[1], y->wk, &y->pkk, P_Kp, INK_KVD, T, INK_KVD, INK_D);
+  gemm_k(ib[2], y->wv, &y->pv, P_Vp, INK_KVD, T, INK_KVD, INK_D);
+  gemm_k(ib[0], y->wrel, &y->prel, P_R, INK_NREL * INK_NH, T, INK_NREL * INK_NH, INK_D);
   gemm(ib[0], y->wsink, P_S, INK_NH, T, INK_NH, INK_D);
-  gemm(ib[0], y->wgate, P_G, INK_QD, T, INK_QD, INK_D);
+  gemm_k(ib[0], y->wgate, &y->pgate, P_G, INK_QD, T, INK_QD, INK_D);
   if (!swa) { gemm(ib[1], y->kconvp, P_dk, 32, T, 32, INK_D); gemm(ib[2], y->vconvp, P_dv, 32, T, 32, INK_D); }
   GE();
   GB();
@@ -610,7 +622,7 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
   }
   }
 
-  gemm(P_ob, y->wo, P_a, INK_D, T, INK_D, INK_QD);
+  gemm_k(P_ob, y->wo, &y->po, P_a, INK_D, T, INK_D, INK_QD);
 
   float *ffn_inp;
   if (ip % INK_BLK == 0) { conv_p(P_a, INK_D, y->aconv, NULL, CONVST(INK_CS_A), P_ffi, INK_D, 1, T, NULL, NULL, NULL); bl->b[bl->n++] = inpSA; ffn_inp = P_ffi; }
@@ -1030,7 +1042,7 @@ int main(int argc, char **argv) {
     { &k_embed_b, "k_embed_b" }, { &k_rmsnorm_b, "k_rmsnorm_b" }, { &k_mix_b, "k_mix_b" }, { &k_control_b, "k_control_b" },
     { &k_gemm_bf16, "k_gemm_bf16" }, { &k_mv_f32_b, "k_mv_f32_b" }, { &k_conv_b, "k_conv_b" }, { &k_prep_b, "k_prep_b" },
     { &k_attn_b, "k_attn_b" }, { &k_gate_b, "k_gate_b" }, { &k_router_b, "k_router_b" }, { &k_moe_sort, "k_moe_sort" },
-    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" }, { &k_moe_mm_nv16, "k_moe_mm_nv16" }, { &k_moe_mm_bf16, "k_moe_mm_bf16" },  { &k_f2bf_b, "k_f2bf_b" }, { &k_gemm_bb, "k_gemm_bb" }, { &k_ctl_h_b, "k_ctl_h_b" }, { &k_ctl_o_b, "k_ctl_o_b" }, { &k_attn_g, "k_attn_g" }, { &k_conv_p, "k_conv_p" }, { &k_router_mm, "k_router_mm" }, { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_ctl_o_t, "k_ctl_o_t" }, { &k_moe_gu_nv, "k_moe_gu_nv" }, { &k_moe_gu_nv16, "k_moe_gu_nv16" }, { &k_rmsnorm_bb, "k_rmsnorm_bb" }, { &k_prep_m, "k_prep_m" }, { &k_attn_m, "k_attn_m" }, { &k_attn_mg, "k_attn_mg" }, { &k_argmax_m, "k_argmax_m" }, { &k_cand_m, "k_cand_m" } };
+    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" }, { &k_moe_mm_nv16, "k_moe_mm_nv16" }, { &k_moe_mm_bf16, "k_moe_mm_bf16" },  { &k_f2bf_b, "k_f2bf_b" }, { &k_gemm_bb, "k_gemm_bb" }, { &k_ctl_h_b, "k_ctl_h_b" }, { &k_ctl_o_b, "k_ctl_o_b" }, { &k_attn_g, "k_attn_g" }, { &k_conv_p, "k_conv_p" }, { &k_router_mm, "k_router_mm" }, { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_ctl_o_t, "k_ctl_o_t" }, { &k_moe_gu_nv, "k_moe_gu_nv" }, { &k_moe_gu_nv16, "k_moe_gu_nv16" }, { &k_rmsnorm_bb, "k_rmsnorm_bb" }, { &k_prep_m, "k_prep_m" }, { &k_attn_m, "k_attn_m" }, { &k_attn_mg, "k_attn_mg" }, { &k_argmax_m, "k_argmax_m" }, { &k_cand_m, "k_cand_m" }, { &k_gemm_sk16, "k_gemm_sk16" }, { &k_gemm_sk32, "k_gemm_sk32" }, { &k_gemm_sk64, "k_gemm_sk64" }, { &k_gemm_skp16, "k_gemm_skp16" }, { &k_gemm_skp32, "k_gemm_skp32" }, { &k_gemm_skp64, "k_gemm_skp64" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
   {   // hand-written assembly kernels: <dir>/ink_asm.hsaco next to ink.hsaco
     char ap[4096]; snprintf(ap, sizeof ap, "%s", argv[2]);
@@ -1059,7 +1071,7 @@ int main(int argc, char **argv) {
     sess_alloc(S); ms_alloc(S);
     uint32_t *off = calloc(S, 4), *len = calloc(S, 4), *outs = calloc((size_t)S * ng, 4), *sid = calloc(S, 4);
     for (uint32_t i = 0; i < S; i++) {   // prompt i: a slice of the pool (whole pool when S == 1)
-      if (S == 1 || np < 600) { off[i] = 0; len[i] = np; }
+      if (S == 1 || np < 600) { off[i] = 0; len[i] = np + ng + 8 < sctx ? np : sctx - ng - 8; }   // within the session context
       else { off[i] = (i * 131) % (np - 500); len[i] = 48 + (i * 53) % 448; }
       sid[i] = i;
     }

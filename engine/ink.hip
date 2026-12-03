@@ -1829,3 +1829,57 @@ HD_KERNEL HD_BLOCK(1024) void k_cand_m(const f32 *lg, const u32 *tok, const f32 
   sync();
   if (t == 0) cnt[r] = n < cmax ? n : cmax;
 }
+
+// ======================================================================== skinny GEMM for small batches (T <= 64)
+// Y[t][n] = sum_k Xb[t][k] W[n][k]: one workgroup of 2 waves per 32 output columns, MT (16 / 32 / 64) rows. Weights bf16
+// (PK = 0) or lossless 12-bit packed (PK = 1, decoded to the same bf16). Every 16 x 16 output tile is the same chain of
+// WMMAs (k ascending by 16 from zero) as in k_gemm_bb / k_gemm_as: identical results, so a batched session gives the same
+// tokens whatever the batch size.
+template <int MT, int PK>
+HD_DEV void gemm_sk(const bf16 *Xb, const void *Wv, const u32 *rb, const u8 *ovf, f32 *Y, u32 T, u32 N, u32 K, u32 ldy) {
+  constexpr u32 BK = 64, LD = BK + 8, MI = MT / 16;
+  HD_SHARED u16 As[MT * LD];
+  HD_SHARED u16 Bs[32 * LD];
+  const u32 t = tid(), w = t / 32, l = lane();
+  const u32 n0 = bid() * 32;
+  v8f acc[MI];
+  for (u32 i = 0; i < MI; i++) acc[i] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
+  // A loader: MT rows x 64 bf16 = MT * 8 chunks of 16 B over 64 threads; B loader: 32 rows x 8 groups of 8 weights
+  for (u32 k0 = 0; k0 < K; k0 += BK) {
+    u32x4 av[MI * 2];
+    for (u32 c = 0; c < MI * 2; c++) {
+      const u32 e = c * 64 + t, r = e / 8, cc = (e % 8) * 8, rr = r < T ? r : T - 1;
+      av[c] = *(const u32x4 *)(Xb + (u64)rr * K + k0 + cc);
+    }
+    u32x4 bv[4];
+    for (u32 c = 0; c < 4; c++) {
+      const u32 e = c * 64 + t, r = e / 8, g = e % 8, n = n0 + r < N ? n0 + r : N - 1;
+      if constexpr (PK) {
+        const g8 d = p12_decode((const u8 *)Wv + (u64)n * (K / 8 * 12) + (k0 / 8 + g) * 12, rb[n], ovf);
+        bv[c] = (u32x4){ (d.b[0] >> 16) | (d.b[1] & 0xffff0000u), (d.b[2] >> 16) | (d.b[3] & 0xffff0000u),
+                         (d.b[4] >> 16) | (d.b[5] & 0xffff0000u), (d.b[6] >> 16) | (d.b[7] & 0xffff0000u) };
+      } else bv[c] = *(const u32x4 *)((const bf16 *)Wv + (u64)n * K + k0 + g * 8);
+    }
+    sync();
+    for (u32 c = 0; c < MI * 2; c++) { const u32 e = c * 64 + t; *(u32x4 *)(As + (e / 8) * LD + (e % 8) * 8) = av[c]; }
+    for (u32 c = 0; c < 4; c++) { const u32 e = c * 64 + t; *(u32x4 *)(Bs + (e / 8) * LD + (e % 8) * 8) = bv[c]; }
+    sync();
+    for (u32 kk = 0; kk < BK; kk += 16) {
+      const i32x8 b = *(const i32x8 *)(Bs + (w * 16 + (l & 15)) * LD + kk);
+      for (u32 i = 0; i < MI; i++) acc[i] = wmma_bf16(*(const i32x8 *)(As + (i * 16 + (l & 15)) * LD + kk), b, acc[i]);
+    }
+  }
+  const u32 n = n0 + w * 16 + (l & 15);
+  for (u32 i = 0; i < MI; i++)
+    for (u32 v = 0; v < 8; v++) {
+      const u32 m = i * 16 + 2 * v + (l >> 4);
+      if (m < T && n < N) Y[(u64)m * ldy + n] = acc[i][v];
+    }
+}
+struct gsk_args { const bf16 *x; const void *w; const u32 *rb; const u8 *ovf; f32 *y; u32 t, n, k, ldy; };
+HD_KERNEL HD_BLOCK(64) void k_gemm_sk16(gsk_args a) { gemm_sk<16, 0>(a.x, a.w, a.rb, a.ovf, a.y, a.t, a.n, a.k, a.ldy); }
+HD_KERNEL HD_BLOCK(64) void k_gemm_sk32(gsk_args a) { gemm_sk<32, 0>(a.x, a.w, a.rb, a.ovf, a.y, a.t, a.n, a.k, a.ldy); }
+HD_KERNEL HD_BLOCK(64) void k_gemm_sk64(gsk_args a) { gemm_sk<64, 0>(a.x, a.w, a.rb, a.ovf, a.y, a.t, a.n, a.k, a.ldy); }
+HD_KERNEL HD_BLOCK(64) void k_gemm_skp16(gsk_args a) { gemm_sk<16, 1>(a.x, a.w, a.rb, a.ovf, a.y, a.t, a.n, a.k, a.ldy); }
+HD_KERNEL HD_BLOCK(64) void k_gemm_skp32(gsk_args a) { gemm_sk<32, 1>(a.x, a.w, a.rb, a.ovf, a.y, a.t, a.n, a.k, a.ldy); }
+HD_KERNEL HD_BLOCK(64) void k_gemm_skp64(gsk_args a) { gemm_sk<64, 1>(a.x, a.w, a.rb, a.ovf, a.y, a.t, a.n, a.k, a.ldy); }
