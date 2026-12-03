@@ -911,7 +911,7 @@ HD_KERNEL HD_BLOCK(256) void k_combine_b(const f32 *dn, const f32 *w, f32 *out) 
 // ======================================================================== grouped MoE GEMM (WMMA)
 // tiles of 64 assignments of one expert x 128 output rows. tl[i] = (e << 16) | m0 for i < *ntl.
 // two tile lists per layer: 64-row tiles while more than thr rows remain for the expert, then 16-row tiles.
-// tl[i] = (e << 16) | m0; ntl[0] / ntl[1] = number of 64-row / 16-row tiles (tl16 follows the same layout)
+// tl[i] = (e << 16) | m0; ntl[0] / ntl16[0] = number of tiles of each list.
 HD_KERNEL HD_BLOCK(128) void k_moe_tiles(const u32 *cnt, u32 *tl, u32 *ntl, u32 *tl16, u32 *ntl16, u32 thr) {
   if (tid() != 0) return;
   u32 n = 0, n16 = 0;
@@ -939,11 +939,13 @@ struct moemm_args { const void *W; const f32 *escale; const u32 *off, *lst, *tl,
 // hurts: full chunks use 64 x 128 tiles, the remainder of each expert 16 x 256 tiles (a 24-token prompt puts ~2 rows
 // per expert). Per-element arithmetic is the same in every shape.
 // 8 waves = WM x WN; a wave owns MI x 2 fragments of 16 x 16.
-template <int NV, int BM, int BN>
+// NT = threads per workgroup. Measured dead ends: 128-row and 256-row tiles (no gain: the kernel is bound by its
+// LDS-staged WMMA structure, ~23 TFLOP/s, not by the weight reads or the NVFP4 decode), direct global fragments (3x slower).
+template <int NV, int BM, int BN, int NT>
 HD_DEV void moe_mm(const moemm_args &a) {
-  constexpr u32 BK = 64, LD = BK + 8, WN = BN / 32, WM = 8 / WN, MI = BM / (16 * WM), MP = MI < 2 ? MI : 2;
+  constexpr u32 BK = 64, LD = BK + 8, WN = BN / 32, WM = (NT / 32) / WN, MI = BM / (16 * WM), MP = MI < 2 ? MI : 2;
   constexpr u32 AT = BM >= 128 ? 2 : 4, AV = 64 / AT;        // A loader: AT threads per row, AV values each
-  constexpr u32 BT = 256 / BN, BV = 64 / BT, BS = BV / 16;   // B loader: BT threads per row, BV values (BS sub-blocks) each
+  constexpr u32 BT = 256 / BN, BV = 64 / BT, BS = BV / 16;   // B loader: BT threads per row, BV values (BS sub-blocks) each (first 256 threads)
   HD_SHARED u16 As[BM * LD];
   HD_SHARED u16 Bs[BN * LD];
   HD_SHARED f32 Xs[BM][2];
@@ -958,70 +960,84 @@ HD_DEV void moe_mm(const moemm_args &a) {
   v8f acc[MI][2];
   for (u32 i = 0; i < MI; i++) for (u32 j = 0; j < 2; j++) acc[i][j] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
   const bool aon = t < BM * AT;
-  const u32 ar = aon ? t / AT : 0, ac = (t % AT) * AV, br = t / BT, bc = (t % BT) * BV;
+  const bool bon = t < 256;
+  const u32 ar = aon ? t / AT : 0, ac = (t % AT) * AV, br = bon ? t / BT : 0, bc = (t % BT) * BV;
   const u32 arow = rows[ar];
   const u32 xi = arow == 0xffffffffu ? 0 : (a.per_tok ? arow / INK_TOPK : arow);
+  // raw loads of a K block, staged in registers. They are issued for block k0 + BK before the WMMAs of block k0, so
+  // the memory latency overlaps the compute; the conversion / NVFP4 decode happens after, just before the barrier.
+  typedef f16 f16x2 __attribute__((ext_vector_type(2)));
+  i32x4_ ra_q[AV / 16]; f32x4 ra_f[AV / 4]; u32 rb_q[BS][2], rb_s[BS]; u32x4 rb_w[BV / 8]; f32 xsv = 0.0f;
+  const bool bv = bon && n0 + br < a.N, an = arow == 0xffffffffu;
+  const u32 xrr = t < BM * 2 ? rows[t / 2] : 0xffffffffu;
+  auto load = [&](u32 k0) {
+    if constexpr (NV) {
+      if (aon) { const i8 *xq = (const i8 *)a.x + (u64)xi * a.K + k0 + ac;
+                 for (u32 c = 0; c < AV / 16; c++) ra_q[c] = an ? (i32x4_){0, 0, 0, 0} : *(const i32x4_ *)(xq + c * 16); }
+      const u8 *blk = (const u8 *)a.W + (((u64)e * a.N + n0 + br) * (a.K / 64) + k0 / 64) * INK_NVB;
+      for (u32 sb = 0; sb < BS; sb++) {   // this thread's 16-value sub-blocks
+        const u32 s = (t % BT) * BS + sb;
+        rb_q[sb][0] = bv ? *(const u32 *)(blk + 4 + s * 8) : 0; rb_q[sb][1] = bv ? *(const u32 *)(blk + 8 + s * 8) : 0;
+        rb_s[sb] = bv ? blk[s] : 0;
+      }
+      if (t < BM * 2) xsv = xrr == 0xffffffffu ? 0.0f : a.xd[(u64)(a.per_tok ? xrr / INK_TOPK : xrr) * (a.K / 32) + k0 / 32 + t % 2];
+    } else {
+      if (aon) { const f32 *xr = (const f32 *)a.x + (u64)xi * a.K + k0 + ac;
+                 for (u32 b = 0; b < AV / 4; b++) ra_f[b] = an ? (f32x4){0, 0, 0, 0} : *(const f32x4 *)(xr + b * 4); }
+      const bf16 *wr = (const bf16 *)a.W + ((u64)e * a.N + n0 + br) * a.K + k0 + bc;
+      for (u32 b = 0; b < BV / 8; b++) rb_w[b] = bv ? *(const u32x4 *)(wr + b * 8) : (u32x4){0, 0, 0, 0};
+    }
+  };
+  load(0);
   for (u32 k0 = 0; k0 < a.K; k0 += BK) {
     u32 ap[AV / 2], bp[BV / 2];
-    f32 xsv = 0.0f;
+    const f32 xs_now = xsv;
     if constexpr (NV) {
-      if (aon) {
-        const i8 *xq = (const i8 *)a.x + (u64)xi * a.K + k0 + ac;
-        for (u32 c = 0; c < AV / 16; c++) {
-          const i32x4_ v = arow == 0xffffffffu ? (i32x4_){0, 0, 0, 0} : *(const i32x4_ *)(xq + c * 16);
+      if (aon)
+        for (u32 c = 0; c < AV / 16; c++)
           for (u32 b = 0; b < 4; b++) {
-            const i32 d = v[b];
+            const i32 d = ra_q[c][b];
             const f16 h0 = (f16)(f32)(i8)(d), h1 = (f16)(f32)(i8)(d >> 8), h2 = (f16)(f32)(i8)(d >> 16), h3 = (f16)(f32)(i8)(d >> 24);
             ap[c * 8 + b * 2] = (u32)__builtin_bit_cast(u16, h0) | ((u32)__builtin_bit_cast(u16, h1) << 16);
             ap[c * 8 + b * 2 + 1] = (u32)__builtin_bit_cast(u16, h2) | ((u32)__builtin_bit_cast(u16, h3) << 16);
           }
-        }
-      }
-      const u8 *blk = (const u8 *)a.W + (((u64)e * a.N + n0 + br) * (a.K / 64) + k0 / 64) * INK_NVB;
-      const bool bv = n0 + br < a.N;
-      for (u32 sb = 0; sb < BS; sb++) {   // this thread's 16-value sub-blocks
-        const u32 s = (t % BT) * BS + sb;
-        const u32 q0 = bv ? *(const u32 *)(blk + 4 + s * 8) : 0, q1 = bv ? *(const u32 *)(blk + 8 + s * 8) : 0;
-        const f32 scf = bv ? ue4m3(blk[s]) : 0.0f;
-        typedef f16 f16x2 __attribute__((ext_vector_type(2)));
-        const f16 sh = (f16)scf; const f16x2 s2 = {sh, sh};
+      for (u32 sb = 0; sb < BS; sb++) {
+        const u32 q0 = rb_q[sb][0], q1 = rb_q[sb][1];
+        // f16 bits of the sub-block scale ue4m3(x) / 2 = (8 + m) 2^(e-11), or m 2^-10 when e == 0 (exact in f16)
+        const u32 x = rb_s[sb], e4 = (x >> 3) & 15u, m3 = x & 7u;
+        u32 s16 = e4 ? (((e4 + 7u) << 10) | (m3 << 7)) : (u32)__builtin_bit_cast(u16, (f16)((f32)m3 * (1.0f / 1024.0f)));
+        if (x == 0x7Fu || !bv) s16 = 0;
+        const u32 t16 = (u32)__builtin_bit_cast(u16, (f16)(__builtin_bit_cast(f16, (u16)s16) * (f16)3.0f));   // 3 s, exact
+        // weight = fp4 magnitude {0,1,2,3,4,6,8,12} x s = {0, s, 2s, 3s, 4s, 2(3s), 8s, 4(3s)}: s or 3s with an exponent bump.
+        // Byte tables indexed by the 3-bit magnitude (low byte, high byte), looked up with v_perm: no multiply per weight.
+        const u32 nz = s16 ? 0xffffffffu : 0u;
+        const u32 sl = s16 & 0xffu, sh = s16 >> 8, tl = t16 & 0xffu, th = t16 >> 8;
+        const u32 LBlo = sl * 0x00010100u + tl * 0x01000000u, LBhi = sl * 0x00010001u + tl * 0x01000100u;
+        const u32 HBlo = (sh * 0x00010100u + th * 0x01000000u + 0x00040000u) & nz, HBhi = (sh * 0x00010001u + th * 0x01000100u + 0x080C0408u) & nz;
         // element j (0..7) = low nibble of byte j, element j+8 = high nibble of byte j
-        const u32 lo0 = fp4_hi4(q0 & 0x0f0f0f0fu), lo1 = fp4_hi4(q1 & 0x0f0f0f0fu);
-        const u32 hi0 = fp4_hi4((q0 >> 4) & 0x0f0f0f0fu), hi1 = fp4_hi4((q1 >> 4) & 0x0f0f0f0fu);
-        const u32 srcs[4] = { lo0, lo1, hi0, hi1 };   // elements 0-3, 4-7, 8-11, 12-15
+        const u32 srcs[4] = { q0 & 0x0f0f0f0fu, q1 & 0x0f0f0f0fu, (q0 >> 4) & 0x0f0f0f0fu, (q1 >> 4) & 0x0f0f0f0fu };   // elements 0-3, 4-7, 8-11, 12-15
         for (u32 c = 0; c < 4; c++) {
-          const u32 hb = srcs[c];
-          const u32 p01 = __builtin_amdgcn_perm(hb, 0u, 0x050c040cu);   // f16 of elements 0,1 (low bytes 0)
-          const u32 p23 = __builtin_amdgcn_perm(hb, 0u, 0x070c060cu);
-          bp[sb * 8 + c * 2] = __builtin_bit_cast(u32, __builtin_bit_cast(f16x2, p01) * s2);
-          bp[sb * 8 + c * 2 + 1] = __builtin_bit_cast(u32, __builtin_bit_cast(f16x2, p23) * s2);
+          const u32 mag = srcs[c] & 0x07070707u, sg = (srcs[c] & 0x08080808u) << 4;
+          const u32 lob = __builtin_amdgcn_perm(LBhi, LBlo, mag), hib = __builtin_amdgcn_perm(HBhi, HBlo, mag) | sg;
+          bp[sb * 8 + c * 2] = __builtin_amdgcn_perm(hib, lob, 0x05010400u);       // f16 pairs: [lo0 hi0 lo1 hi1]
+          bp[sb * 8 + c * 2 + 1] = __builtin_amdgcn_perm(hib, lob, 0x07030602u);   //            [lo2 hi2 lo3 hi3]
         }
-      }
-      if (t < BM * 2) {   // staged in a register: Xs is still being read by slower waves until the barrier below
-        const u32 rr = rows[t / 2];
-        xsv = rr == 0xffffffffu ? 0.0f : a.xd[(u64)(a.per_tok ? rr / INK_TOPK : rr) * (a.K / 32) + k0 / 32 + t % 2];
       }
     } else {
-      if (aon) {
-        const f32 *xr = (const f32 *)a.x + (u64)xi * a.K + k0 + ac;
+      if (aon)
         for (u32 b = 0; b < AV / 4; b++) {
-          const f32x4 v = arow == 0xffffffffu ? (f32x4){0, 0, 0, 0} : *(const f32x4 *)(xr + b * 4);
+          const f32x4 v = ra_f[b];
           ap[b * 2] = f2bf(v.x) | (f2bf(v.y) << 16);
           ap[b * 2 + 1] = f2bf(v.z) | (f2bf(v.w) << 16);
         }
-      }
-      const bf16 *wr = (const bf16 *)a.W + ((u64)e * a.N + n0 + br) * a.K + k0 + bc;
-      const bool bv = n0 + br < a.N;
-      for (u32 b = 0; b < BV / 8; b++) {
-        const u32x4 v = bv ? *(const u32x4 *)(wr + b * 8) : (u32x4){0, 0, 0, 0};
-        bp[b * 4] = v.x; bp[b * 4 + 1] = v.y; bp[b * 4 + 2] = v.z; bp[b * 4 + 3] = v.w;
-      }
+      for (u32 b = 0; b < BV / 8; b++) { bp[b * 4] = rb_w[b].x; bp[b * 4 + 1] = rb_w[b].y; bp[b * 4 + 2] = rb_w[b].z; bp[b * 4 + 3] = rb_w[b].w; }
     }
     sync();
-    if (NV && t < BM * 2) Xs[t / 2][t % 2] = xsv;
+    if (NV && t < BM * 2) Xs[t / 2][t % 2] = xs_now;
     if (aon) for (u32 c = 0; c < AV / 8; c++) *(u32x4 *)(As + ar * LD + ac + c * 8) = (u32x4){ap[c * 4], ap[c * 4 + 1], ap[c * 4 + 2], ap[c * 4 + 3]};
-    for (u32 b = 0; b < BV / 8; b++) *(u32x4 *)(Bs + br * LD + bc + b * 8) = (u32x4){bp[b * 4], bp[b * 4 + 1], bp[b * 4 + 2], bp[b * 4 + 3]};
+    if (bon) for (u32 b = 0; b < BV / 8; b++) *(u32x4 *)(Bs + br * LD + bc + b * 8) = (u32x4){bp[b * 4], bp[b * 4 + 1], bp[b * 4 + 2], bp[b * 4 + 3]};
     sync();
+    if (k0 + BK < a.K) load(k0 + BK);
     const u32 mrow = wm * (MI * 16);
     if constexpr (NV) {
       for (u32 h = 0; h < 2; h++)     // two 32-wide q8 blocks
@@ -1059,10 +1075,10 @@ HD_DEV void moe_mm(const moemm_args &a) {
       }
     }
 }
-HD_KERNEL HD_BLOCK(256) void k_moe_mm_nv(moemm_args a) { moe_mm<1, 64, 128>(a); }
-HD_KERNEL HD_BLOCK(256) void k_moe_mm_bf(moemm_args a) { moe_mm<0, 64, 128>(a); }
-HD_KERNEL HD_BLOCK(256) void k_moe_mm_nv16(moemm_args a) { moe_mm<1, 16, 256>(a); }
-HD_KERNEL HD_BLOCK(256) void k_moe_mm_bf16(moemm_args a) { moe_mm<0, 16, 256>(a); }
+HD_KERNEL HD_BLOCK(256) void k_moe_mm_nv(moemm_args a) { moe_mm<1, 64, 128, 256>(a); }
+HD_KERNEL HD_BLOCK(256) void k_moe_mm_bf(moemm_args a) { moe_mm<0, 64, 128, 256>(a); }
+HD_KERNEL HD_BLOCK(256) void k_moe_mm_nv16(moemm_args a) { moe_mm<1, 16, 256, 256>(a); }
+HD_KERNEL HD_BLOCK(256) void k_moe_mm_bf16(moemm_args a) { moe_mm<0, 16, 256, 256>(a); }
 
 // ======================================================================== flash attention (prefill), WMMA f16
 // grid (ceil(T/16), 8 kv groups), 96 threads = 3 waves = the 3 query heads of the group, 16 queries each.
@@ -1388,27 +1404,30 @@ HD_KERNEL HD_BLOCK(256) void k_f2bf_b(const f32 *x, bf16 *xb, u32 K, u32 ldx) {
 }
 // k_gemm_bf16 with the activations already in bf16 ([T][K] dense): half the activation bytes, no conversion per tile
 HD_KERNEL HD_BLOCK(256) void k_gemm_bb(const bf16 *Xb, const bf16 *Wt, f32 *Y, u32 T, u32 N, u32 K, u32 ldy) {
-  constexpr u32 BM = 128, BN = 128, BK = 32, LD = BK + 8;
+  // 64-wide K blocks (half the barriers of 32), and the next block's loads are issued before the WMMAs of the current
+  // one so the memory latency overlaps the compute. Same accumulation order per element.
+  constexpr u32 BM = 128, BN = 128, BK = 64, LD = BK + 8;
   HD_SHARED u16 As[BM * LD];
   HD_SHARED u16 Bs[BN * LD];
   const u32 t = tid(), w = t / 32, l = lane(), wm = w / 4, wn = w % 4;
   const u32 m0 = bid() * BM, n0 = bidy() * BN;
-  const u32 ar = t / 2, ac = (t % 2) * 16;
+  const u32 ar = t / 2, ac = (t % 2) * 32;
   const bool av = m0 + ar < T, bv = n0 + ar < N;
   const bf16 *ap = Xb + (u64)(m0 + ar) * K + ac;
   const bf16 *bp = Wt + (u64)(n0 + ar) * K + ac;
   v8f acc[4][2];
   for (u32 i = 0; i < 4; i++) for (u32 j = 0; j < 2; j++) acc[i][j] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
+  u32x4 xa[4], wb[4];
+  for (u32 i = 0; i < 4; i++) { xa[i] = av ? *(const u32x4 *)(ap + i * 8) : (u32x4){0, 0, 0, 0}; wb[i] = bv ? *(const u32x4 *)(bp + i * 8) : (u32x4){0, 0, 0, 0}; }
   for (u32 k0 = 0; k0 < K; k0 += BK) {
-    u32x4 xa[2], wb[2];
-    for (u32 i = 0; i < 2; i++) xa[i] = av ? *(const u32x4 *)(ap + k0 + i * 8) : (u32x4){0, 0, 0, 0};
-    for (u32 i = 0; i < 2; i++) wb[i] = bv ? *(const u32x4 *)(bp + k0 + i * 8) : (u32x4){0, 0, 0, 0};
     sync();
-    *(u32x4 *)(As + ar * LD + ac) = xa[0];
-    *(u32x4 *)(As + ar * LD + ac + 8) = xa[1];
-    *(u32x4 *)(Bs + ar * LD + ac) = wb[0];
-    *(u32x4 *)(Bs + ar * LD + ac + 8) = wb[1];
+    for (u32 i = 0; i < 4; i++) { *(u32x4 *)(As + ar * LD + ac + i * 8) = xa[i]; *(u32x4 *)(Bs + ar * LD + ac + i * 8) = wb[i]; }
     sync();
+    if (k0 + BK < K)
+      for (u32 i = 0; i < 4; i++) {
+        xa[i] = av ? *(const u32x4 *)(ap + k0 + BK + i * 8) : (u32x4){0, 0, 0, 0};
+        wb[i] = bv ? *(const u32x4 *)(bp + k0 + BK + i * 8) : (u32x4){0, 0, 0, 0};
+      }
     for (u32 kk = 0; kk < BK; kk += 16) {
       i32x8 a[4], b[2];
       for (u32 i = 0; i < 4; i++) a[i] = *(const i32x8 *)(As + (wm * 64 + i * 16 + (l & 15)) * LD + kk);
