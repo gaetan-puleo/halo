@@ -319,7 +319,7 @@ static hd_kernel k_q81, k_embed, k_hcnorm, k_hcmix, k_mvq8, k_mvq8_8, k_mvq8_4, 
                  k_gconv_b, k_gl2_b, k_gscan, k_gnorm_b, k_aprep_b, k_adec_b, k_route_b, k_sort_count, k_sort_scan, k_sort_scatter,
                  k_moe_tiles, k_moe_act_b, k_moe_comb_b, k_ple_b1, k_ple_b2, k_ple_hist, k_touch, k_gemm_f32, k_gl2_t, k_g2q8, k_g2q51, k_g2q4k, k_g2q5k, k_attn_b, k_gscan2, k_attn_b_x1, k_attn_b_x3, k_hcnorm_inj, k_g2hcmix, k_g2hcmix_x,
                  k_gconv_m, k_grec_m, k_aprep_m, k_adec_m, k_ple_m, k_argmax_m, k_gq_reduce, k_mvf_m, k_cand_m,
-                 k_idx_prep, k_idx_pool, k_idx_score, k_idx_topk, k_adec_sel, k_asel_b, k_hcup_mix, k_asel2_b, k_gconv_v, k_gconv_vstate, k_gscan_v, k_ple_b2_v, k_ple_hist_v, k_mvbf, k_gscan3;
+                 k_idx_prep, k_idx_pool, k_idx_score, k_idx_topk, k_adec_sel, k_asel_b, k_hcup_mix, k_asel2_b, k_gconv_v, k_gconv_vstate, k_gscan_v, k_ple_b2_v, k_ple_hist_v, k_mvbf, k_gscan3, k_gemm_f32b;
 static int g1, old_att, old_scan;   // Q38_G1: first GEMM version (64 + 16-row expert tiles); Q38_OLDATT / Q38_OLDSCAN
 static int grp;
 static uint64_t *prof_ts; static const char *prof_nm[262144]; static int prof_n = -1;
@@ -600,9 +600,10 @@ static void mvf_b(const float *w, const float *x, uint32_t ldx, float *y, uint32
     D(&k_mvf_m, (N + 7) / 8, (T + 7) / 8, 256, &a, sizeof a);
     return;
   }
-  if (T > 4 && N >= 32) {   // tiled f32 GEMM (64 x 64 tiles); narrow outputs (N = 1 shared-expert gate) stay a wave per row
+  if (T > 4 && N >= 32) {   // tiled f32 GEMM (64 x 128 tiles for N >= 128, else 64 x 64); N = 1 stays a wave per row
     struct { const float *w, *x; float *y; uint32_t t, n, k, ldx, mode; } a = { w, x, y, T, N, K, ldx, mode };
-    D(&k_gemm_f32, (T + 63) / 64, (N + 63) / 64, 256, &a, sizeof a);
+    if (N >= 128 && getenv("Q38_F32B")) D(&k_gemm_f32b, (T + 63) / 64, (N + 127) / 128, 256, &a, sizeof a);
+    else D(&k_gemm_f32, (T + 63) / 64, (N + 63) / 64, 256, &a, sizeof a);
     return;
   }
   struct { const float *w, *x; float *y; uint32_t n, k, mode, ldx; } a = { w, x, y, N, K, mode, ldx };
@@ -1198,7 +1199,7 @@ int main(int argc, char **argv) {
     { &k_idx_prep, "k_idx_prep" }, { &k_idx_pool, "k_idx_pool" }, { &k_idx_score, "k_idx_score" }, { &k_idx_topk, "k_idx_topk" },
     { &k_adec_sel, "k_adec_sel" }, { &k_asel_b, "k_asel_b" }, { &k_hcup_mix, "k_hcup_mix" }, { &k_asel2_b, "k_asel2_b" },
     { &k_gconv_v, "k_gconv_v" }, { &k_gconv_vstate, "k_gconv_vstate" }, { &k_gscan_v, "k_gscan_v" }, { &k_ple_b2_v, "k_ple_b2_v" },
-    { &k_ple_hist_v, "k_ple_hist_v" }, { &k_mvbf, "k_mvbf" }, { &k_gscan3, "k_gscan3" } };
+    { &k_ple_hist_v, "k_ple_hist_v" }, { &k_mvbf, "k_mvbf" }, { &k_gscan3, "k_gscan3" }, { &k_gemm_f32b, "k_gemm_f32b" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
   { const hd_buf b[5] = { wbuf, arena, hostbuf, phostbuf, *hd_code_mem(code) }; hd_probe(q, &k_touch, b, 5); }
 

@@ -2235,3 +2235,47 @@ HD_KERNEL HD_BLOCK(256) void k_gscan3(gscan_args a) {
   #pragma unroll
   for (u32 i = 0; i < 16; i += 4) *(f32x4 *)(sp + i) = (f32x4){ s[i], s[i + 1], s[i + 2], s[i + 3] };
 }
+
+// f32 GEMM v2 (router / indexer, N >= 128): tile 64 tokens x 128 rows, 256 threads x (4 x 8) outputs, K staged by 32 in
+// LDS, operands read as b128. Same per-output order as k_gemm_f32 (k ascending, one FMA chain): identical results.
+HD_KERNEL HD_BLOCK(256) void k_gemm_f32b(gf_args a) {
+  HD_SHARED f32 Xs[32][64 + 4], Ws[32][128 + 4];
+  const u32 t = tid(), tx = t % 16, ty = t / 16;
+  const u32 m0 = bid() * 64, n0 = bidy() * 128;
+  f32 acc[4][8];
+  #pragma unroll
+  for (u32 i = 0; i < 4; i++) for (u32 j = 0; j < 8; j++) acc[i][j] = 0;
+  for (u32 k0 = 0; k0 < a.K; k0 += 32) {
+    sync();
+    for (u32 e = t; e < 64 * 8; e += 256) {
+      const u32 r = e / 8, c = (e % 8) * 4;
+      f32x4 xv = {0, 0, 0, 0};
+      if (m0 + r < a.T) xv = *(const f32x4 *)(a.x + (u64)(m0 + r) * a.ldx + k0 + c);
+      Xs[c][r] = xv.x; Xs[c + 1][r] = xv.y; Xs[c + 2][r] = xv.z; Xs[c + 3][r] = xv.w;
+    }
+    for (u32 e = t; e < 128 * 8; e += 256) {
+      const u32 r = e / 8, c = (e % 8) * 4;
+      f32x4 wv = {0, 0, 0, 0};
+      if (n0 + r < a.N) wv = *(const f32x4 *)(a.W + (u64)(n0 + r) * a.K + k0 + c);
+      Ws[c][r] = wv.x; Ws[c + 1][r] = wv.y; Ws[c + 2][r] = wv.z; Ws[c + 3][r] = wv.w;
+    }
+    sync();
+    #pragma unroll 4
+    for (u32 k = 0; k < 32; k++) {
+      const f32x4 x4 = *(const f32x4 *)&Xs[k][ty * 4];
+      const f32x4 w0 = *(const f32x4 *)&Ws[k][tx * 8], w1 = *(const f32x4 *)&Ws[k][tx * 8 + 4];
+      const f32 xr[4] = { x4.x, x4.y, x4.z, x4.w }, wr[8] = { w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w };
+      #pragma unroll
+      for (u32 i = 0; i < 4; i++)
+        #pragma unroll
+        for (u32 j = 0; j < 8; j++) acc[i][j] += xr[i] * wr[j];
+    }
+  }
+  #pragma unroll
+  for (u32 i = 0; i < 4; i++)
+    #pragma unroll
+    for (u32 j = 0; j < 8; j++) {
+      const u32 m = m0 + ty * 4 + i, n = n0 + tx * 8 + j;
+      if (m < a.T && n < a.N) epilogue(a.mode, acc[i][j], n, a.y + (u64)m * a.N, nullptr, nullptr, a.N);
+    }
+}
