@@ -1280,13 +1280,18 @@ int main(int argc, char **argv) {
       if (getenv("Q38_MS_BATCH")) { memcpy(SS[i].toks, pool + off, (size_t)len * 4); SS[i].pend = pool[off + len - 1]; plen[i] = len; }
       else sess_feed(i, pool + off, len);
     }
-    if (getenv("Q38_MS_BATCH")) {   // the prompts but their last token, packed into chunks of <= PT rows
-      uint32_t k0 = 0;
-      while (k0 < S) {
-        uint32_t k1 = k0, rows = 0, nn[64];
-        while (k1 < S && rows + plen[k1] - 1 <= PT) { nn[k1 - k0] = plen[k1] - 1; rows += plen[k1] - 1; k1++; }
-        prefill_multi(sid + k0, nn, k1 - k0);
-        k0 = k1;
+    if (getenv("Q38_MS_BATCH")) {   // the prompts but their last token, as pieces packed into chunks of <= PT rows (server policy)
+      uint32_t fed[64] = { 0 };
+      for (;;) {
+        uint32_t ids[64], nn[64], m = 0, rows = 0;
+        for (uint32_t i = 0; i < S && rows < PT; i++) {
+          const uint32_t todo = plen[i] - 1 - fed[i], n = todo < PT - rows ? todo : PT - rows;
+          if (!n) continue;
+          ids[m] = i; nn[m] = n; m++; rows += n;
+        }
+        if (!m) break;
+        prefill_multi(ids, nn, m);
+        for (uint32_t k = 0; k < m; k++) fed[ids[k]] += nn[k];
       }
     }
     hd_finish(q);
