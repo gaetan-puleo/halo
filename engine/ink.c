@@ -389,7 +389,7 @@ static void add(const float *x, const float *y, float *o, uint32_t n) {
 // Fast mode (INK_FAST=1): results need not be bit-identical to the exact engine. Kernels may reorder sums, change the
 // rounding of intermediates or run on another device (NPU). Accepted when ./ink-fast passes: same tokens as the
 // references, same top-1 and close logits on the long prompts. The default (exact) mode never takes these paths.
-static int ink_fast, fast_as; static hd_kernel k_q2hs;
+static int ink_fast, fast_as, fast_tab; static hd_kernel k_q2hs, k_tab_h, k_fa_h;
 static int dump_on;
 static void dsum(const char *name, uint32_t il, const float *p, uint32_t n) {
   if (!dump_on) return;
@@ -831,8 +831,8 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
       for (uint32_t i = 0; i < np_; i++) {
         const size_t r0 = sg_r0[pc[i].s] + pc[i].g0, x0 = pc[i].x0;
         struct { const float *rr, *sink, *relbias; float *dg; uint32_t pos0, t, lds; } a =
-          { P_rr + x0 * INK_NH * INK_NREL, P_S + r0 * INK_NH, y->relbias, P_dg + (x0 - B_nd) / 16 * ldd_, sg_p0[pc[i].s] + pc[i].g0, pc[i].n, INK_NH };
-        D(&k_tab_d, (pc[i].n + 15) / 16, INK_NH, 256, &a, sizeof a);
+          { P_rr + x0 * INK_NH * INK_NREL, P_S + r0 * INK_NH, y->relbias, P_dg + (x0 - B_nd) / 16 * ldd_ / (fast_tab ? 2 : 1), sg_p0[pc[i].s] + pc[i].g0, pc[i].n, INK_NH };
+        D(fast_tab ? &k_tab_h : &k_tab_d, (pc[i].n + 15) / 16, INK_NH, 256, &a, sizeof a);   // fast mode: f16 table (tiles packed at half the stride)
       }
       GE();
     }
@@ -840,8 +840,8 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
     for (uint32_t i = 0; i < np_; i++) {   // flash attention, output gate + bf16 fused
       const size_t r0 = sg_r0[pc[i].s] + pc[i].g0, x0 = pc[i].x0;
       struct { const float *q, *table; const _Float16 *kc, *vc; float *out; uint32_t pos0, t, swa; const float *g; uint16_t *ob; } a =
-        { P_qo + x0 * INK_QD, dgon ? P_dg + (x0 - B_nd) / 16 * ldd_ : P_tab + x0 * ldt, sg_kc[pc[i].s][slot], sg_vc[pc[i].s][slot], P_o + r0 * INK_QD, sg_p0[pc[i].s] + pc[i].g0, pc[i].n, ring_msk(il), P_G + r0 * INK_QD, P_ob + r0 * INK_QD };
-      D(dgon ? &k_fa_d : &k_fa_b, (pc[i].n + 15) / 16, INK_NKV, 96, &a, sizeof a);
+        { P_qo + x0 * INK_QD, dgon ? P_dg + (x0 - B_nd) / 16 * ldd_ / (fast_tab ? 2 : 1) : P_tab + x0 * ldt, sg_kc[pc[i].s][slot], sg_vc[pc[i].s][slot], P_o + r0 * INK_QD, sg_p0[pc[i].s] + pc[i].g0, pc[i].n, ring_msk(il), P_G + r0 * INK_QD, P_ob + r0 * INK_QD };
+      D(dgon ? fast_tab ? &k_fa_h : &k_fa_d : &k_fa_b, (pc[i].n + 15) / 16, INK_NKV, 96, &a, sizeof a);
     }
     GE();
   }
@@ -1361,6 +1361,9 @@ int main(int argc, char **argv) {
     hd_code *ac = hd_load(dev, ap);
     if (hd_kernel_get(ac, "k_gemm_as", &k_gemm_as)) DIE("kernel k_gemm_as missing in %s", ap);
     if (hd_kernel_get(ac, "k_moe_dn_as", &k_moe_dn_as) || hd_kernel_get(ac, "k_moe_gu_as", &k_moe_gu_as)) DIE("kernel k_moe_*_as missing in %s", ap);
+    // fast mode: relative table in f16 (k_tab_h / k_fa_h), +0.3-0.6 % of prefill. INK_FAST_TAB=0 / 1 forces it off / on
+    fast_tab = getenv("INK_FAST_TAB") ? atoi(getenv("INK_FAST_TAB")) != 0 : getenv("INK_FAST") != NULL;
+    if (fast_tab && (hd_kernel_get(code, "k_tab_h", &k_tab_h) || hd_kernel_get(code, "k_fa_h", &k_fa_h))) DIE("k_tab_h / k_fa_h");
     fast_as = getenv("INK_FAST") && !getenv("INK_FAST_BF");   // fast mode: block scale folded into f16 activations (k_q2hs, k_moe_*_fs)
     if (fast_as && (hd_kernel_get(ac, "k_moe_dn_fs", &k_moe_dn_as) || hd_kernel_get(ac, "k_moe_gu_fs", &k_moe_gu_as) || hd_kernel_get(code, "k_q2hs", &k_q2hs))) DIE("fast kernels missing");
     if (hd_kernel_get(ac, "k_moe_dn_as16", &k_moe_dn_as16) || hd_kernel_get(ac, "k_moe_gu_as16", &k_moe_gu_as16)) DIE("kernel k_moe_*_as16 missing in %s", ap);

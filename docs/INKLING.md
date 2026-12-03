@@ -49,14 +49,16 @@ Opt-in: results close to the exact engine, not identical (tokens may diverge, a 
 Acceptance: `./ink-fast` (top-1 of the exact engine on the 2241- and 11010-token prompts, KL <= 0.02).
 What it does: the per-32 block scale is folded into f16 activations (`k_q2hs`, `k_moe_gu_fs` / `k_moe_dn_fs`, the `fast`
 knob of `engine/gen_moe_asm.py`), so the expert WMMAs accumulate directly. Prompts under 64 tokens take the exact path.
+The relative table of the attention is stored in f16 (`k_tab_h` / `k_fa_h`, `INK_FAST_TAB=0` turns it off): alone it is
+within noise (+0.3 %), with the expert path +0.3 % on pp2048 and +0.6 % on the 11k prompt.
 
 | tok/s (IOMMU on) | exact | fast |
 |---|---|---|
-| prefill 512 / 2048 | 1743 / 2062 | n.m. / 2161 |
-| prompt 2241 / 11010 tokens | 1796 (2202 tokens) / 1880 | 1873 / 1974 |
+| prefill 512 / 2048 | 1754 / 2061 | 1830 / 2171 |
+| prompt 2241 / 11010 tokens | 1796 (2202 tokens) / 1887 | 1883 / 1985 |
 | 64 sessions, prefill | 2090 | n.m. (2134 before the last attention merge) |
 
-Deviation: KL 0.0066 on the 2241-token prompt (top-1 margin 0.06), logits moved by up to 4.6 on the 11k prompt (margin
+Deviation: KL 0.0025 (0.0066 without the f16 table) on the 2241-token prompt (top-1 margin 0.06), logits moved by up to 4.6 on the 11k prompt (margin
 25); the tokens of iref2 diverge after 59 of 64. `INK_FAST_BF=1|2` are simulations of lower-precision operands.
 Not tested with `ink-serve` / `ink-chat`.
 
