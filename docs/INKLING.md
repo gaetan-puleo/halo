@@ -44,7 +44,7 @@ The batched multi-session decode is batch-invariant: a session gives exactly the
 
 - Decode (23 ms/token): BF16 attention weights packed losslessly to 12 bits (8.9 ms), NVFP4 experts (7.5 ms), packed BF16
   experts (1.7 ms), lm_head screened by a 5-bit + 3-bit copy with exact recompute of the candidates (1.5 ms), small kernels
-  (~3.4 ms). The big kernels run at ~210-220 GB/s: the remaining headroom is the small kernels (~45-47 tok/s ceiling).
+  (~3.3 -> 2.0 ms: fused mix + norm and conv + prep kernels with their loads up front, see docs/STRIX.md). The big kernels run at ~210-220 GB/s: the remaining headroom is the small kernels (~45-47 tok/s ceiling).
 - Prefill (2048 tokens, 1.25 s): NVFP4 expert GEMMs with SITU + q8 fused in the epilogue (~0.5 s), flash attention
   (0.18 s), dense GEMM in assembly (0.18 s), relative-bias table (0.07 s), small kernels.
 - Multi-session decode: bound by the expert weight reads (all experts are touched beyond ~32 sessions).
