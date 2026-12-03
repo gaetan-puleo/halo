@@ -330,12 +330,12 @@ HD_KERNEL HD_BLOCK(128) void k_prep(prep_args a) {
 
 // ---------------------------------------------------------------- attention (decode): grid 24 heads, 256 threads
 struct attn_args { const f32 *q, *table; const f16 *kc, *vc; f32 *out; u32 pos, swa; };
-HD_KERNEL HD_BLOCK(256) void k_attn(attn_args a) {
+HD_DEV void attn_body(const attn_args &a, u32 h) {
   HD_SHARED f32 s[INK_ATTN_LDS];
   HD_SHARED f32 qs[INK_HD];
   HD_SHARED f32 red[8];
   HD_SHARED f32 part[2][INK_HD];
-  const u32 h = bid(), t = tid(), g = h / (INK_NH / INK_NKV);
+  const u32 t = tid(), g = h / (INK_NH / INK_NKV);
   const u32 msk = a.swa ? a.swa : 0xffffffffu;   // swa = ring mask of the sliding-window cache, 0 = full attention
   const u32 lo = a.swa && a.pos >= INK_SWA ? a.pos - (INK_SWA - 1) : 0, n = a.pos + 1 - lo;
   if (t < INK_HD) qs[t] = a.q[h * INK_HD + t];
@@ -377,14 +377,14 @@ HD_KERNEL HD_BLOCK(256) void k_attn(attn_args a) {
   sync();
   if (t < INK_HD) a.out[h * INK_HD + t] = (part[0][t] + part[1][t]) / sum;
 }
+HD_KERNEL HD_BLOCK(256) void k_attn(attn_args a) { attn_body(a, bid()); }
 // same kernel with the scores in a global buffer [head][MAXCTX] instead of the LDS: contexts above INK_ATTN_LDS keys
 struct attng_args { const f32 *q, *table; const f16 *kc, *vc; f32 *out; u32 pos, swa; f32 *sbuf; };
-HD_KERNEL HD_BLOCK(256) void k_attn_g(attng_args a) {
-  f32 *s = a.sbuf + (u64)bid() * INK_MAXCTX;
+HD_DEV void attn_body_g(const attng_args &a, u32 h, f32 *s) {
   HD_SHARED f32 qs[INK_HD];
   HD_SHARED f32 red[8];
   HD_SHARED f32 part[2][INK_HD];
-  const u32 h = bid(), t = tid(), g = h / (INK_NH / INK_NKV);
+  const u32 t = tid(), g = h / (INK_NH / INK_NKV);
   const u32 msk = a.swa ? a.swa : 0xffffffffu;   // swa = ring mask of the sliding-window cache, 0 = full attention
   const u32 lo = a.swa && a.pos >= INK_SWA ? a.pos - (INK_SWA - 1) : 0, n = a.pos + 1 - lo;
   if (t < INK_HD) qs[t] = a.q[h * INK_HD + t];
@@ -426,6 +426,7 @@ HD_KERNEL HD_BLOCK(256) void k_attn_g(attng_args a) {
   sync();
   if (t < INK_HD) a.out[h * INK_HD + t] = (part[0][t] + part[1][t]) / sum;
 }
+HD_KERNEL HD_BLOCK(256) void k_attn_g(attng_args a) { attn_body_g(a, bid(), a.sbuf + (u64)bid() * INK_MAXCTX); }
 
 // ---------------------------------------------------------------- elementwise
 HD_KERNEL HD_BLOCK(256) void k_gate(f32 *o, const f32 *G, u32 n) {
@@ -540,7 +541,7 @@ HD_KERNEL HD_BLOCK(256) void k_combine(const f32 *dn, const f32 *w, f32 *out) {
 }
 
 // ---------------------------------------------------------------- lm head: softcap + argmax over the real vocab (1 WG 1024)
-HD_KERNEL HD_BLOCK(1024) void k_argmax(f32 *logits, u32 *tok) {
+HD_DEV void argmax_body(f32 *logits, u32 *tok) {
   HD_SHARED f32 bv[32]; HD_SHARED u32 bi[32];
   const u32 t = tid();
   f32 best = -3.0e38f; u32 bidx = 0;
@@ -562,6 +563,7 @@ HD_KERNEL HD_BLOCK(1024) void k_argmax(f32 *logits, u32 *tok) {
     tok[0] = bidx;
   }
 }
+HD_KERNEL HD_BLOCK(1024) void k_argmax(f32 *logits, u32 *tok) { argmax_body(logits, tok); }
 
 // ======================================================================== batched (prefill) kernels
 // per-token variants: grid.x or grid.y = token
@@ -747,10 +749,10 @@ struct prepb_args {
   const f32 *Q, *K, *V, *R, *sink, *qclip, *relclip, *relbias;
   f32 *qo, *table; f16 *kc, *vc; u32 pos0, full, ldq, ldr, lds, msk;
 };
-HD_KERNEL HD_BLOCK(128) void k_prep_b(prepb_args a) {
+HD_DEV void prepb_body(const prepb_args &a, u32 tk) {
   HD_SHARED f32 red[4];
   HD_SHARED f32 r[INK_NREL];
-  const u32 h = bid(), d = tid(), tk = bidy(), pos = a.pos0 + tk;
+  const u32 h = bid(), d = tid(), pos = a.pos0 + tk;
   f32 tau = 1.0f;
   if (a.full) {
     f32 tt = (f32)pos * 1.0f + 1.0f;
@@ -791,6 +793,7 @@ HD_KERNEL HD_BLOCK(128) void k_prep_b(prepb_args a) {
     tb[e] = v - sk;
   }
 }
+HD_KERNEL HD_BLOCK(128) void k_prep_b(prepb_args a) { prepb_body(a, bidy()); }
 // attention: grid (24, T); same math as k_attn per query
 struct attnb_args { const f32 *q, *table; const f16 *kc, *vc; f32 *out; u32 pos0, swa; };
 HD_KERNEL HD_BLOCK(256) void k_attn_b(attnb_args a) {
@@ -1618,7 +1621,7 @@ HD_KERNEL HD_BLOCK(256) void k_ctl_o_b(const f32 *cur, const f32 *msg, const bf1
 // (from the conv state for the first tile). Tile 0 also writes the new state (it is the only reader of the old one).
 // x(t) = cur[t * ldc + c], or, when dn != null, the MoE combine of token t (same expression as k_combine_b).
 // out[t * C + c] = conv(x) (same expression as k_conv_b), + res[t * C + c] when res != null (same as k_add).
-struct convp_args { const f32 *cur, *w, *dyn; f32 *st, *out; const f32 *dn, *ew, *res; u32 C, nh, T, ldc, ldd; };
+struct convp_args { const f32 *cur, *w, *dyn; f32 *st, *out; const f32 *dn, *ew, *res; u32 C, nh, T, ldc, ldd; const u64 *stp; u32 soff; };
 HD_DEV f32 convp_x(const convp_args &a, u32 c, i32 t) {
   if (t < 0) return a.st[c * 3 + (u32)(t + 3)];
   if (a.dn) {
@@ -1636,6 +1639,25 @@ HD_KERNEL HD_BLOCK(256) void k_conv_p(convp_args a) {
   const i32 t0 = (i32)(bidy() * TT), t1 = t0 + (i32)TT < (i32)a.T ? t0 + (i32)TT : (i32)a.T;
   const f32 w0 = a.w[c * 4 + 0], w1 = a.w[c * 4 + 1], w2 = a.w[c * 4 + 2], w3 = a.w[c * 4 + 3];
   const u32 h = a.dyn ? c / (a.C / a.nh) : 0;
+  if (a.stp) {   // rows of different sequences (batched decode): one token each, with its own state (stp[t] + soff)
+    for (i32 t = t0; t < t1; t++) {
+      f32 *st = (f32 *)a.stp[t] + a.soff;
+      const f32 x0 = st[c * 3 + 0], x1 = st[c * 3 + 1], x2 = st[c * 3 + 2], x3 = convp_x(a, c, t);
+      f32 o = 0;
+      o += x0 * w0; o += x1 * w1; o += x2 * w2; o += x3 * w3;
+      f32 n = 5.0f;
+      if (a.dyn) {
+        const f32 *dd = a.dyn + (u64)t * a.ldd + h * 4;
+        o += x3 * dd[0]; o += x2 * dd[1]; o += x1 * dd[2]; o += x0 * dd[3];
+        n = 9.0f;
+      }
+      f32 r = (x3 + o) * (1.0f / __builtin_sqrtf(n));
+      if (a.res) { const f32 rv = a.res[(u64)t * a.C + c]; asm("" : "+v"(r)); r = rv + r; }
+      a.out[(u64)t * a.C + c] = r;
+      st[c * 3 + 0] = x1; st[c * 3 + 1] = x2; st[c * 3 + 2] = x3;
+    }
+    return;
+  }
   f32 x0 = convp_x(a, c, t0 - 3), x1 = convp_x(a, c, t0 - 2), x2 = convp_x(a, c, t0 - 1);
   for (i32 t = t0; t < t1; t++) {
     const f32 x3 = convp_x(a, c, t);
@@ -1760,3 +1782,28 @@ HD_KERNEL HD_BLOCK(256) void k_rmsnorm_bb(const f32 *x, const f32 *w, bf16 *y, u
   const f32 sc = 1.0f / __builtin_sqrtf(s / INK_D + INK_EPS);
   for (u32 i = 0; i < 9; i++) { f32 o = (v[i] * sc) * w[t + i * 256]; asm("" : "+v"(o)); y[t + i * 256] = (bf16)f2bf(o); }
 }
+
+// ======================================================================== batched decode of independent sequences
+// Row r of the batch is one token of its own sequence: position posv[r], caches kct[r] / vct[r] (this slot).
+struct prepm_args { prepb_args p; const u64 *kct, *vct; const u32 *posv; };
+HD_KERNEL HD_BLOCK(128) void k_prep_m(prepm_args m) {
+  const u32 r = bidy();
+  prepb_args a = m.p;
+  a.kc = (f16 *)m.kct[r]; a.vc = (f16 *)m.vct[r];
+  a.pos0 = m.posv[r] - r;   // prepb_body uses pos0 + row
+  prepb_body(a, r);
+}
+struct attnm_args { const f32 *q, *table; const u64 *kct, *vct; f32 *out; const u32 *posv; u32 swa; f32 *sbuf; u32 sctx; };
+HD_KERNEL HD_BLOCK(256) void k_attn_m(attnm_args m) {
+  const u32 r = bidy();
+  const attn_args a = { m.q + (u64)r * INK_QD, m.table + (u64)r * INK_NH * (INK_EXT + 1), (const f16 *)m.kct[r], (const f16 *)m.vct[r],
+                        m.out + (u64)r * INK_QD, m.posv[r], m.swa };
+  attn_body(a, bid());
+}
+HD_KERNEL HD_BLOCK(256) void k_attn_mg(attnm_args m) {   // scores in a global buffer: any context length
+  const u32 r = bidy();
+  const attng_args a = { m.q + (u64)r * INK_QD, m.table + (u64)r * INK_NH * (INK_EXT + 1), (const f16 *)m.kct[r], (const f16 *)m.vct[r],
+                         m.out + (u64)r * INK_QD, m.posv[r], m.swa, m.sbuf };
+  attn_body_g(a, bid(), m.sbuf + ((u64)r * INK_NH + bid()) * m.sctx);
+}
+HD_KERNEL HD_BLOCK(1024) void k_argmax_m(f32 *logits, u32 *tok, u32 ld) { argmax_body(logits + (u64)bid() * ld, tok + bid()); }

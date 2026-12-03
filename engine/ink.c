@@ -104,8 +104,8 @@ static const float *tok_norm, *out_norm, *out_res_q;
 // per cache slot state
 static _Float16 *kc[INK_NSLOT], *vc[INK_NSLOT];
 // sliding-window slots keep a ring of INK_SWR positions (window 1024 + one prefill chunk), full slots INK_MAXCTX
-#define INK_SWR 4096u
-static inline uint32_t ring_msk(uint32_t il) { return ink_is_swa(il) ? INK_SWR - 1 : 0; }
+static uint32_t swr = 4096, sctx = INK_MAXCTX;   // ring size (power of 2 >= 1024 + prefill chunk), full-slot rows
+static inline uint32_t ring_msk(uint32_t il) { return ink_is_swa(il) ? swr - 1 : 0; }
 static float *cs[INK_NSLOT];
 
 static void load_model(void) {
@@ -170,7 +170,7 @@ static void load_model(void) {
 static hd_kernel k_embed, k_rmsnorm, k_mix, k_control, k_mv_bf16, k_mv_f32, k_conv, k_prep, k_attn, k_gate, k_add,
                  k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax, k_ctl_h, k_ctl_o, k_head_q, k_head_s1, k_head_t1, k_head_s2, k_head_t, k_head_x, k_mv_p12, k_mv_p12x, k_xperm,
                  k_embed_b, k_rmsnorm_b, k_mix_b, k_control_b, k_gemm_bf16, k_mv_f32_b, k_conv_b, k_prep_b, k_attn_b, k_gate_b,
-                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as, k_conv_p, k_router_mm, k_sort_count, k_sort_scan, k_sort_scatter, k_ctl_o_t, k_moe_gu_nv, k_moe_gu_nv16, k_rmsnorm_bb;
+                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as, k_conv_p, k_router_mm, k_sort_count, k_sort_scan, k_sort_scatter, k_ctl_o_t, k_moe_gu_nv, k_moe_gu_nv16, k_rmsnorm_bb, k_prep_m, k_attn_m, k_attn_mg, k_argmax_m;
 // INK_PROF: per-kernel GPU time (timestamp after every dispatch)
 static uint64_t *prof_ts; static const char *prof_nm[65536]; static int prof_n = -1;
 // GB()..GE(): the dispatches in between are independent (no barrier between them, they overlap on the GPU)
@@ -348,11 +348,11 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
   GE();
   {
     struct { const float *Q, *K, *V, *R, *sink, *qclip, *relclip, *relbias; float *qo, *table; _Float16 *kc, *vc; uint32_t pos, full, msk; } a =
-      { Qb, Kb, Vb, Rb, Sb, y->qclip, y->relclip, y->relbias, qo, table, kc[slot], vc[slot], pos, (uint32_t)!swa, swa ? INK_SWR - 1 : 0xffffffffu };
+      { Qb, Kb, Vb, Rb, Sb, y->qclip, y->relclip, y->relbias, qo, table, kc[slot], vc[slot], pos, (uint32_t)!swa, swa ? swr - 1 : 0xffffffffu };
     D(&k_prep, INK_NH, 1, 128, &a, sizeof a);
   }
-  dsum("Qcur", slot, qo, INK_QD); dsum16("Kcur", slot, kc[slot] + (size_t)(pos & (swa ? INK_SWR - 1 : 0xffffffffu)) * INK_KVD, INK_KVD);
-  dsum16("Vcur", slot, vc[slot] + (size_t)(pos & (swa ? INK_SWR - 1 : 0xffffffffu)) * INK_KVD, INK_KVD);
+  dsum("Qcur", slot, qo, INK_QD); dsum16("Kcur", slot, kc[slot] + (size_t)(pos & (swa ? swr - 1 : 0xffffffffu)) * INK_KVD, INK_KVD);
+  dsum16("Vcur", slot, vc[slot] + (size_t)(pos & (swa ? swr - 1 : 0xffffffffu)) * INK_KVD, INK_KVD);
   if (dump_on && getenv("INK_DUMPKV") && !swa) for (uint32_t c0 = 0; c0 <= pos; c0 += 256) {   // full-attention slots only   // cache hashes per 256 positions
     const uint32_t nn = (pos + 1 - c0 < 256 ? pos + 1 - c0 : 256) * INK_KVD; char nm[32];
     snprintf(nm, sizeof nm, "K@%u", c0); dsum16(nm, slot, kc[slot] + (size_t)c0 * INK_KVD, nn);
@@ -542,12 +542,19 @@ static void conv_b(const float *cur, uint32_t ldc, const float *w, const float *
 }
 
 // parallel conv over the tokens, optionally on the MoE combine (dn, ew) and plus a residual (res); out != cur
+// batched decode of independent sequences (MS): row r = one token of the sequence in session table entry r
+static int MS; static uint32_t SMAX, M_maxpos;
+static uint64_t *M_kct, *M_vct, *M_cst; static uint32_t *M_pos, *M_tok; static float *M_lg, *M_sbuf;
 static void conv_p(const float *cur, uint32_t ldc, const float *w, const float *dyn, float *st, float *out, uint32_t C, uint32_t nh, uint32_t T,
                    const float *dn, const float *ew, const float *res) {
-  struct { const float *cur, *w, *dyn; float *st, *out; const float *dn, *ew, *res; uint32_t c, nh, t, ldc, ldd; } a =
-    { cur, w, dyn, st, out, dn, ew, res, C, nh, T, ldc, INK_NCONV * INK_NKV };
+  struct { const float *cur, *w, *dyn; float *st, *out; const float *dn, *ew, *res; uint32_t c, nh, t, ldc, ldd; const uint64_t *stp; uint32_t soff; } a =
+    { cur, w, dyn, st, out, dn, ew, res, C, nh, T, ldc, INK_NCONV * INK_NKV, NULL, 0 };
+  if (MS) {   // st encodes slot * 2^32 + float offset within the slot's conv state (see CONVST)
+    const uint64_t e = (uint64_t)(uintptr_t)st; a.st = NULL; a.stp = M_cst + (e >> 32) * SMAX; a.soff = (uint32_t)e;
+  }
   D(&k_conv_p, (C + 255) / 256, (T + 31) / 32, 256, &a, sizeof a);
 }
+#define CONVST(OFF) (MS ? (float *)(uintptr_t)(((uint64_t)slot << 32) | (uint64_t)((OFF) * 3)) : cs[slot] + (OFF) * 3)
 static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *bl, const float *msg, float *out, uint32_t pos0, uint32_t T) {
   const layer *y = &L[il];
   const int swa = ink_is_swa(il);
@@ -577,12 +584,23 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
   if (!swa) { gemm(ib[1], y->kconvp, P_dk, 32, T, 32, INK_D); gemm(ib[2], y->vconvp, P_dv, 32, T, 32, INK_D); }
   GE();
   GB();
-  conv_p(P_Kp, INK_KVD, y->kconv, swa ? NULL : P_dk, cs[slot] + INK_CS_K * 3, P_K, INK_KVD, INK_NKV, T, NULL, NULL, NULL);
-  conv_p(P_Vp, INK_KVD, y->vconv, swa ? NULL : P_dv, cs[slot] + INK_CS_V * 3, P_V, INK_KVD, INK_NKV, T, NULL, NULL, NULL);
+  conv_p(P_Kp, INK_KVD, y->kconv, swa ? NULL : P_dk, CONVST(INK_CS_K), P_K, INK_KVD, INK_NKV, T, NULL, NULL, NULL);
+  conv_p(P_Vp, INK_KVD, y->vconv, swa ? NULL : P_dv, CONVST(INK_CS_V), P_V, INK_KVD, INK_NKV, T, NULL, NULL, NULL);
   GE();
+  typedef struct { const float *Q, *K, *V, *R, *sink, *qclip, *relclip, *relbias; float *qo, *table; _Float16 *kc, *vc; uint32_t pos0, full, ldq, ldr, lds, msk; } prepa;
+  if (MS) {   // batched decode: per-row position and caches; decode attention per row, then gate + bf16
+    struct { prepa p; const uint64_t *kct, *vct; const uint32_t *posv; } a =
+      { { P_Q, P_K, P_V, P_R, P_S, y->qclip, y->relclip, y->relbias, P_qo, P_tab, NULL, NULL, 0, (uint32_t)!swa, INK_QD, INK_NREL * INK_NH, INK_NH, swa ? swr - 1 : 0xffffffffu },
+        M_kct + (size_t)slot * SMAX, M_vct + (size_t)slot * SMAX, M_pos };
+    D(&k_prep_m, INK_NH, T, 128, &a, sizeof a);
+    struct { const float *q, *table; const uint64_t *kct, *vct; float *out; const uint32_t *posv; uint32_t swa; float *sbuf; uint32_t sctx; } b =
+      { P_qo, P_tab, M_kct + (size_t)slot * SMAX, M_vct + (size_t)slot * SMAX, P_o, M_pos, ring_msk(il), M_sbuf, sctx };
+    D(!swa && M_maxpos + 1 > INK_ATTN_LDS ? &k_attn_mg : &k_attn_m, INK_NH, T, 256, &b, sizeof b);
+    { struct { float *o; const float *g; uint32_t ldg; } g = { P_o, P_G, INK_QD }; D(&k_gate_b, INK_QD / 256, T, 256, &g, sizeof g); }
+    f2bf_b(P_o, INK_QD, P_ob, T, INK_QD);
+  } else {
   {
-    struct { const float *Q, *K, *V, *R, *sink, *qclip, *relclip, *relbias; float *qo, *table; _Float16 *kc, *vc; uint32_t pos0, full, ldq, ldr, lds, msk; } a =
-      { P_Q, P_K, P_V, P_R, P_S, y->qclip, y->relclip, y->relbias, P_qo, P_tab, kc[slot], vc[slot], pos0, (uint32_t)!swa, INK_QD, INK_NREL * INK_NH, INK_NH, swa ? INK_SWR - 1 : 0xffffffffu };
+    prepa a = { P_Q, P_K, P_V, P_R, P_S, y->qclip, y->relclip, y->relbias, P_qo, P_tab, kc[slot], vc[slot], pos0, (uint32_t)!swa, INK_QD, INK_NREL * INK_NH, INK_NH, swa ? swr - 1 : 0xffffffffu };
     D(&k_prep_b, INK_NH, T, 128, &a, sizeof a);
   }
   {
@@ -590,12 +608,13 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
       { P_qo, P_tab, kc[slot], vc[slot], P_o, pos0, T, ring_msk(il), P_G, P_ob };   // output gate + bf16 fused
     D(&k_fa_b, (T + 15) / 16, INK_NKV, 96, &a, sizeof a);
   }
+  }
 
   gemm(P_ob, y->wo, P_a, INK_D, T, INK_D, INK_QD);
 
   float *ffn_inp;
-  if (ip % INK_BLK == 0) { conv_p(P_a, INK_D, y->aconv, NULL, cs[slot] + INK_CS_A * 3, P_ffi, INK_D, 1, T, NULL, NULL, NULL); bl->b[bl->n++] = inpSA; ffn_inp = P_ffi; }
-  else { conv_p(P_a, INK_D, y->aconv, NULL, cs[slot] + INK_CS_A * 3, P_ffi, INK_D, 1, T, NULL, NULL, inpSA); ffn_inp = P_ffi; }
+  if (ip % INK_BLK == 0) { conv_p(P_a, INK_D, y->aconv, NULL, CONVST(INK_CS_A), P_ffi, INK_D, 1, T, NULL, NULL, NULL); bl->b[bl->n++] = inpSA; ffn_inp = P_ffi; }
+  else { conv_p(P_a, INK_D, y->aconv, NULL, CONVST(INK_CS_A), P_ffi, INK_D, 1, T, NULL, NULL, inpSA); ffn_inp = P_ffi; }
   mix_b(bl->b, bl->n, ffn_inp, y->ffn_res_q, 1, P_mb, T);
   const float *m = P_mb;
   if (msg) { control_b(P_mb, INK_D, msg + 3 * INK_D, 4 * INK_D, y, 3, P_in[0], T); m = P_in[0]; }
@@ -656,7 +675,7 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
       MOE_MM(&k_moe_mm_nv, &k_moe_mm_nv16, y->dn, y->dn_s, P_xq2, P_xd2, P_dn, INK_D, INK_FF, 0);
     }
   }
-  conv_p(NULL, 0, y->fconv, NULL, cs[slot] + INK_CS_F * 3, out, INK_D, 1, T, P_dn, P_ew, ffn_inp);   // combine + conv + residual
+  conv_p(NULL, 0, y->fconv, NULL, CONVST(INK_CS_F), out, INK_D, 1, T, P_dn, P_ew, ffn_inp);   // combine + conv + residual
   return out;
 }
 
@@ -684,7 +703,8 @@ static void prefill_chunk(const uint32_t *tk, uint32_t T, uint32_t pos0) {
   for (uint32_t il = INK_LE; il < INK_NPHYS; il++) { cur = visit_b(il, il, il, cur, &bl, NULL, P_x[v], pos0, T); v++; }
 }
 static void prefill(const uint32_t *tk, uint32_t n, uint32_t pos0) {
-  for (uint32_t off = 0; off < n; off += PT) { prefill_chunk(tk + off, n - off < PT ? n - off : PT, pos0 + off); hd_finish(q); }
+  const uint32_t ch = PT < swr - 1024 ? PT : swr - 1024;   // the ring must hold the window + one chunk
+  for (uint32_t off = 0; off < n; off += ch) { prefill_chunk(tk + off, n - off < ch ? n - off : ch, pos0 + off); hd_finish(q); }
 }
 static void prefill_alloc(void) {
   for (int i = 0; i < INK_NSLOT + 2; i++) P_x[i] = dalloc((size_t)PT * INK_D * 4);
@@ -707,6 +727,79 @@ static void prefill_alloc(void) {
 
 static void reset_state(void) {
   for (uint32_t s = 0; s < INK_NSLOT; s++) memset(cs[s], 0, (size_t)INK_CS_N * 3 * 4);
+}
+
+// ============================================================ sessions (independent sequences) + batched decode
+typedef struct { _Float16 *kc[INK_NSLOT], *vc[INK_NSLOT]; float *cs[INK_NSLOT]; uint32_t pos, pend; } sess;
+static sess *SS; static uint32_t NSESS;
+static size_t sess_bytes(void) { return ((size_t)40 * swr + (size_t)8 * sctx) * INK_KVD * 2 * 2 + (size_t)INK_NSLOT * (INK_CS_N * 3 * 4 + 256) + 4096; }
+static void sess_alloc(uint32_t n) {
+  SS = calloc(n, sizeof *SS); NSESS = n;
+  for (uint32_t i = 0; i < n; i++)
+    for (uint32_t s = 0; s < INK_NSLOT; s++) {
+      const uint32_t il = s < INK_NPHYS ? s : INK_LS + (s - INK_NPHYS) % INK_NCORE, rows = ink_is_swa(il) ? swr : sctx;
+      SS[i].kc[s] = dalloc((size_t)rows * INK_KVD * 2); SS[i].vc[s] = dalloc((size_t)rows * INK_KVD * 2);
+      SS[i].cs[s] = dalloc((size_t)INK_CS_N * 3 * 4);
+    }
+}
+static void sess_use(uint32_t i) { memcpy(kc, SS[i].kc, sizeof kc); memcpy(vc, SS[i].vc, sizeof vc); memcpy(cs, SS[i].cs, sizeof cs); }
+static void sess_reset(uint32_t i) { for (uint32_t s = 0; s < INK_NSLOT; s++) memset(SS[i].cs[s], 0, (size_t)INK_CS_N * 3 * 4); SS[i].pos = 0; }
+// prompt: all but the last token through the prefill; the last one is the pending input of the next decode step
+static void sess_feed(uint32_t i, const uint32_t *tk, uint32_t n) {
+  sess_use(i);
+  if (n > 1) prefill(tk, n - 1, SS[i].pos);
+  SS[i].pos += n - 1; SS[i].pend = tk[n - 1];
+}
+static void forward_m(uint32_t S) {   // rows = sessions; P_tok / M_pos / tables set by step()
+  { struct { const void *e; const float *w; const uint32_t *t; float *o; } a = { tok_embd, tok_norm, P_tok, P_x[0] }; D(&k_embed_b, S, 1, 256, &a, sizeof a); }
+  MS = 1;
+  float *cur = P_x[0];
+  int v = 1;
+  blist bl = { .n = 0 };
+  for (uint32_t il = 0; il < INK_LS; il++) { cur = visit_b(il, il, il, cur, &bl, NULL, P_x[v], 0, S); v++; }
+  float *prelude = cur; const blist pre = bl;
+  for (uint32_t pass = 0; pass < INK_NPASS; pass++) {
+    blist bank = { .n = 0 }; float *bank_out = NULL;
+    if (pass > 0) {
+      for (int i = pre.n + 1; i < bl.n; i++) bank.b[bank.n++] = bl.b[i];
+      bank_out = cur; cur = prelude; bl = pre;
+    }
+    for (uint32_t ip = INK_LS; ip < INK_LE; ip++) {
+      const uint32_t slot = pass == 0 ? ip : INK_NPHYS + (pass - 1) * INK_NCORE + (ip - INK_LS);
+      if (pass == 0) { cur = visit_b(ip, slot, ip, cur, &bl, NULL, P_x[v], 0, S); v++; continue; }
+      mix_b(bank.b, bank.n, bank_out, L[ip].msg_q, 4, P_msg, S);
+      cur = visit_b(ip, slot, ip, cur, &bl, P_msg, P_x[v], 0, S); v++;
+    }
+  }
+  for (uint32_t il = INK_LE; il < INK_NPHYS; il++) { cur = visit_b(il, il, il, cur, &bl, NULL, P_x[v], 0, S); v++; }
+  MS = 0;
+  mix_b(bl.b, bl.n, cur, out_res_q, 1, P_mb, S);
+  rms_b(P_mb, INK_D, out_norm, P_mn, S);
+  f2bf_b(P_mn, INK_D, P_b[0], S, INK_D);
+  gemm(P_b[0], lm_head, M_lg, INK_V, S, INK_V, INK_D);
+  { struct { float *l; uint32_t *t; uint32_t ld; } a = { M_lg, M_tok, INK_V }; D(&k_argmax_m, S, 1, 1024, &a, sizeof a); }
+}
+// one greedy decode step for the sessions sid[0..S): feeds each pending token, leaves the next one pending
+static void step(const uint32_t *sid, uint32_t S) {
+  M_maxpos = 0;
+  for (uint32_t r = 0; r < S; r++) {
+    const sess *e = &SS[sid[r]];
+    P_tok[r] = e->pend; M_pos[r] = e->pos; if (e->pos > M_maxpos) M_maxpos = e->pos;
+    for (uint32_t sl = 0; sl < INK_NSLOT; sl++) {
+      M_kct[(size_t)sl * SMAX + r] = (uint64_t)(uintptr_t)e->kc[sl]; M_vct[(size_t)sl * SMAX + r] = (uint64_t)(uintptr_t)e->vc[sl];
+      M_cst[(size_t)sl * SMAX + r] = (uint64_t)(uintptr_t)e->cs[sl];
+    }
+  }
+  forward_m(S); hd_finish(q);
+  for (uint32_t r = 0; r < S; r++) { sess *e = &SS[sid[r]]; e->pos++; e->pend = M_tok[r]; }
+}
+static void ms_alloc(uint32_t smax) {
+  SMAX = smax;
+  hd_buf b; const size_t tb = (size_t)INK_NSLOT * smax * 8;
+  if (hd_alloc(dev, 3 * tb + 2 * smax * 4 + 4096, HD_MEM_UNCACHED, &b)) DIE("ms tables");
+  M_kct = b.ptr; M_vct = M_kct + (size_t)INK_NSLOT * smax; M_cst = M_vct + (size_t)INK_NSLOT * smax;
+  M_pos = (uint32_t *)(M_cst + (size_t)INK_NSLOT * smax); M_tok = M_pos + smax;
+  M_lg = dalloc((size_t)smax * INK_V * 4); M_sbuf = dalloc((size_t)smax * INK_NH * sctx * 4);
 }
 
 
@@ -848,8 +941,11 @@ int main(int argc, char **argv) {
   dev = hd_open();
   q = hd_queue_create(dev);
   const size_t wbytes = G.size - G.data_off;
-  const size_t extra = ((size_t)40 * INK_SWR + (size_t)8 * INK_MAXCTX) * INK_KVD * 2 * 2 + ((size_t)1024 << 20) + (size_t)INK_V * INK_D + ((size_t)16 << 20) + ((size_t)9 << 30) + (size_t)PT * ((size_t)3 << 20);
-  if (hd_alloc(dev, wbytes + extra, HD_MEM_CACHED, &arena)) DIE("arena alloc (%zu MiB)", (wbytes + extra) >> 20);
+  const uint32_t ms_n = getenv("INK_MS") ? (uint32_t)atoi(getenv("INK_MS")) : 0;   // INK_MS=S: S independent sessions, batched decode
+  if (ms_n) { swr = 2048; sctx = getenv("INK_SCTX") ? (uint32_t)atoi(getenv("INK_SCTX")) : 8192; if (ms_n > PT) DIE("INK_MS > %u", PT); }
+  const size_t extra = ((size_t)40 * swr + (size_t)8 * sctx) * INK_KVD * 2 * 2 + ((size_t)1024 << 20) + (size_t)INK_V * INK_D + ((size_t)16 << 20) + ((size_t)9 << 30) + (size_t)PT * ((size_t)3 << 20);
+  const size_t ms_extra = ms_n ? ms_n * sess_bytes() + (size_t)ms_n * INK_V * 4 + (size_t)ms_n * INK_NH * sctx * 4 + ((size_t)64 << 20) : 0;
+  if (hd_alloc(dev, wbytes + extra + ms_extra, HD_MEM_CACHED, &arena)) DIE("arena alloc (%zu MiB)", (wbytes + extra) >> 20);
   double t0 = now();
   wbase = dalloc(wbytes);
   {   // copy the data section in chunks (page cache -> GTT)
@@ -889,7 +985,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   for (uint32_t s = 0; s < INK_NSLOT; s++) {
-    const uint32_t il = s < INK_NPHYS ? s : INK_LS + (s - INK_NPHYS) % INK_NCORE, rows = ink_is_swa(il) ? INK_SWR : INK_MAXCTX;
+    const uint32_t il = s < INK_NPHYS ? s : INK_LS + (s - INK_NPHYS) % INK_NCORE, rows = ink_is_swa(il) ? swr : sctx;
     kc[s] = dalloc((size_t)rows * INK_KVD * 2);
     vc[s] = dalloc((size_t)rows * INK_KVD * 2);
     cs[s] = dalloc((size_t)INK_CS_N * 3 * 4);
@@ -921,7 +1017,7 @@ int main(int argc, char **argv) {
     { &k_embed_b, "k_embed_b" }, { &k_rmsnorm_b, "k_rmsnorm_b" }, { &k_mix_b, "k_mix_b" }, { &k_control_b, "k_control_b" },
     { &k_gemm_bf16, "k_gemm_bf16" }, { &k_mv_f32_b, "k_mv_f32_b" }, { &k_conv_b, "k_conv_b" }, { &k_prep_b, "k_prep_b" },
     { &k_attn_b, "k_attn_b" }, { &k_gate_b, "k_gate_b" }, { &k_router_b, "k_router_b" }, { &k_moe_sort, "k_moe_sort" },
-    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" }, { &k_moe_mm_nv16, "k_moe_mm_nv16" }, { &k_moe_mm_bf16, "k_moe_mm_bf16" },  { &k_f2bf_b, "k_f2bf_b" }, { &k_gemm_bb, "k_gemm_bb" }, { &k_ctl_h_b, "k_ctl_h_b" }, { &k_ctl_o_b, "k_ctl_o_b" }, { &k_attn_g, "k_attn_g" }, { &k_conv_p, "k_conv_p" }, { &k_router_mm, "k_router_mm" }, { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_ctl_o_t, "k_ctl_o_t" }, { &k_moe_gu_nv, "k_moe_gu_nv" }, { &k_moe_gu_nv16, "k_moe_gu_nv16" }, { &k_rmsnorm_bb, "k_rmsnorm_bb" } };
+    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" }, { &k_moe_mm_nv16, "k_moe_mm_nv16" }, { &k_moe_mm_bf16, "k_moe_mm_bf16" },  { &k_f2bf_b, "k_f2bf_b" }, { &k_gemm_bb, "k_gemm_bb" }, { &k_ctl_h_b, "k_ctl_h_b" }, { &k_ctl_o_b, "k_ctl_o_b" }, { &k_attn_g, "k_attn_g" }, { &k_conv_p, "k_conv_p" }, { &k_router_mm, "k_router_mm" }, { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_ctl_o_t, "k_ctl_o_t" }, { &k_moe_gu_nv, "k_moe_gu_nv" }, { &k_moe_gu_nv16, "k_moe_gu_nv16" }, { &k_rmsnorm_bb, "k_rmsnorm_bb" }, { &k_prep_m, "k_prep_m" }, { &k_attn_m, "k_attn_m" }, { &k_attn_mg, "k_attn_mg" }, { &k_argmax_m, "k_argmax_m" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
   {   // hand-written assembly kernels: <dir>/ink_asm.hsaco next to ink.hsaco
     char ap[4096]; snprintf(ap, sizeof ap, "%s", argv[2]);
@@ -935,6 +1031,41 @@ int main(int argc, char **argv) {
   }
   if (getenv("INK_MARGINS")) head_delta = -1.0f;
 
+  if (ms_n) {   // multi-session benchmark: INK_MS=S ink model hsaco n_gen tok... (the tokens are a pool the prompts are cut from)
+    const uint32_t S = ms_n, ng = (uint32_t)atoi(argv[3]), np = (uint32_t)(argc - 4);
+    static uint32_t pool[INK_MAXCTX]; for (uint32_t i = 0; i < np; i++) pool[i] = (uint32_t)atoi(argv[4 + i]);
+    sess_alloc(S); ms_alloc(S);
+    uint32_t *off = calloc(S, 4), *len = calloc(S, 4), *outs = calloc((size_t)S * ng, 4), *sid = calloc(S, 4);
+    for (uint32_t i = 0; i < S; i++) {   // prompt i: a slice of the pool (whole pool when S == 1)
+      if (S == 1 || np < 600) { off[i] = 0; len[i] = np; }
+      else { off[i] = (i * 131) % (np - 500); len[i] = 48 + (i * 53) % 448; }
+      sid[i] = i;
+    }
+    double t0 = now(); uint64_t ptok = 0;
+    for (uint32_t i = 0; i < S; i++) { sess_reset(i); sess_feed(i, pool + off[i], len[i]); ptok += len[i]; }
+    double t1 = now();
+    for (uint32_t k = 0; k < ng; k++) { step(sid, S); for (uint32_t i = 0; i < S; i++) outs[(size_t)i * ng + k] = SS[i].pend; }
+    double t2 = now();
+    if (getenv("INK_PROF")) {   // per-kernel profile of one more batched step
+      hd_buf pb; if (hd_alloc(dev, 65536 * 8, HD_MEM_UNCACHED, &pb)) DIE("prof"); prof_ts = pb.ptr;
+      prof_n = 0; hd_timestamp(q, &prof_ts[0]); step(sid, S); prof_report(); prof_n = -1;
+    }
+    fprintf(stderr, "sessions %u: prefill %lu tok %.1f ms (%.0f tok/s) | decode %u steps %.1f ms: %.1f tok/s aggregate, %.1f tok/s per session\n",
+            S, (unsigned long)ptok, (t1 - t0) * 1e3, ptok / (t1 - t0), ng, (t2 - t1) * 1e3, S * ng / (t2 - t1), ng / (t2 - t1));
+    printf("tokens:"); for (uint32_t k = 0; k < ng; k++) printf(" %u", outs[k]); printf("\n");   // session 0
+    if (getenv("INK_MS_CHECK")) {   // batch invariance: sessions 0, S/2, S-1 alone must give the same tokens
+      const uint32_t chk[3] = { 0, S / 2, S - 1 };
+      for (int c = 0; c < 3; c++) {
+        const uint32_t i = chk[c];
+        sess_reset(i); sess_feed(i, pool + off[i], len[i]);
+        uint32_t bad = 0xffffffffu;
+        for (uint32_t k = 0; k < ng; k++) { step(&i, 1); if (bad == 0xffffffffu && SS[i].pend != outs[(size_t)i * ng + k]) bad = k; }
+        if (bad == 0xffffffffu) fprintf(stderr, "session %u alone: IDENTICAL (%u tokens)\n", i, ng);
+        else fprintf(stderr, "session %u alone: first difference at %u\n", i, bad);
+      }
+    }
+    return 0;
+  }
   if (getenv("INK_PP")) {   // prefill benchmark: INK_PP=n tokens (+ INK_PROF for per-kernel time)
     const uint32_t n = (uint32_t)atoi(getenv("INK_PP"));
     static uint32_t tk[INK_MAXCTX]; for (uint32_t i = 0; i < n; i++) tk[i] = 1000 + (i * 7919) % 150000;
