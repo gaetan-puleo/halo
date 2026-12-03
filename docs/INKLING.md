@@ -61,3 +61,7 @@ when it does not answer (`HALO_NO_REEXEC=1` disables it, `HALO_DEBUG=1` logs it)
 `~/dev/halo_base`), `ink-pp` (prefill dump hashes + benches), env: `INK_PP=n INK_PROF=1` (prefill profile), `INK_TG=1`
 (decode profile, `INK_TGCTX=n` after a context), `INK_MS=S [INK_MS_CHECK=1] [INK_PROF=1]` (multi-session bench),
 `INK_MARGINS=1`, `INK_SEQ=1`, `INK_DUMP=1` / `INK_DUMPLAST=1`.
+`INK_MOE_AS=1`: NVFP4 expert GEMMs of the prefill in assembly (`engine/gen_moe_asm.py`), bit-identical, prefill
+512 / 2048 tokens 1669 / 1913 tok/s, 11k prompt 1625 tok/s (1525 / 1716 / 1490 without). `INK_MOE_AMIN=n`: smallest
+remainder sent to them (default 1), `INK_MOE_AS=16`: 16-wave shape, `MOE_VARS=... make` + `INK_MOE_X=...`: timing variants
+on scratch outputs, `build/wbench6` (`MOE_OCC=1 make build/ink_asm.hsaco build/wbench6`): waves per CU against VGPRs / LDS.
