@@ -172,15 +172,17 @@ static float *M_delta, *M_cval; static uint32_t *M_cidx, *M_ccnt;
 static uint64_t xs64(uint64_t *s) { uint64_t x = *s; x ^= x << 13; x ^= x >> 7; x ^= x << 17; return *s = x; }
 static int cmp_u64(const void *a, const void *b) { const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
 
-static void step_sample(const uint32_t *sid, uint32_t S) {
+// decode step of the sessions sid[0..S) with sampling; T > S: the batch also carries prefill segments (rows [S, T),
+// added by the caller after step_rows())
+static void step_rows(const uint32_t *sid, uint32_t S) { set_decode_rows(sid, S); B_ns = 0; }
+static void step_sample(const uint32_t *sid, uint32_t S, uint32_t T) {
   int any = 0;
   for (uint32_t r = 0; r < S; r++) {
     const req *q_ = S_act[sid[r]];
     M_delta[r] = q_->temp > 0 ? q_->temp * logf(1.0f / (q_->min_p > 1e-6f ? q_->min_p : 1e-6f)) : -1.0f;
     any |= q_->temp > 0;
   }
-  set_decode_rows(sid, S);
-  forward_m(S);
+  forward_v(T);
   if (any) {
     struct { const float *l; const uint32_t *t; const float *dl; uint32_t *cnt, *ci; float *cv; uint32_t ld, cmax; } a =
       { M_lg, M_tok, M_delta, M_ccnt, M_cidx, M_cval, INK_V, CMAX };
@@ -255,34 +257,41 @@ static void *engine_thread(void *arg) {
       npre++;
     }
     pthread_mutex_unlock(&S_mu);
-    if (npre) {   // prefill before the next decode step: a chunk of every pending prompt (round robin) within a token budget
-      const uint32_t ch = nact ? PCHUNK : swr - 1024;   // short chunks while others decode, the ring maximum otherwise
-      uint32_t budget = nact ? 4 * PCHUNK : 4 * (swr - 1024);
-      const uint32_t rstart = rr;
-      for (uint32_t k = 0; k < S_nsess && budget; k++) {
+    // one batched forward: the decode rows of the active sessions, then a piece of every pending prompt (round robin)
+    // up to PT rows (INK_SERVE_PBUDGET caps the prefill rows while sessions decode)
+    uint32_t S = 0;
+    for (uint32_t i = 0; i < S_nsess; i++) if (S_act[i]) sid[S++] = i;
+    static int invariant = -1, pbud; if (invariant < 0) { invariant = getenv("INK_SERVE_INVARIANT") != NULL; pbud = getenv("INK_SERVE_PBUDGET") ? atoi(getenv("INK_SERVE_PBUDGET")) : (int)PT; }
+    if (npre) {
+      static uint32_t seg_s[MAXSEG], seg_n[MAXSEG]; uint32_t nseg = 0;
+      step_rows(sid, S);
+      uint32_t T = S;
+      const uint32_t cap = S && S + (uint32_t)pbud < PT ? S + (uint32_t)pbud : PT, rstart = rr;
+      for (uint32_t k = 0; k < S_nsess && T < cap && nseg < MAXSEG; k++) {
         const uint32_t i = (rstart + k) % S_nsess;
         req *r = S_pre[i];
         if (!r) continue;
-        rr = i + 1;
-        sess_use(i);
-        const uint32_t todo = r->ntok - 1 - r->fed, lim = ch < budget ? ch : budget, n = todo < lim ? todo : lim;
-        if (n) { prefill(r->toks + r->fed, n, SS[i].pos); SS[i].pos += n; r->fed += n; budget -= n; }
-        if (r->fed == r->ntok - 1) {   // prompt done: the last token is the pending input of the first decode step
-          hd_finish(q);
-          SS[i].pend = r->toks[r->ntok - 1];
-          snap_save(i);
-          pcache *c = &S_pc[i];
-          memcpy(c->toks, r->toks, (size_t)r->ntok * 4); c->n = r->ntok; c->gen = 0; c->used = now();
-          r->t_prefill = now();
-          pthread_mutex_lock(&S_mu); S_pre[i] = NULL; S_act[i] = r; pthread_mutex_unlock(&S_mu);
-        }
+        const uint32_t todo = r->ntok - 1 - r->fed;
+        uint32_t n = todo < swr - 1024 ? todo : swr - 1024;
+        if (n > cap - T) n = cap - T;
+        if (n < todo) n &= ~15u;   // attention tiles where the one-sequence prefill puts them
+        if (n) { T = add_segment(i, r->toks + r->fed, n, T); r->fed += n; }
+        seg_s[nseg] = i; seg_n[nseg++] = n; rr = i + 1;
       }
-    }
-    uint32_t S = 0;
-    for (uint32_t i = 0; i < S_nsess; i++) if (S_act[i]) sid[S++] = i;
-    if (!S) continue;
-    static int invariant = -1; if (invariant < 0) invariant = getenv("INK_SERVE_INVARIANT") != NULL;
-    if (S == 1 && !invariant) {   // a single active session: the dedicated decode path (packed matvecs, screened head)
+      if (S) step_sample(sid, S, T); else if (T) { forward_v(T); hd_finish(q); }
+      for (uint32_t k = 0; k < nseg; k++) {
+        const uint32_t i = seg_s[k]; req *r = S_pre[i];
+        if (r->fed != r->ntok - 1) continue;
+        SS[i].pend = r->toks[r->ntok - 1];   // prompt done: the last token is the pending input of the first decode step
+        snap_save(i);
+        pcache *c = &S_pc[i];
+        memcpy(c->toks, r->toks, (size_t)r->ntok * 4); c->n = r->ntok; c->gen = 0; c->used = now();
+        r->t_prefill = now();
+        pthread_mutex_lock(&S_mu); S_pre[i] = NULL; S_act[i] = r; pthread_mutex_unlock(&S_mu);
+      }
+      if (!S) continue;
+    } else if (!S) continue;
+    else if (S == 1 && !invariant) {   // a single active session: the dedicated decode path (packed matvecs, screened head)
       sess *e = &SS[sid[0]]; req *q_ = S_act[sid[0]];
       sess_use(sid[0]);
       head_delta = q_->temp <= 0 ? 0.0f : q_->temp * logf(1.0f / (q_->min_p > 1e-6f ? q_->min_p : 1e-6f));
@@ -291,7 +300,7 @@ static void *engine_thread(void *arg) {
       const uint32_t t = sample(q_->temp, q_->min_p);
       q_->rng = rng; rng = keep;
       e->pos++; e->pend = t;
-    } else step_sample(sid, S);
+    } else { step_rows(sid, S); step_sample(sid, S, S); }
     pthread_mutex_lock(&S_mu);
     for (uint32_t r = 0; r < S; r++) {
       req *q_ = S_act[sid[r]];
