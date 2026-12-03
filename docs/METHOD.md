@@ -42,6 +42,12 @@ Every GPU run goes through `flock ~/gpu.lock`. `/tmp` is a tmpfs: the reference 
 - **The runtime re-exec** after a start fault used to cut the command line at 4095 arguments (fixed).
 - **Reference hashes are only as good as their last run**: re-derive them from the committed build before blaming a change.
 
+- **Read the driver before the first experiment.** The NPU command format was guessed for hours; one reading of
+  the driver's message code gave the right opcode, payload and buffer type.
+- **A device may not see the CPU caches** (the NPU's DMA): results depend on sleeps and unrelated reads until the
+  buffers are flushed. When an outcome changes with timing, suspect a cache or an asynchronous step, and vary one
+  delay at a time to locate it.
+
 ## Recipes that worked
 
 - Share the weight reads: decode rows + prompt pieces of several sessions in one forward (`forward_v`).

@@ -47,8 +47,10 @@ No XRT: DRM ioctls of `amdxdna` on `/dev/accel/accel0` (`npu/npu0.c`, `npu/npu1.
 | Command | `CMD` BO: header (state, word count, opcode), CU mask, payload; completion = state 4 in the header |
 | Instruction stream | transaction: header, then ops (0 write32, 1 block write, 3 mask write, 0x80 wait for a DMA token, 0x81 address patch) |
 
-Status: a design runs to completion in ~80 us and the stream is interpreted (a wrong token wait times out, a bad
-opcode errors), but the data buffers are not written yet.
+| Data path | `SHARE` BOs addressed by their process address; **the NPU's DMA does not see the CPU caches** (clflush before a run) |
+| Measured | run latency 60-100 us; one stream through a mem tile: ~12 GB/s (16 MiB loopback) |
+
+Status: programs run and return correct data (`docs/NPU.md`). No compute offloaded yet.
 
 ## Dead ends
 

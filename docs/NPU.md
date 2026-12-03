@@ -20,12 +20,36 @@ Example in `~/npu/pt` (one core, out = in + 1, 4096 bytes). The repo examples of
 1. `CREATE_BO` type `DEV_HEAP`, 64 MiB; `GET_BO_INFO` gives the mmap offset. Map it at an address aligned on 64 MiB.
 2. `CREATE_HWCTX`: qos pointer, `max_opc` 2048, `num_tiles` 32 (8 columns x 4 core rows).
 3. PDI into a `DEV` BO (allocated in the heap, device address 0x4000000 + offset), `CONFIG_HWCTX` with one CU.
-4. Instruction stream into a `DEV` BO; data in `DEV` or `SHARE` BOs.
-5. `CMD` BO: `header = state | count << 12 | opcode << 23`, CU mask, payload. `EXEC_CMD` with the handles of the BOs used.
+4. Instruction stream into a `DEV` BO, **unpatched**. Data in `SHARE` BOs: their device address is the process
+   address (the device reaches the process memory through its PASID).
+5. `clflush` the data buffers (see below).
+6. `CMD` BO: `header = state | count << 12 | opcode << 23`, CU mask, payload. Opcode `ERT_START_CU` (0), payload =
+   register map `{3 (transaction), 0, stream address lo, hi, stream words, buffer 0 lo, hi, buffer 1 lo, hi, ...}`.
+   The firmware applies the address patches of the stream from this map. `EXEC_CMD` with the handles of the BOs used.
    Poll the state in the header: 4 completed, 5 error, 8 timeout.
 
-Payloads: `ERT_START_CU` (0): the register map `{3, 0, insts addr lo, hi, n, buffer addrs...}`;
-`ERT_START_NPU` (20): `{insts addr (u64), size in bytes, 0}` then the register map.
+```sh
+NPU_CU=1 NPU_SHARE=1 ./build/npu1 ~/npu/pt/pt.pdi ~/npu/pt/pt_insts.bin            # out = in + 1 on a core, 4096 B
+NPU_CU=1 NPU_SHARE=1 NPU_ADD=0 ./build/npu1 ~/npu/lb/b16777216/lb.pdi ~/npu/lb/b16777216/lb_insts.bin 16777216   # loopback
+```
+
+## Facts measured
+
+| Fact | Value |
+|---|---|
+| Fixed cost of a run (submit to completion) | 60-100 us (a GPU dispatch + barrier: 0.43 us) |
+| One stream, DRAM -> shim -> mem tile -> shim -> DRAM | 16 MiB in 1.4 ms: ~12 GB/s (checked with new data at every run) |
+| CPU caches | **not seen by the NPU's DMA** |
+
+The cache trap: a line the CPU still holds in its caches is not read by the device (it reads the old DRAM content) and
+is not replaced by what the device writes (the CPU keeps reading its copy, and its later write-back destroys the
+result). Symptoms: output "never written", stale outputs, results that appear only after a sleep (an idle core flushes
+its caches) or after reading 64 MiB of something else. `SYNC_BO` returns EINVAL on this kernel: flush in user space
+(`_mm_clflush` over both buffers before each run). 1/10 correct runs without, 10/10 with.
+
+What was wrong before (two days of guessing, found in one reading of `aie2_message.c`): `ERT_START_NPU` sends the
+buffer as a DPU program, not as a transaction; the stream must not be patched by the host; `DEV` BOs are not usable
+as shim DMA targets.
 
 ## Instruction stream (transaction)
 
@@ -42,10 +66,16 @@ Header: version / device words, `NumOps`, size in bytes. Ops, with the size fiel
 A shim DMA buffer descriptor is a block write of 8 words at 0x1d000 + 0x20 n: length in words, address low,
 address high (low 16 bits), ...
 
-## Status and open question
+## Cost model (before writing any NPU kernel)
 
-The stream is interpreted (a wrong token wait gives state 8, a bad opcode state 5) and the output DMA finishes, but
-the output never appears in the buffer, whether the descriptor holds the device address, the process address or the heap
-offset. One run with the address 0xdead0000 produced IOMMU page faults at 0x5ead0000 (4 x 1 KiB): the DMA does write
-through the IOMMU, in a domain of its own; which address space it expects is not identified yet.
-Next: read how the driver maps the heap for the device (IOVA of the heap), and query the DMA status registers.
+- Decode: bound by the DRAM bus (218-225 GB/s, already saturated by the GPU). The NPU reads through the same bus:
+  no gain possible, as with the CPU cores. Not worth a line of code.
+- Prefill: the NPU must take more than the 5-9 % the IOMMU costs the GPU, with bit-identical f32 results.
+  Per 16-wide K step of an NVFP4 expert product, the sum of int8 x fp4 products is an integer below 2^15 times one
+  scale: exact in any order, on any device. What is not known yet is how the GPU's matrix instruction rounds when it
+  adds a step to its accumulator; the NPU can only reproduce the result if that is one rounding per step.
+- Feed: 12 GB/s per stream measured; 16 input streams on paper. An expert tile job costs 60-100 us of fixed latency,
+  so the work must come in few large runs, not per tile.
+
+Next: (1) measure the rounding of `v_wmma_f32_16x16x16_f16` on crafted inputs (decides whether the NPU, or any
+reordering on the GPU, can be exact); (2) streams in parallel on several columns; (3) int8 matmul rate on one core.

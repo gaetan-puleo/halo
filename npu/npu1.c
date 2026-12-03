@@ -134,7 +134,7 @@ int main(int argc, char **argv) {
   double best = 1e9;
   for (int it = 0; it < 5; it++) {
     if (getenv("NPU_ITS")) {   // per-iteration probe: optional sleep, new input values, what came out
-      if (it) { size_t bad = 0; for (size_t i = 0; i < nb; i++) bad += out[i] != (uint8_t)(in[i] + 1); fprintf(stderr, "it %d: %zu wrong, out[0] = %u (in[0] = %u)\n", it - 1, bad, out[0], in[0]); }
+      if (it) { size_t bad = 0; for (size_t i = 0; i < nb; i++) bad += out[i] != (uint8_t)(in[i] + (getenv("NPU_ADD") ? atoi(getenv("NPU_ADD")) : 1)); fprintf(stderr, "it %d: %zu wrong, out[0] = %u (in[0] = %u)\n", it - 1, bad, out[0], in[0]); }
       const int m = atoi(getenv("NPU_ITS"));
       if (m & 1) for (size_t i = 0; i < nb; i++) in[i] = (uint8_t)(i * 7 + 3 + it * 16);
       if (m & 2) memset(out, 0xaa, nb);
@@ -148,6 +148,7 @@ int main(int argc, char **argv) {
     if (ioctl(fd, DRM_IOCTL_AMDXDNA_EXEC_CMD, &x)) DIE("exec: %s", strerror(errno));
     while ((*(volatile uint32_t *)cmd & 0xf) < 4 && now() - t0 < 5.0) { }
     const double dt = now() - t0; if (dt < best) best = dt;
+    if (getenv("NPU_ITS")) fprintf(stderr, "it %d: done after %.1f us\n", it, dt * 1e6);
     if (getenv("NPU_LAT")) {   // when does the data really land?
       const int add = getenv("NPU_ADD") ? atoi(getenv("NPU_ADD")) : 1; double t1 = -1, t2 = -1;
       while (now() - t0 < 2.0) {
