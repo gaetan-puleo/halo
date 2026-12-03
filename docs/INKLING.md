@@ -31,6 +31,10 @@ a request's output never depends on the other requests.
 | 64 sessions: prefill / decode | 2164 / 380 | |
 | decode, one session (255 tokens generated; after a 2202-token prompt) | 46.5; 43.5 | same kernels |
 
+Against llama.cpp (ROCm build v1.1.0 in `~/dev/llama_upstream`, same GGUF, same boot, `llama-bench -ngl 99 -r 2`):
+pp512 597, pp2048 432, pp11010 317 (random tokens), tg256 22.4 tok/s. halo exact: 3.0x / 5.0x / 6.2x / 2.1x.
+No multi-session figure for llama.cpp (that build has no server or batched bench).
+
 To get the NPU back: remove `amd_iommu=off` (`grubby --update-kernel=ALL --remove-args=amd_iommu=off`, `/etc/default/grub`,
 `/etc/kernel/cmdline`; copies of the NPU-mode files: `*.bak-npu`) and reboot. After a reboot: `cp -p ~/halo_tmp/* /tmp/`.
 
