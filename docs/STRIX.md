@@ -39,5 +39,8 @@ Prefetching the weights two blocks ahead changes nothing.
 - More bandwidth for decode: CPU readers, VRAM carve-out, 1 GiB pages. A token reads 4.0 GB: 17.9 of 22.5 ms.
 - MoE GEMM: 128-row tiles, double staging tile. NVFP4 matvec: fatter workgroups, table-free decode.
 - Skipping zero activations in the expert down projection (4 % zeros).
+- A 32-row expert tile class (32 x 256): a tile of 17-32 rows costs 20 us against 17 as a 64 x 128 tile with its padded
+  waves skipped. A tile costs a fixed part (weight decode + staging) plus its busy waves, so smaller tile shapes do not
+  help; the 16 x 256 tiles are no longer used either (`INK_MOE_THR=16` brings them back).
 - Attention prep in one wave / 16 tokens per wave, mix and rms norm with fewer barriers, transposed bias table: no gain
   (these kernels were never the cost; the table gathers in the flash attention were).
