@@ -141,6 +141,7 @@ static size_t utf8_complete(const char *s, size_t n) {
 // ------------------------------------------------------------------ requests
 typedef struct req {
   uint32_t *toks; uint32_t ntok; uint32_t max_tokens; float temp, min_p; uint64_t rng; int stream;
+  uint32_t fed, reused;             // prompt tokens already through the prefill (chunked), tokens reused from the cache
   int sess, done, finish;           // finish: 1 stop, 2 length
   int thinking; uint32_t ngen;
   sbuf think, text;                 // generated text (thinking channel / answer)
@@ -151,8 +152,18 @@ typedef struct req {
 static pthread_mutex_t S_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t S_ecv = PTHREAD_COND_INITIALIZER;
 static req *S_queue, *S_qtail;
-static req *S_act[PT];               // session -> request
+static req *S_act[PT];               // session -> request (decoding)
+static req *S_pre[PT];               // session -> request (prefill in progress)
 static uint32_t S_nsess;
+// prompt cache: after its prompt, a session keeps a copy of the conv states and the prompt tokens; a later request whose
+// prompt starts with them continues from there (the KV caches are still valid while the session generated <= 1024
+// tokens since: the sliding-window rings hold 2048 positions).
+typedef struct { uint32_t *toks; uint32_t n, gen; float *snap; double used; } pcache;
+static pcache *S_pc;
+#define SNAP_BYTES ((size_t)INK_NSLOT * INK_CS_N * 3 * 4)
+static void snap_save(uint32_t i) { for (uint32_t s = 0; s < INK_NSLOT; s++) memcpy(S_pc[i].snap + (size_t)s * INK_CS_N * 3, SS[i].cs[s], (size_t)INK_CS_N * 3 * 4); }
+static void snap_load(uint32_t i) { for (uint32_t s = 0; s < INK_NSLOT; s++) memcpy(SS[i].cs[s], S_pc[i].snap + (size_t)s * INK_CS_N * 3, (size_t)INK_CS_N * 3 * 4); }
+#define PCHUNK 512u
 static uint64_t S_served, S_gen_tokens;
 
 // GPU candidates for sampling: rows with temp > 0 get every token within temp * ln(1 / min_p) of the max
@@ -226,23 +237,50 @@ static int req_token(req *r, uint32_t t, uint32_t pos) {
 static void *engine_thread(void *arg) {
   (void)arg;
   static uint32_t sid[PT];
+  uint32_t rr = 0;
   for (;;) {
     pthread_mutex_lock(&S_mu);
-    uint32_t nact = 0;
-    for (uint32_t i = 0; i < S_nsess; i++) if (S_act[i]) nact++;
-    while (!S_queue && nact == 0) pthread_cond_wait(&S_ecv, &S_mu);
-    req *nr = NULL;
-    if (S_queue && nact < S_nsess) {
-      nr = S_queue; S_queue = nr->next; if (!S_queue) S_qtail = NULL;
-      for (uint32_t i = 0; i < S_nsess; i++) if (!S_act[i]) { nr->sess = (int)i; break; }
+    uint32_t nact = 0, npre = 0;
+    for (uint32_t i = 0; i < S_nsess; i++) { if (S_act[i]) nact++; if (S_pre[i]) npre++; }
+    while (!S_queue && nact == 0 && npre == 0) pthread_cond_wait(&S_ecv, &S_mu);
+    if (S_queue && nact + npre < S_nsess) {   // admission: the free session with the longest cached prompt prefix, else LRU
+      req *nr = S_queue; S_queue = nr->next; if (!S_queue) S_qtail = NULL;
+      int best = -1; uint32_t bm = 0; double bu = 1e300;
+      for (uint32_t i = 0; i < S_nsess; i++) {
+        if (S_act[i] || S_pre[i]) continue;
+        const pcache *c = &S_pc[i];
+        uint32_t m = 0;
+        if (c->n && c->n < nr->ntok && c->gen <= 1024 && !memcmp(c->toks, nr->toks, (size_t)c->n * 4)) m = c->n;
+        if (m > bm || (m == bm && (best < 0 || (bm == 0 && c->used < bu)))) { best = (int)i; bm = m; bu = c->used; }
+      }
+      nr->sess = best;
+      if (bm) {   // continue after the cached prompt: conv states as they were then, pending = its last token
+        snap_load((uint32_t)best);
+        SS[best].pos = bm - 1; nr->fed = bm - 1; nr->reused = bm - 1;
+      } else { sess_reset((uint32_t)best); nr->fed = 0; }
+      S_pc[best].n = 0;
+      S_pre[best] = nr;
+      npre++;
     }
     pthread_mutex_unlock(&S_mu);
-    if (nr) {   // prefill one new request, then it joins the decode batch
-      sess_reset((uint32_t)nr->sess);
-      sess_feed((uint32_t)nr->sess, nr->toks, nr->ntok);
-      hd_finish(q);
-      nr->t_prefill = now();
-      pthread_mutex_lock(&S_mu); S_act[nr->sess] = nr; pthread_mutex_unlock(&S_mu);
+    if (npre) {   // one prefill chunk of one request (round robin), then a decode step for the others
+      uint32_t i = 0;
+      for (uint32_t k = 0; k < S_nsess; k++) { i = (rr + k) % S_nsess; if (S_pre[i]) break; }
+      rr = i + 1;
+      req *r = S_pre[i];
+      sess_use(i);
+      const uint32_t ch = nact ? PCHUNK : swr - 1024;   // short chunks while others decode, the ring maximum otherwise
+      const uint32_t todo = r->ntok - 1 - r->fed, n = todo < ch ? todo : ch;
+      if (n) { prefill(r->toks + r->fed, n, SS[i].pos); SS[i].pos += n; r->fed += n; }
+      if (r->fed == r->ntok - 1) {   // prompt done: the last token is the pending input of the first decode step
+        hd_finish(q);
+        SS[i].pend = r->toks[r->ntok - 1];
+        snap_save(i);
+        pcache *c = &S_pc[i];
+        memcpy(c->toks, r->toks, (size_t)r->ntok * 4); c->n = r->ntok; c->gen = 0; c->used = now();
+        r->t_prefill = now();
+        pthread_mutex_lock(&S_mu); S_pre[i] = NULL; S_act[i] = r; pthread_mutex_unlock(&S_mu);
+      }
     }
     uint32_t S = 0;
     for (uint32_t i = 0; i < S_nsess; i++) if (S_act[i]) sid[S++] = i;
@@ -262,8 +300,9 @@ static void *engine_thread(void *arg) {
     for (uint32_t r = 0; r < S; r++) {
       req *q_ = S_act[sid[r]];
       const int fin = req_token(q_, SS[sid[r]].pend, SS[sid[r]].pos);
+      S_pc[sid[r]].gen++;
       S_gen_tokens++;
-      if (fin) { q_->done = 1; S_act[sid[r]] = NULL; S_served++; }
+      if (fin) { q_->done = 1; S_act[sid[r]] = NULL; S_served++; S_pc[sid[r]].used = now(); }
       pthread_cond_broadcast(&q_->cv);
     }
     pthread_mutex_unlock(&S_mu);
@@ -398,14 +437,14 @@ static void handle_chat(int fd, const char *bodytxt) {
     if (r->text.n) sb_jesc(&b, r->text.p, r->text.n);
     sb_str(&b, "\"");
     if (r->think.n) { sb_str(&b, ",\"reasoning_content\":\""); sb_jesc(&b, r->think.p, r->think.n); sb_str(&b, "\""); }
-    sb_fmt(&b, "},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%u,\"completion_tokens\":%u,\"total_tokens\":%u},"
+    sb_fmt(&b, "},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%u,\"completion_tokens\":%u,\"total_tokens\":%u,\"prompt_tokens_details\":{\"cached_tokens\":%u}},"
                "\"timings\":{\"prompt_ms\":%.1f,\"predicted_ms\":%.1f,\"predicted_per_second\":%.2f}}",
-           r->finish == 1 ? "stop" : "length", r->ntok, r->ngen, r->ntok + r->ngen,
+           r->finish == 1 ? "stop" : "length", r->ntok, r->ngen, r->ntok + r->ngen, r->reused,
            (r->t_prefill - r->t0) * 1e3, (t1 - r->t_prefill) * 1e3, r->ngen / (t1 - r->t_prefill + 1e-9));
     http_reply(fd, 200, "application/json", b.p); free(b.p);
   }
-  fprintf(stderr, "[serve] prompt %u tok, %u generated, %.1f tok/s, finish %s\n", r->ntok, r->ngen, r->ngen / (t1 - r->t_prefill + 1e-9),
-          r->finish == 1 ? "stop" : "length");
+  fprintf(stderr, "[serve] prompt %u tok (%u reused, %.0f ms), %u generated, %.1f tok/s, finish %s\n", r->ntok, r->reused,
+          (r->t_prefill - r->t0) * 1e3, r->ngen, r->ngen / (t1 - r->t_prefill + 1e-9), r->finish == 1 ? "stop" : "length");
   pthread_cond_destroy(&r->cv);
   free(r->toks); free(r->think.p); free(r->text.p); free(r);
 }
@@ -440,7 +479,7 @@ static void *conn_thread(void *arg) {
   } else if (!strcmp(method, "GET") && (!strcmp(path, "/health") || !strcmp(path, "/v1/health"))) {
     char b[256];
     pthread_mutex_lock(&S_mu);
-    uint32_t na = 0, nq = 0; for (uint32_t i = 0; i < S_nsess; i++) if (S_act[i]) na++;
+    uint32_t na = 0, nq = 0; for (uint32_t i = 0; i < S_nsess; i++) if (S_act[i] || S_pre[i]) na++;
     for (req *r = S_queue; r; r = r->next) nq++;
     snprintf(b, sizeof b, "{\"status\":\"ok\",\"sessions\":%u,\"active\":%u,\"queued\":%u,\"served\":%llu,\"generated_tokens\":%llu}",
              S_nsess, na, nq, (unsigned long long)S_served, (unsigned long long)S_gen_tokens);
@@ -462,6 +501,8 @@ static void serve(int argc, char **argv) {
     else if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
   }
   sess_alloc(S_nsess); ms_alloc(S_nsess);
+  S_pc = calloc(S_nsess, sizeof *S_pc);
+  for (uint32_t i = 0; i < S_nsess; i++) { S_pc[i].toks = malloc((size_t)sctx * 4); S_pc[i].snap = malloc(SNAP_BYTES); }
   hd_buf b; if (hd_alloc(dev, (size_t)S_nsess * (4 + 4 + CMAX * 8) + 4096, HD_MEM_UNCACHED, &b)) DIE("serve buffers");
   M_delta = b.ptr; M_ccnt = (uint32_t *)(M_delta + S_nsess); M_cidx = M_ccnt + S_nsess; M_cval = (float *)(M_cidx + (size_t)S_nsess * CMAX);
   signal(SIGPIPE, SIG_IGN);
