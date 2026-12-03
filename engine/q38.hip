@@ -2153,3 +2153,21 @@ HD_KERNEL HD_BLOCK(256) void k_ple_hist_v(const f32 *nx, const u64 *hp, const u3
   f32 *h = (f32 *)hp[r0];
   for (u32 tk = n > 9 ? n - 9 : 0; tk < n; tk++) h[(posv[r0 + tk] % 9) * Q38_HCD + c] = nx[(u64)(r0 + tk) * Q38_HCD + c];
 }
+
+// BF16 weights x f32 activations (router, alpha / beta, shared gate, indexer: values that are exact in bf16): the
+// lane-strided order and wave tree of k_mvf (identical results, half the bytes). grid ceil(N / 8).
+struct mvbf_args { const u16 *W; const f32 *x; f32 *y; u32 N, K, mode; };
+HD_KERNEL HD_BLOCK(256) void k_mvbf(mvbf_args a) {
+  const u32 n = bid() * 8 + tid() / 32, l = lane();
+  if (n >= a.N) return;
+  const u16 *row = a.W + (u64)n * a.K;
+  f32 acc = 0;
+  for (u32 k = l * 4; k < a.K; k += 128) {
+    const u32x2 w = *(const u32x2 *)(row + k);
+    const f32x4 x = *(const f32x4 *)(a.x + k);
+    acc += __builtin_bit_cast(f32, w.x << 16) * x.x; acc += __builtin_bit_cast(f32, w.x & 0xffff0000u) * x.y;
+    acc += __builtin_bit_cast(f32, w.y << 16) * x.z; acc += __builtin_bit_cast(f32, w.y & 0xffff0000u) * x.w;
+  }
+  acc = wave_sum(acc);
+  if (l == 0) epilogue(a.mode, acc, n, a.y, nullptr, nullptr, a.N);
+}

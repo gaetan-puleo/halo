@@ -442,6 +442,14 @@ void hd_barrier(hd_queue *q) {
 void hd_timestamp(hd_queue *q, uint64_t *slot) {
   stream_open(q);
   uint64_t a = (uint64_t)(uintptr_t)slot;
+  static int eop = -1; if (eop < 0) eop = getenv("HALO_TS_EOP") != NULL;
+  if (!eop) {   // COPY_DATA of the GPU clock, executed by the CP in order: after a barrier = when the previous work ended
+    // (an end-of-pipe RELEASE_MEM timestamp is written early on this compute queue when the grid fits on the GPU)
+    uint32_t p[6] = { PKT3(0x40 /* COPY_DATA */, 4), 9u /* src: GPU clock */ | (5u << 8) /* dst: memory */ | (1u << 16) /* 64 bit */ | (1u << 20) /* confirm */,
+                      0, 0, (uint32_t)a, (uint32_t)(a >> 32) };
+    emit(q, p, 6);
+    return;
+  }
   uint32_t p[8] = { PKT3(PKT3_RELEASE_MEM, 6),
     RM_EVENT_TYPE(EV_CACHE_FLUSH_AND_INV_TS) | RM_EVENT_INDEX(EV_INDEX_END_OF_PIPE),
     RM_DATA_SEL(RM_DATA_CLOCK) | RM_INT_SEL(0), (uint32_t)a, (uint32_t)(a >> 32), 0, 0, 0 };

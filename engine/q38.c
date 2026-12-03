@@ -147,6 +147,7 @@ typedef struct {
   q8w qkv, z, ssm_out; const float *alpha, *beta, *conv1d, *dt, *A, *ssm_norm;     // gated delta net
   q8w wq, wk, wv, wo; const float *qn, *kn;                                          // full attention
   const float *iw, *iqn, *ikn;                                                       // QSA indexer: f32 [640][2560] = q | k
+  const uint16_t *router_b, *alpha_b, *beta_b, *shinp_b, *iq_b, *ik_b;              // bf16 views (values exact in bf16)
   const float *router, *sh_inp; q8w sh_gate, sh_up, sh_down;                         // MoE
   const uint8_t *eg, *eu, *ed; int eg_q5, ed_q8; q8w ed8;
 } layer;
@@ -224,6 +225,16 @@ static void weights(int holding) {
   for (int i = 0; i < NT; i++) if (!is_host(&T[i])) T[i].dev = (uint8_t *)wbuf.ptr + (size_t)T[i].dev;
   fill_weights();
 }
+// bf16 copy of f32 weights whose values are exact in bf16 (checked: the run aborts otherwise)
+static const uint16_t *to_bf16(const float *w, size_t n) {
+  uint16_t *o = dalloc(n * 2);
+  for (size_t i = 0; i < n; i++) {
+    uint32_t v; memcpy(&v, &w[i], 4);
+    if (v & 0xffffu) DIE("f32 weight not exact in bf16");
+    o[i] = (uint16_t)(v >> 16);
+  }
+  return o;
+}
 static void load_model(int holding) {
   const uint64_t D = Q38_D;
   tens *pt = need(GG_IQ4_NL, Q38_PLE_HD, 320001536, 1, "per_layer_token_embd.weight");   // stays on the host
@@ -270,6 +281,7 @@ static void load_model(int holding) {
         for (size_t i = 0; i < (size_t)512 * D; i++) { const uint32_t v = (uint32_t)bq[i] << 16; memcpy(&w[i], &v, 4); }
         for (size_t i = 0; i < (size_t)128 * D; i++) { const uint32_t v = (uint32_t)bk[i] << 16; memcpy(&w[512 * D + i], &v, 4); }
         y->iw = w;
+        y->iq_b = bq; y->ik_b = bk;
       }
     } else {
       y->qkv = Q8(need(GG_Q8_0, D, Q38_GQKV, 1, "blk.%u.attn_qkv.weight", l));
@@ -284,6 +296,8 @@ static void load_model(int holding) {
     }
     y->router = F32P(D, Q38_NE, "blk.%u.ffn_gate_inp.weight", l);
     y->sh_inp = F32P(D, 1, "blk.%u.ffn_gate_inp_shexp.weight", l);
+    y->router_b = to_bf16(y->router, (size_t)Q38_NE * D); y->shinp_b = to_bf16(y->sh_inp, D);
+    if (!q38_is_attn(l)) { y->alpha_b = to_bf16(y->alpha, (size_t)Q38_GVH * D); y->beta_b = to_bf16(y->beta, (size_t)Q38_GVH * D); }
     y->sh_gate = Q8(need(GG_Q8_0, D, Q38_FF, 1, "blk.%u.ffn_gate_shexp.weight", l));
     y->sh_up = Q8(need(GG_Q8_0, D, Q38_FF, 1, "blk.%u.ffn_up_shexp.weight", l));
     y->sh_down = Q8(need(GG_Q8_0, Q38_FF, D, 1, "blk.%u.ffn_down_shexp.weight", l));
@@ -305,7 +319,7 @@ static hd_kernel k_q81, k_embed, k_hcnorm, k_hcmix, k_mvq8, k_mvq8_8, k_mvq8_4, 
                  k_gconv_b, k_gl2_b, k_gscan, k_gnorm_b, k_aprep_b, k_adec_b, k_route_b, k_sort_count, k_sort_scan, k_sort_scatter,
                  k_moe_tiles, k_moe_act_b, k_moe_comb_b, k_ple_b1, k_ple_b2, k_ple_hist, k_touch, k_gemm_f32, k_gl2_t, k_g2q8, k_g2q51, k_g2q4k, k_g2q5k, k_attn_b, k_gscan2, k_attn_b_x1, k_attn_b_x3, k_hcnorm_inj, k_g2hcmix, k_g2hcmix_x,
                  k_gconv_m, k_grec_m, k_aprep_m, k_adec_m, k_ple_m, k_argmax_m, k_gq_reduce, k_mvf_m, k_cand_m,
-                 k_idx_prep, k_idx_pool, k_idx_score, k_idx_topk, k_adec_sel, k_asel_b, k_hcup_mix, k_asel2_b, k_gconv_v, k_gconv_vstate, k_gscan_v, k_ple_b2_v, k_ple_hist_v;
+                 k_idx_prep, k_idx_pool, k_idx_score, k_idx_topk, k_adec_sel, k_asel_b, k_hcup_mix, k_asel2_b, k_gconv_v, k_gconv_vstate, k_gscan_v, k_ple_b2_v, k_ple_hist_v, k_mvbf;
 static int g1, old_att, old_scan;   // Q38_G1: first GEMM version (64 + 16-row expert tiles); Q38_OLDATT / Q38_OLDSCAN
 static int grp;
 static uint64_t *prof_ts; static const char *prof_nm[262144]; static int prof_n = -1;
@@ -386,6 +400,11 @@ static void mvq(const q8w *w, const uint32_t *sel, q81 x, float *y, float *res, 
 static void mvf(const float *w, const float *x, float *y, uint32_t N, uint32_t K, uint32_t mode) {
   struct { const float *w, *x; float *y; uint32_t n, k, mode; } a = { w, x, y, N, K, mode };
   D(&k_mvf, (N + 7) / 8, 1, 256, &a, sizeof a);
+}
+static void mvbf(const uint16_t *w, const float *x, float *y, uint32_t N, uint32_t K, uint32_t mode) {   // same results as mvf
+  if (g1) DIE("mvbf");
+  struct { const uint16_t *w; const float *x; float *y; uint32_t n, k, mode; } a = { w, x, y, N, K, mode };
+  D(&k_mvbf, (N + 7) / 8, 1, 256, &a, sizeof a);
 }
 
 // ---- state and scratch
@@ -1019,8 +1038,8 @@ static void block_gdn(uint32_t il) {
   GB();
   mvq(&y->qkv, NULL, mq, qkv, NULL, NULL, Q38_GQKV, Q38_D, 0, EP_STORE, 1);
   mvq(&y->z, NULL, mq, zb, NULL, NULL, Q38_GZ, Q38_D, 0, EP_STORE, 1);
-  mvf(y->alpha, mixed, alb, Q38_GVH, Q38_D, EP_STORE);
-  mvf(y->beta, mixed, beb, Q38_GVH, Q38_D, EP_STORE);
+  mvbf(y->alpha_b, mixed, alb, Q38_GVH, Q38_D, EP_STORE);
+  mvbf(y->beta_b, mixed, beb, Q38_GVH, Q38_D, EP_STORE);
   GE();
   { struct { const float *x, *w; float *st, *cv; } a = { qkv, y->conv1d, gC[il], cvb }; D(&k_gconv, Q38_GQKV / 256, 1, 256, &a, sizeof a); }
   { struct { const float *cv, *al, *be, *dt, *A; float *S; const float *z, *nw; int8_t *yq; float *yd, *ys; } a =
@@ -1034,7 +1053,8 @@ static void block_attn(uint32_t il, uint32_t pos) {
   mvq(&y->wq, NULL, mq, qf, NULL, NULL, Q38_AQF, Q38_D, 0, EP_STORE, 1);
   mvq(&y->wk, NULL, mq, kk, NULL, NULL, 512, Q38_D, 0, EP_STORE, 1);
   mvq(&y->wv, NULL, mq, vv, NULL, NULL, 512, Q38_D, 0, EP_STORE, 1);
-  mvf(y->iw, mixed, d_iqk, 640, Q38_D, EP_STORE);
+  mvbf(y->iq_b, mixed, d_iqk, 512, Q38_D, EP_STORE);
+  mvbf(y->ik_b, mixed, d_iqk + 512, 128, Q38_D, EP_STORE);
   GE();
   { struct { const float *qf, *k, *v, *qn, *kn, *cs; float *qr; _Float16 *kc, *vc; uint32_t pos; } a =
       { qf, kk, vv, y->qn, y->kn, rope_cs, qr, kc[il], vc[il], pos };
@@ -1067,8 +1087,8 @@ static void block_attn(uint32_t il, uint32_t pos) {
 static void block_moe(uint32_t il) {
   const layer *y = &L[il];
   GB();
-  mvf(y->router, mixed, lg, Q38_NE, Q38_D, EP_STORE);
-  mvf(y->sh_inp, mixed, sgb, 1, Q38_D, EP_STORE);
+  mvbf(y->router_b, mixed, lg, Q38_NE, Q38_D, EP_STORE);
+  mvbf(y->shinp_b, mixed, sgb, 1, Q38_D, EP_STORE);
   mvq(&y->sh_gate, NULL, mq, shg, NULL, NULL, Q38_FF, Q38_D, 0, EP_STORE, 1);
   mvq(&y->sh_up, NULL, mq, shu, NULL, NULL, Q38_FF, Q38_D, 0, EP_STORE, 1);
   GE();
@@ -1176,7 +1196,7 @@ int main(int argc, char **argv) {
     { &k_idx_prep, "k_idx_prep" }, { &k_idx_pool, "k_idx_pool" }, { &k_idx_score, "k_idx_score" }, { &k_idx_topk, "k_idx_topk" },
     { &k_adec_sel, "k_adec_sel" }, { &k_asel_b, "k_asel_b" }, { &k_hcup_mix, "k_hcup_mix" }, { &k_asel2_b, "k_asel2_b" },
     { &k_gconv_v, "k_gconv_v" }, { &k_gconv_vstate, "k_gconv_vstate" }, { &k_gscan_v, "k_gscan_v" }, { &k_ple_b2_v, "k_ple_b2_v" },
-    { &k_ple_hist_v, "k_ple_hist_v" } };
+    { &k_ple_hist_v, "k_ple_hist_v" }, { &k_mvbf, "k_mvbf" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
   { const hd_buf b[5] = { wbuf, arena, hostbuf, phostbuf, *hd_code_mem(code) }; hd_probe(q, &k_touch, b, 5); }
 
