@@ -26,9 +26,9 @@ a request's output never depends on the other requests.
 
 | tok/s | morning | now |
 |---|---|---|
-| prefill 512 / 2048 tokens | 1528 / 1729 | 1678 / 1902 |
-| prompt of 2202 / 11010 tokens | 1528 / 1495 | 1673 / 1629 |
-| 64 sessions: prefill / decode | 1805 / 355 | 2002 / 365 |
+| prefill 512 / 2048 tokens | 1528 / 1729 | 1691 / 1975 |
+| prompt of 2202 / 11010 tokens | 1528 / 1495 | 1727 / 1768 |
+| 64 sessions: prefill / decode | 1805 / 355 | 2023 / 365 |
 | decode, one session (255 tokens generated; after a 2202-token prompt) | 42.3; 39.6 | 44.8; 41.7 |
 
 Server figures were not re-measured after the merges (morning: 16 / 64 parallel requests 175 / 425 tok/s, first token
@@ -36,6 +36,8 @@ Server figures were not re-measured after the merges (morning: 16 / 64 parallel 
 - expert GEMMs of the prefill in generated assembly by default (`INK_MOE_AS=0`: compiled kernels, `=16`: 16-wave shape):
   weight decode through an LDS table, leaner K loop, partial tiles in the same kernels;
 - expert tiles: padded 16-row fragments skipped, no 16 x 256 tiles (`INK_MOE_THR=16` brings them back);
+- prefill attention by batches of up to 208 rows in equal sizes (`INK_ABLK`, `INK_ABLK_FIXED=1`: old packing), K / V
+  prefetch issued after the barrier: `k_fa_d` 125 -> 90 ms per 2048 tokens;
 - decode small kernels 3.26 -> 2.09 ms per token (`k_mixn` / `k_mix1`, `k_rmsn`, `k_prep2`, `k_touch`, `k_mv_h16`).
 Method and tools: `docs/METHOD.md`; machine and dead ends: `docs/STRIX.md`; NPU: `docs/NPU.md`.
 

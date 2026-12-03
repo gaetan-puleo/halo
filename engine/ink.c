@@ -791,7 +791,16 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
   // batch by batch of at most ablk rows. The scratch rows of P_qo / P_tab (after the decode rows) are reused by every
   // batch, so the tables never leave the 32 MB last-level cache (they were 201 MB per layer written to and read back from
   // DRAM). Pieces start at multiples of 16 rows of their segment: the attention tiles do not move.
-  static uint32_t ablk; if (!ablk) ablk = getenv("INK_ABLK") ? (uint32_t)atoi(getenv("INK_ABLK")) & ~15u : 128;
+  // Batch size: the tables are 105 KB per row and must stay in the cache, but a batch of 128 rows is only 192 waves
+  // for 80 SIMDs, which then idle at every barrier and memory wait: up to 208 rows (22 MB of tables, 312 waves), in
+  // equal batches (a short last batch runs with few waves again). k_fa_d 119 -> 89 ms per 2048 tokens.
+  static uint32_t ablk_max; if (!ablk_max) ablk_max = getenv("INK_ABLK") ? (uint32_t)atoi(getenv("INK_ABLK")) & ~15u : 208;
+  uint32_t ablk = ablk_max;
+  if (!getenv("INK_ABLK_FIXED")) {
+    uint32_t tot = 0; for (uint32_t s = 0; s < B_ns; s++) tot += (sg_n[s] + 15) & ~15u;
+    const uint32_t nb = (tot + ablk_max - 1) / ablk_max;
+    if (nb) ablk = ((tot + nb - 1) / nb + 15) & ~15u;
+  }
   for (uint32_t s = 0, g0 = 0; s < B_ns; ) {
     struct { uint32_t s, g0, n, x0; } pc[MAXSEG]; uint32_t np_ = 0, used = 0;
     while (s < B_ns && used < ablk && np_ < MAXSEG) {   // pieces of this batch
