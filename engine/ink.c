@@ -170,7 +170,7 @@ static void load_model(void) {
 static hd_kernel k_embed, k_rmsnorm, k_mix, k_control, k_mv_bf16, k_mv_f32, k_conv, k_prep, k_attn, k_gate, k_add,
                  k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax, k_ctl_h, k_ctl_o, k_head_q, k_head_s1, k_head_t1, k_head_s2, k_head_t, k_head_x, k_mv_p12, k_mv_p12x, k_xperm,
                  k_embed_b, k_rmsnorm_b, k_mix_b, k_control_b, k_gemm_bf16, k_mv_f32_b, k_conv_b, k_prep_b, k_attn_b, k_gate_b,
-                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as, k_conv_p, k_router_mm, k_sort_count, k_sort_scan, k_sort_scatter, k_ctl_o_t, k_moe_gu_nv, k_moe_gu_nv16, k_rmsnorm_bb, k_prep_m, k_attn_m, k_attn_mg, k_argmax_m, k_cand_m, k_gemm_sk16, k_gemm_sk32, k_gemm_sk64, k_gemm_skp16, k_gemm_skp32, k_gemm_skp64;
+                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as, k_conv_p, k_router_mm, k_sort_count, k_sort_scan, k_sort_scatter, k_ctl_o_t, k_moe_gu_nv, k_moe_gu_nv16, k_rmsnorm_bb, k_prep_m, k_attn_m, k_attn_mg, k_argmax_m, k_cand_m, k_gemm_sk16, k_gemm_sk32, k_gemm_sk64, k_gemm_skp16, k_gemm_skp32, k_gemm_skp64, k_situ_q8, k_comb_conv;
 // INK_PROF: per-kernel GPU time (timestamp after every dispatch)
 static uint64_t *prof_ts; static const char *prof_nm[65536]; static int prof_n = -1;
 // GB()..GE(): the dispatches in between are independent (no barrier between them, they overlap on the GPU)
@@ -363,15 +363,15 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
     static int force_g = -1; if (force_g < 0) force_g = getenv("INK_ATTN_G") != NULL;
     const uint32_t nkeys = swa && pos >= INK_SWA ? INK_SWA : pos + 1;
     if (nkeys > INK_ATTN_LDS || force_g) {   // long full attention: scores in a global buffer
-      struct { const float *q, *table; const _Float16 *kc, *vc; float *out; uint32_t pos, swa; float *sbuf; } a = { qo, table, kc[slot], vc[slot], ob, pos, ring_msk(il), attn_s };
+      struct { const float *q, *table; const _Float16 *kc, *vc; float *out; uint32_t pos, swa; float *sbuf; const float *g; } a = { qo, table, kc[slot], vc[slot], ob, pos, ring_msk(il), attn_s, Gb };
       D(&k_attn_g, INK_NH, 1, 256, &a, sizeof a);
     } else {
-      struct { const float *q, *table; const _Float16 *kc, *vc; float *out; uint32_t pos, swa; } a = { qo, table, kc[slot], vc[slot], ob, pos, ring_msk(il) };
+      struct { const float *q, *table; const _Float16 *kc, *vc; float *out; uint32_t pos, swa; const float *g; } a = { qo, table, kc[slot], vc[slot], ob, pos, ring_msk(il), Gb };
       D(&k_attn, INK_NH, 1, 256, &a, sizeof a);
     }
   }
   dsum("kqv_out", slot, ob, INK_QD);
-  { struct { float *o; const float *g; uint32_t n; } a = { ob, Gb, INK_QD }; D(&k_gate, INK_QD / 256, 1, 256, &a, sizeof a); }
+  // (output gate fused into the attention kernel)
   mvp(&y->po, y->wo, ob, ab, INK_D, INK_QD);
   // conv + residual add in one kernel (the attention-residual block start keeps the plain conv output)
   float *ffn_inp;
@@ -406,8 +406,7 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
     { struct { const void *w; const uint32_t *sel; const float *s; const int8_t *xq; const float *xd; float *out; uint32_t n, k, xs; } a =
         { y->gu, sel, y->gu_s, xq, xd, gub, 2 * INK_FF, INK_D, 0 };
       D(&k_mv_nvfp4, 2 * INK_FF / 8, INK_TOPK, 256, &a, sizeof a); }
-    { struct { const float *gu; float *act; } a = { gub, actb }; D(&k_situ, INK_FF / 256 + (INK_FF % 256 != 0), INK_TOPK, 256, &a, sizeof a); }
-    { struct { const float *x; int8_t *q; float *d; uint32_t n; } a = { actb, xq, xd, INK_TOPK * INK_FF }; D(&k_q8, INK_TOPK * INK_FF / 256, 1, 256, &a, sizeof a); }
+    { struct { const float *gu; int8_t *q; float *d; } a = { gub, xq, xd }; D(&k_situ_q8, INK_TOPK * INK_FF / 256, 1, 256, &a, sizeof a); }
     if (getenv("INK_XQSTAT")) { hd_finish(q); uint32_t z = 0, z1 = 0; for (uint32_t i = 0; i < INK_TOPK * INK_FF; i++) { z += xq[i] == 0; z1 += xq[i] >= -1 && xq[i] <= 1; }
       static uint64_t tz, tz1, tn; tz += z; tz1 += z1; tn += INK_TOPK * INK_FF; if (slot == 43) fprintf(stderr, "xq(act) zeros %.3f, |q|<=1 %.3f\n", (double)tz / tn, (double)tz1 / tn); }
     { struct { const void *w; const uint32_t *sel; const float *s; const int8_t *xq; const float *xd; float *out; uint32_t n, k, xs; } a =
@@ -418,9 +417,10 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
   if (dump_on) { hd_finish(q); uint32_t ss = 0; for (int i = 0; i < 8; i++) ss += sel[i]; printf("ffn_moe_topk-%u | %u\n", slot, ss); }
   dsum("ffn_moe_weights_scaled", slot, ew, INK_TOPK);
   dsum("ffn_moe_gate_up", slot, gub, INK_TOPK * 2 * INK_FF); dsum("ffn_moe_situ", slot, actb, INK_TOPK * INK_FF); dsum("ffn_moe_down", slot, dnb, INK_TOPK * INK_D);
-  { struct { const float *d, *w; float *out; } a = { dnb, ew, moe }; D(&k_combine, (INK_D + 255) / 256, 1, 256, &a, sizeof a); }
-  dsum("ffn_moe_out", slot, moe, INK_D);
-  conv_r(moe, y->fconv, NULL, cs[slot] + INK_CS_F * 3, out, INK_D, 1, ffn_inp);
+  {   // MoE combine + short conv + residual in one kernel
+    struct { const float *d, *ew, *w; float *st, *out; const float *res; } a = { dnb, ew, y->fconv, cs[slot] + INK_CS_F * 3, out, ffn_inp };
+    D(&k_comb_conv, INK_D / 256, 1, 256, &a, sizeof a);
+  }
   dsum("l_out", slot, out, INK_D);
   return out;
 }
@@ -1042,7 +1042,7 @@ int main(int argc, char **argv) {
     { &k_embed_b, "k_embed_b" }, { &k_rmsnorm_b, "k_rmsnorm_b" }, { &k_mix_b, "k_mix_b" }, { &k_control_b, "k_control_b" },
     { &k_gemm_bf16, "k_gemm_bf16" }, { &k_mv_f32_b, "k_mv_f32_b" }, { &k_conv_b, "k_conv_b" }, { &k_prep_b, "k_prep_b" },
     { &k_attn_b, "k_attn_b" }, { &k_gate_b, "k_gate_b" }, { &k_router_b, "k_router_b" }, { &k_moe_sort, "k_moe_sort" },
-    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" }, { &k_moe_mm_nv16, "k_moe_mm_nv16" }, { &k_moe_mm_bf16, "k_moe_mm_bf16" },  { &k_f2bf_b, "k_f2bf_b" }, { &k_gemm_bb, "k_gemm_bb" }, { &k_ctl_h_b, "k_ctl_h_b" }, { &k_ctl_o_b, "k_ctl_o_b" }, { &k_attn_g, "k_attn_g" }, { &k_conv_p, "k_conv_p" }, { &k_router_mm, "k_router_mm" }, { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_ctl_o_t, "k_ctl_o_t" }, { &k_moe_gu_nv, "k_moe_gu_nv" }, { &k_moe_gu_nv16, "k_moe_gu_nv16" }, { &k_rmsnorm_bb, "k_rmsnorm_bb" }, { &k_prep_m, "k_prep_m" }, { &k_attn_m, "k_attn_m" }, { &k_attn_mg, "k_attn_mg" }, { &k_argmax_m, "k_argmax_m" }, { &k_cand_m, "k_cand_m" }, { &k_gemm_sk16, "k_gemm_sk16" }, { &k_gemm_sk32, "k_gemm_sk32" }, { &k_gemm_sk64, "k_gemm_sk64" }, { &k_gemm_skp16, "k_gemm_skp16" }, { &k_gemm_skp32, "k_gemm_skp32" }, { &k_gemm_skp64, "k_gemm_skp64" } };
+    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" }, { &k_moe_mm_nv16, "k_moe_mm_nv16" }, { &k_moe_mm_bf16, "k_moe_mm_bf16" },  { &k_f2bf_b, "k_f2bf_b" }, { &k_gemm_bb, "k_gemm_bb" }, { &k_ctl_h_b, "k_ctl_h_b" }, { &k_ctl_o_b, "k_ctl_o_b" }, { &k_attn_g, "k_attn_g" }, { &k_conv_p, "k_conv_p" }, { &k_router_mm, "k_router_mm" }, { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_ctl_o_t, "k_ctl_o_t" }, { &k_moe_gu_nv, "k_moe_gu_nv" }, { &k_moe_gu_nv16, "k_moe_gu_nv16" }, { &k_rmsnorm_bb, "k_rmsnorm_bb" }, { &k_prep_m, "k_prep_m" }, { &k_attn_m, "k_attn_m" }, { &k_attn_mg, "k_attn_mg" }, { &k_argmax_m, "k_argmax_m" }, { &k_cand_m, "k_cand_m" }, { &k_gemm_sk16, "k_gemm_sk16" }, { &k_gemm_sk32, "k_gemm_sk32" }, { &k_gemm_sk64, "k_gemm_sk64" }, { &k_gemm_skp16, "k_gemm_skp16" }, { &k_gemm_skp32, "k_gemm_skp32" }, { &k_gemm_skp64, "k_gemm_skp64" }, { &k_situ_q8, "k_situ_q8" }, { &k_comb_conv, "k_comb_conv" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
   {   // hand-written assembly kernels: <dir>/ink_asm.hsaco next to ink.hsaco
     char ap[4096]; snprintf(ap, sizeof ap, "%s", argv[2]);

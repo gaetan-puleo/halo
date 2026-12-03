@@ -329,7 +329,7 @@ HD_KERNEL HD_BLOCK(128) void k_prep(prep_args a) {
 }
 
 // ---------------------------------------------------------------- attention (decode): grid 24 heads, 256 threads
-struct attn_args { const f32 *q, *table; const f16 *kc, *vc; f32 *out; u32 pos, swa; };
+struct attn_args { const f32 *q, *table; const f16 *kc, *vc; f32 *out; u32 pos, swa; const f32 *G; };   // G: fused output gate
 HD_DEV void attn_body(const attn_args &a, u32 h) {
   HD_SHARED f32 s[INK_ATTN_LDS];
   HD_SHARED f32 qs[INK_HD];
@@ -375,11 +375,15 @@ HD_DEV void attn_body(const attn_args &a, u32 h) {
   for (; j < n; j += 2) o = __builtin_fmaf(s[j], (f32)a.vc[(u64)((lo + j) & msk) * INK_KVD + g * INK_HD + d], o);
   part[hf][d] = o;
   sync();
-  if (t < INK_HD) a.out[h * INK_HD + t] = (part[0][t] + part[1][t]) / sum;
+  if (t < INK_HD) {
+    f32 ov = (part[0][t] + part[1][t]) / sum;
+    if (a.G) { asm("" : "+v"(ov)); ov = ov * sigmoid(a.G[h * INK_HD + t]); }   // output gate (as k_gate)
+    a.out[h * INK_HD + t] = ov;
+  }
 }
 HD_KERNEL HD_BLOCK(256) void k_attn(attn_args a) { attn_body(a, bid()); }
 // same kernel with the scores in a global buffer [head][MAXCTX] instead of the LDS: contexts above INK_ATTN_LDS keys
-struct attng_args { const f32 *q, *table; const f16 *kc, *vc; f32 *out; u32 pos, swa; f32 *sbuf; };
+struct attng_args { const f32 *q, *table; const f16 *kc, *vc; f32 *out; u32 pos, swa; f32 *sbuf; const f32 *G; };
 HD_DEV void attn_body_g(const attng_args &a, u32 h, f32 *s) {
   HD_SHARED f32 qs[INK_HD];
   HD_SHARED f32 red[8];
@@ -424,7 +428,11 @@ HD_DEV void attn_body_g(const attng_args &a, u32 h, f32 *s) {
   for (; j < n; j += 2) o = __builtin_fmaf(s[j], (f32)a.vc[(u64)((lo + j) & msk) * INK_KVD + g * INK_HD + d], o);
   part[hf][d] = o;
   sync();
-  if (t < INK_HD) a.out[h * INK_HD + t] = (part[0][t] + part[1][t]) / sum;
+  if (t < INK_HD) {
+    f32 ov = (part[0][t] + part[1][t]) / sum;
+    if (a.G) { asm("" : "+v"(ov)); ov = ov * sigmoid(a.G[h * INK_HD + t]); }   // output gate (as k_gate)
+    a.out[h * INK_HD + t] = ov;
+  }
 }
 HD_KERNEL HD_BLOCK(256) void k_attn_g(attng_args a) { attn_body_g(a, bid(), a.sbuf + (u64)bid() * INK_MAXCTX); }
 
@@ -1797,13 +1805,13 @@ struct attnm_args { const f32 *q, *table; const u64 *kct, *vct; f32 *out; const 
 HD_KERNEL HD_BLOCK(256) void k_attn_m(attnm_args m) {
   const u32 r = bidy();
   const attn_args a = { m.q + (u64)r * INK_QD, m.table + (u64)r * INK_NH * (INK_EXT + 1), (const f16 *)m.kct[r], (const f16 *)m.vct[r],
-                        m.out + (u64)r * INK_QD, m.posv[r], m.swa };
+                        m.out + (u64)r * INK_QD, m.posv[r], m.swa, nullptr };
   attn_body(a, bid());
 }
 HD_KERNEL HD_BLOCK(256) void k_attn_mg(attnm_args m) {   // scores in a global buffer: any context length
   const u32 r = bidy();
   const attng_args a = { m.q + (u64)r * INK_QD, m.table + (u64)r * INK_NH * (INK_EXT + 1), (const f16 *)m.kct[r], (const f16 *)m.vct[r],
-                         m.out + (u64)r * INK_QD, m.posv[r], m.swa, m.sbuf };
+                         m.out + (u64)r * INK_QD, m.posv[r], m.swa, m.sbuf, nullptr };
   attn_body_g(a, bid(), m.sbuf + ((u64)r * INK_NH + bid()) * m.sctx);
 }
 HD_KERNEL HD_BLOCK(1024) void k_argmax_m(f32 *logits, u32 *tok, u32 ld) { argmax_body(logits + (u64)bid() * ld, tok + bid()); }
@@ -1883,3 +1891,39 @@ HD_KERNEL HD_BLOCK(64) void k_gemm_sk64(gsk_args a) { gemm_sk<64, 0>(a.x, a.w, a
 HD_KERNEL HD_BLOCK(64) void k_gemm_skp16(gsk_args a) { gemm_sk<16, 1>(a.x, a.w, a.rb, a.ovf, a.y, a.t, a.n, a.k, a.ldy); }
 HD_KERNEL HD_BLOCK(64) void k_gemm_skp32(gsk_args a) { gemm_sk<32, 1>(a.x, a.w, a.rb, a.ovf, a.y, a.t, a.n, a.k, a.ldy); }
 HD_KERNEL HD_BLOCK(64) void k_gemm_skp64(gsk_args a) { gemm_sk<64, 1>(a.x, a.w, a.rb, a.ovf, a.y, a.t, a.n, a.k, a.ldy); }
+
+// ======================================================================== decode fusions (same expressions as the separate kernels)
+// SITU + q8 of the 8 experts' activations: flat index i = e * FF + j, 32-wide q8 blocks never cross an expert
+HD_KERNEL HD_BLOCK(256) void k_situ_q8(const f32 *gu, i8 *q, f32 *d) {
+  const u32 i = bid() * 256 + tid();
+  if (i >= INK_TOPK * INK_FF) return;
+  const u32 e = i / INK_FF, j = i % INK_FF;
+  const f32 g = gu[e * 2 * INK_FF + j], u = gu[e * 2 * INK_FF + INK_FF + j];
+  const f32 a = tanh_(g * (1.0f / INK_SITU_B)) * INK_SITU_B * sigmoid(g);
+  const f32 up = tanh_(u * (1.0f / INK_SITU_LB)) * INK_SITU_LB;
+  f32 v = a * up;
+  asm("" : "+v"(v));
+  const f32 am = wave_max(__builtin_fabsf(v));
+  const f32 dd = am / 127.0f;
+  q[i] = am == 0.0f ? (i8)0 : (i8)__builtin_roundf(v / dd);
+  if (lane() == 0) d[i / 32] = dd;
+}
+// MoE combine (as k_combine) + short conv with residual (as k_conv)
+HD_KERNEL HD_BLOCK(256) void k_comb_conv(const f32 *dn, const f32 *ew, const f32 *w, f32 *st, f32 *out, const f32 *res) {
+  const u32 c = bid() * 256 + tid();
+  if (c >= INK_D) return;
+  f32 x3 = dn[c] * ew[0];
+  for (u32 e = 1; e < INK_TOPK; e++) x3 = x3 + dn[e * INK_D + c] * ew[e];
+  asm("" : "+v"(x3));
+  const f32 x0 = st[c * 3 + 0], x1 = st[c * 3 + 1], x2 = st[c * 3 + 2];
+  // the chain in the order k_conv compiles to (x3, x1, x2, x0), then + x3 outside the chain
+  f32 o = x3 * w[c * 4 + 3];
+  o = __builtin_fmaf(x1, w[c * 4 + 1], o); o = __builtin_fmaf(x2, w[c * 4 + 2], o); o = __builtin_fmaf(x0, w[c * 4 + 0], o);
+  asm("" : "+v"(o));
+  f32 sq = 2.2360679774997896f;   // sqrt(5) rounded, then a runtime rcp: what k_conv compiles to
+  asm("" : "+v"(sq));
+  f32 r = (x3 + o) * __builtin_amdgcn_rcpf(sq);
+  { f32 rv = res[c]; asm("" : "+v"(r)); r = rv + r; }
+  out[c] = r;
+  st[c * 3 + 0] = x1; st[c * 3 + 1] = x2; st[c * 3 + 2] = x3;
+}
