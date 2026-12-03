@@ -628,12 +628,6 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
         M_kct + (size_t)slot * SMAX, M_vct + (size_t)slot * SMAX, M_pos };
     D(&k_prep_m, INK_NH, B_nd, 128, &a, sizeof a);
   }
-  for (uint32_t s = 0; s < B_ns; s++) {
-    const size_t r0 = sg_r0[s];
-    prepa a = { P_Q + r0 * INK_QD, P_K + r0 * INK_KVD, P_V + r0 * INK_KVD, P_R + r0 * INK_NREL * INK_NH, P_S + r0 * INK_NH, y->qclip, y->relclip, y->relbias,
-                P_qo + r0 * INK_QD, P_tab + r0 * ldt, sg_kc[s][slot], sg_vc[s][slot], sg_p0[s], (uint32_t)!swa, INK_QD, INK_NREL * INK_NH, INK_NH, msk };
-    D(&k_prep_b, INK_NH, sg_n[s], 128, &a, sizeof a);
-  }
   GE(); GB();   // attention
   if (B_nd) {   // decode rows: decode attention per row (then gate + bf16 below)
     struct { const float *q, *table; const uint64_t *kct, *vct; float *out; const uint32_t *posv; uint32_t swa; float *sbuf; uint32_t sctx; } b =
@@ -642,13 +636,36 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
     if (m3 && (swa || M_maxpos + 1 <= 4096)) D(swa ? &k_attn_m3s : &k_attn_m3f, INK_NKV, B_nd, 256, &b, sizeof b);   // 3 heads per K / V read
     else D(!swa && M_maxpos + 1 > INK_ATTN_LDS ? &k_attn_mg : &k_attn_m, INK_NH, B_nd, 256, &b, sizeof b);
   }
-  for (uint32_t s = 0; s < B_ns; s++) {   // prefill segments: flash attention, output gate + bf16 fused
-    const size_t r0 = sg_r0[s];
-    struct { const float *q, *table; const _Float16 *kc, *vc; float *out; uint32_t pos0, t, swa; const float *g; uint16_t *ob; } a =
-      { P_qo + r0 * INK_QD, P_tab + r0 * ldt, sg_kc[s][slot], sg_vc[s][slot], P_o + r0 * INK_QD, sg_p0[s], sg_n[s], ring_msk(il), P_G + r0 * INK_QD, P_ob + r0 * INK_QD };
-    D(&k_fa_b, (sg_n[s] + 15) / 16, INK_NKV, 96, &a, sizeof a);
-  }
   GE();
+  // Prefill segments, cache-blocked: q / k / v normalization + relative tables (98 KB per token) then the flash attention,
+  // batch by batch of at most ablk rows. The scratch rows of P_qo / P_tab (after the decode rows) are reused by every
+  // batch, so the tables never leave the 32 MB last-level cache (they were 201 MB per layer written to and read back from
+  // DRAM). Pieces start at multiples of 16 rows of their segment: the attention tiles do not move.
+  static uint32_t ablk; if (!ablk) ablk = getenv("INK_ABLK") ? (uint32_t)atoi(getenv("INK_ABLK")) & ~15u : 128;
+  for (uint32_t s = 0, g0 = 0; s < B_ns; ) {
+    struct { uint32_t s, g0, n, x0; } pc[MAXSEG]; uint32_t np_ = 0, used = 0;
+    while (s < B_ns && used < ablk && np_ < MAXSEG) {   // pieces of this batch
+      const uint32_t left = sg_n[s] - g0, n = left < ablk - used ? left : ablk - used;
+      pc[np_].s = s; pc[np_].g0 = g0; pc[np_].n = n; pc[np_].x0 = B_nd + used; np_++;
+      used += (n + 15) & ~15u; g0 += n;
+      if (g0 == sg_n[s]) { s++; g0 = 0; }
+    }
+    GB();
+    for (uint32_t i = 0; i < np_; i++) {
+      const size_t r0 = sg_r0[pc[i].s] + pc[i].g0, x0 = pc[i].x0;
+      prepa a = { P_Q + r0 * INK_QD, P_K + r0 * INK_KVD, P_V + r0 * INK_KVD, P_R + r0 * INK_NREL * INK_NH, P_S + r0 * INK_NH, y->qclip, y->relclip, y->relbias,
+                  P_qo + x0 * INK_QD, P_tab + x0 * ldt, sg_kc[pc[i].s][slot], sg_vc[pc[i].s][slot], sg_p0[pc[i].s] + pc[i].g0, (uint32_t)!swa, INK_QD, INK_NREL * INK_NH, INK_NH, msk };
+      D(&k_prep_b, INK_NH, pc[i].n, 128, &a, sizeof a);
+    }
+    GE(); GB();
+    for (uint32_t i = 0; i < np_; i++) {   // flash attention, output gate + bf16 fused
+      const size_t r0 = sg_r0[pc[i].s] + pc[i].g0, x0 = pc[i].x0;
+      struct { const float *q, *table; const _Float16 *kc, *vc; float *out; uint32_t pos0, t, swa; const float *g; uint16_t *ob; } a =
+        { P_qo + x0 * INK_QD, P_tab + x0 * ldt, sg_kc[pc[i].s][slot], sg_vc[pc[i].s][slot], P_o + r0 * INK_QD, sg_p0[pc[i].s] + pc[i].g0, pc[i].n, ring_msk(il), P_G + r0 * INK_QD, P_ob + r0 * INK_QD };
+      D(&k_fa_b, (pc[i].n + 15) / 16, INK_NKV, 96, &a, sizeof a);
+    }
+    GE();
+  }
   if (B_nd) {
     { struct { float *o; const float *g; uint32_t ldg; } g = { P_o, P_G, INK_QD }; D(&k_gate_b, INK_QD / 256, B_nd, 256, &g, sizeof g); }
     f2bf_b(P_o, INK_QD, P_ob, B_nd, INK_QD);

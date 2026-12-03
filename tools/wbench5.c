@@ -47,6 +47,30 @@ int main(int argc, char **argv) {
     }
     return 0;
   }
+  if (argc > 2 && !strcmp(argv[2], "cache")) {   // write then read the same buffer, by size: is the last-level cache write-back?
+    hd_kernel kwr; if (hd_kernel_get(c, "k_wr", &kwr)) return 1;
+    const double mbs[] = { 4, 12, 24, 48, 200, 1024 };
+    for (int i = 0; i < 6; i++) {
+      const size_t bytes = (size_t)(mbs[i] * 1048576);
+      hd_buf b; if (hd_alloc(d, bytes, HD_MEM_CACHED, &b)) return 1; memset(b.ptr, 1, bytes);
+      const uint32_t g = bytes >= ((size_t)64 << 20) ? 4096 : 256, per = (uint32_t)(bytes / 16 / g) & ~1023u;
+      const int reps = (int)(((size_t)4 << 30) / bytes) + 1;
+      double tm[3];
+      for (int m = 0; m < 3; m++) {   // 0: writes only, 1: reads only, 2: write then read (two dispatches)
+        struct { void *p; uint32_t *o; uint32_t per, mode; } a = { b.ptr, ob.ptr, per, 0 };
+        const double t0 = now();
+        for (int r = 0; r < reps; r++) {
+          if (m != 1) { a.mode = 0; hd_dispatch(q, &kwr, &a, sizeof a, g, 1, 1, 256, 1, 1); hd_barrier(q); }
+          if (m != 0) { a.mode = 1; hd_dispatch(q, &kwr, &a, sizeof a, g, 1, 1, 256, 1, 1); hd_barrier(q); }
+        }
+        hd_finish(q); tm[m] = (now() - t0) / reps;
+      }
+      const double gb = (double)per * 16 * g / 1e9;
+      printf("%6.0f MiB: write %6.1f GB/s | read %6.1f GB/s | write + read %6.1f GB/s (per pass)\n", mbs[i], gb / tm[0], gb / tm[1], 2 * gb / tm[2]);
+      hd_free(d, &b);
+    }
+    return 0;
+  }
   if (argc > 3 && !strcmp(argv[2], "wg")) {   // fixed buffer (GiB), workgroup count sweep: bytes streamed per workgroup
     const size_t bytes = (size_t)atoi(argv[3]) << 30;
     hd_buf b, ob2; if (hd_alloc(d, bytes, HD_MEM_CACHED, &b) || hd_alloc(d, (size_t)1 << 28, HD_MEM_CACHED, &ob2)) return 1;

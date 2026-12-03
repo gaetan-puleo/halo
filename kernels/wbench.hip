@@ -133,3 +133,14 @@ HD_KERNEL HD_BLOCK(256) void k_rd(const u32x4 *p, u32 *out, u32 per) {
 }
 // CPU round trip: writes 2304 floats (in + 1)
 HD_KERNEL HD_BLOCK(256) void k_rt(const f32 *in, f32 *out) { for (u32 i = tid(); i < 2304; i += 256) out[i] = in[i] + 1.0f; }
+
+// streaming write / read-modify of the same layout as k_rd (mode 0: write, 1: read)
+HD_KERNEL HD_BLOCK(256) void k_wr(u32x4 *p, u32 *out, u32 per, u32 mode) {
+  u32x4 *q = p + (u64)bid() * per;
+  u32x4 s = {bid(), 0, 0, 0};
+  for (u32 j = tid(); j < per; j += 1024) {
+    if (mode) { s ^= q[j]; s ^= q[j + 256]; s ^= q[j + 512]; s ^= q[j + 768]; }
+    else { q[j] = s; q[j + 256] = s; q[j + 512] = s; q[j + 768] = s; }
+  }
+  if (mode) out[bid() * 256 + tid()] = s.x ^ s.y ^ s.z ^ s.w;
+}
