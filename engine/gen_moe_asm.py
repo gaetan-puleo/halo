@@ -19,7 +19,9 @@ ROWB = (BK + 8) * 2          # 144 bytes per LDS row
 BOFF = 128 * ROWB            # B tile
 XOFF = 2 * BOFF              # xd of the block: [half][slot] f32, slot(r) = (r & ~15) + (r & 1) * 8 + ((r & 15) >> 1)
 ROFF = XOFF + 1024           # output row of each tile row, same slot order
-LDS = ROFF + 512
+ROFF2 = ROFF + 512           # the same in plain row order (gate_up epilogue)
+LDS = ROFF2 + 512
+LE = 129                     # row stride (f32) of the epilogue tile, as moe_mm's Ep
 NVB = 36
 
 # acc(i, j): 64; part of one row pair: 32; B fragments of the two 16-k steps of a half: 32; two A fragment sets (a row
@@ -27,9 +29,10 @@ NVB = 36
 ACC, PART, FRB, FRA, ZERO = 0, 64, 96, 128, 160
 XS = 168                     # two sets of 8 block scales (double-buffered), v168..183
 RA, RQ, RS, RX, BP, TMP = 184, 200, 204, 205, 206, 222
-VT, VS, VXS, VFA, VFB, VXL, VGA, VGB, VXD, VC3, VRR, VZ = 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253
+RQ2, RS2 = 237, 241          # second weight prefetch set (the decode temporaries stop at TMP + 14)
+VT, VS, VXS, VFA, VFB, VXL, VGA, VGB, VXD, VC3, VRR, VZ, VWM = 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254
 NVGPR = 256
-NSGPR = 48
+NSGPR = 56
 # SGPR: s[0:1] kernarg, s2 n-tile, s3 tile
 # s[4:5] W, s[6:7] escale, s[8:9] off, s[10:11] lst, s[12:13] tl, s[14:15] xh, s[16:17] xd, s[18:19] out, s20 N, s21 K, s[22:23] ntl
 # s24 nb, s25 tv / e, s26 m0 / tmp, s27 off[e] + m0, s28 escale bits, s29 block to prefetch
@@ -51,20 +54,25 @@ def sload_vec(dst_s, base, idx_s, tmpv):
     e("\ts_waitcnt vmcnt(0)")
     e(f"\tv_readfirstlane_b32 {dst_s}, v{tmpv}")
 
-def prefetch(sa, sb, sx):
+def prefetch_a(sa, sx):
     for c in range(4):
         e(f"\tglobal_load_b128 {vr(RA + c * 4, 4)}, v{VGA}, s[{sa}:{sa + 1}] offset:{c * 16}")
-    e(f"\tglobal_load_b128 {vr(RQ, 4)}, v{VGB}, s[{sb}:{sb + 1}] offset:4")
-    e(f"\tglobal_load_u16 v{RS}, v{VGB}, s[{sb}:{sb + 1}] offset:-16")   # see VGB / scale address below
     e(f"\tglobal_load_b32 v{RX}, v{VXD}, s[{sx}:{sx + 1}]")
 
-def decode():
+def prefetch_b(st, sb):
+    rq, rs = (RQ, RS) if st == 0 else (RQ2, RS2)
+    e(f"\tglobal_load_b128 {vr(rq, 4)}, v{VGB}, s[{sb}:{sb + 1}] offset:4")
+    e(f"\tglobal_load_u16 v{rs}, v{VRR}, s[{sb}:{sb + 1}]")   # VRR = scale offset after the prologue
+
+def decode(st):
     if "nodec" in EXP: return
-    """RQ (two sub-blocks: 4 dwords of nibbles), RS (2 scale bytes) -> BP: 16 dwords of f16 pairs"""
-    x, e4, m3, s16, t16, nz, sl, sh, tl, th, LBlo, LBhi, HBlo, HBhi, src, mag, sg, lob, hib, tmp = [T(k) for k in range(20)]
+    """weight set st (two sub-blocks: 4 dwords of nibbles, 2 scale bytes) -> BP: 16 dwords of f16 pairs"""
+    RQ_, RS_ = (RQ, RS) if st == 0 else (RQ2, RS2)
+    x, e4, m3, s16, t16, nz, sl, sh, tl, th, LBlo, LBhi, HBlo, HBhi, tmp = [T(k) for k in range(15)]
+    src, mag, sg, lob, hib = x, e4, m3, s16, t16     # (dead once the byte tables are built)
     for sb in range(2):
-        q0, q1 = f"v{RQ + 2 * sb}", f"v{RQ + 2 * sb + 1}"
-        e(f"\tv_bfe_u32 {x}, v{RS}, {8 * sb}, 8")
+        q0, q1 = f"v{RQ_ + 2 * sb}", f"v{RQ_ + 2 * sb + 1}"
+        e(f"\tv_bfe_u32 {x}, v{RS_}, {8 * sb}, 8")
         e(f"\tv_bfe_u32 {e4}, {x}, 3, 4")
         e(f"\tv_and_b32 {m3}, 7, {x}")
         # normal: ((e4 + 7) << 10) | (m3 << 7); e4 == 0: m3 * 2^-10 as f16 (high byte from a table); 0x7f: 0
@@ -147,9 +155,9 @@ def mma(st, p, first):
             c = ZERO if first else part(q, j)
             e(f"\tv_wmma_f32_16x16x16_f16 {vr(part(q, j), 8)}, {vr(FRA + st * 16 + q * 8, 8)}, {vr(FRB + st * 16 + j * 8, 8)}, {vr(c, 8)}")
 
-def block():
-    e("\ts_waitcnt vmcnt(0)")
-    decode()
+def block(st):
+    e("\ts_waitcnt vmcnt(2)")             # everything but the other weight set (just issued, two blocks ahead) has arrived
+    decode(st)
     if "nobar" not in EXP: e("\ts_barrier")                       # every wave is done reading the previous block
     for c in range(4):
         e(f"\tds_store_b128 v{VS}, {vr(RA + c * 4, 4)} offset:{c * 16}")
@@ -158,11 +166,16 @@ def block():
     e(f"\tds_store_b32 v{VXS}, v{RX}")
     e("\ts_waitcnt lgkmcnt(0)")
     # prefetch the next block (block 0 again past the end: valid memory, never used)
+    # activations of the next block, weights two blocks ahead into the set just consumed
     e("\ts_cmp_lt_u32 s29, s24")
     e("\ts_cselect_b64 s[36:37], s[30:31], s[14:15]")
-    e("\ts_cselect_b64 s[38:39], s[32:33], s[4:5]")
     e("\ts_cselect_b64 s[40:41], s[34:35], s[16:17]")
-    if "nopre" not in EXP: prefetch(36, 38, 40)
+    e("\ts_add_u32 s46, s29, 1")
+    e("\ts_cmp_lt_u32 s46, s24")
+    e("\ts_cselect_b64 s[38:39], s[32:33], s[4:5]")
+    if "nopre" not in EXP:
+        prefetch_a(36, 40)
+        prefetch_b(st, 38)
     for (lo, hi, inc) in ((30, 31, 128), (32, 33, NVB), (34, 35, 8)):
         e(f"\ts_add_u32 s{lo}, s{lo}, {inc}")
         e(f"\ts_addc_u32 s{hi}, s{hi}, 0")
@@ -187,154 +200,304 @@ def block():
                     for v in range(8):
                         if "nofmac" not in EXP: e(f"\tv_fmac_f32 v{acc(2 * p + q, j) + v}, v{part(q, j) + v}, v{XS + q * 8 + v}")
 
-name = "k_moe_dn_as"
-e("\t.text")
-e(f"\t.globl {name}")
-e("\t.p2align 8")
-e(f"\t.type {name},@function")
-e(f"{name}:")
-e("\ts_load_b512 s[4:19], s[0:1], 0x0")
-e("\ts_load_b128 s[20:23], s[0:1], 0x40")
-e(f"\tv_and_b32 v{VT}, 0x3ff, v0")
-e(f"\tv_mov_b32 v{VZ}, 0")
-e("\ts_waitcnt lgkmcnt(0)")
-sload_vec("s26", 22, "0", TMP)            # ntl[0]  (index register replaced below)
-e("\ts_cmp_ge_u32 s3, s26")
-e("\ts_cbranch_scc1 .Lend_moe")
-sload_vec("s25", 12, "s3", TMP)           # tv = tl[tile]
-e("\ts_and_b32 s26, s25, 0xffff")         # m0
-e("\ts_lshr_b32 s25, s25, 16")            # e
-sload_vec("s27", 8, "s25", TMP)           # off[e]
-e("\ts_add_u32 s27, s27, s26")            # first assignment of the tile in lst
-sload_vec("s28", 6, "s25", TMP)           # escale[e] (bits)
-e("\ts_lshr_b32 s24, s21, 6")             # nb = K / 64
-e("\ts_lshl_b32 s43, s2, 7")              # n0
-e("\ts_lshl_b32 s44, s20, 2")             # N * 4
-e(f"\tv_mov_b32 v{VC3}, 0x4200")          # 3.0 (f16)
-for r in range(ZERO, ZERO + 8): e(f"\tv_mov_b32 v{r}, 0")
-for r in range(ACC, ACC + 64): e(f"\tv_mov_b32 v{r}, 0")
-# rows: rr = lst[off[e] + m0 + t / 2]
-e(f"\tv_lshrrev_b32 {T(0)}, 1, v{VT}")              # r = t / 2
-e(f"\tv_and_b32 {T(1)}, 1, v{VT}")                  # t % 2
-e(f"\tv_add_nc_u32 {T(2)}, s27, {T(0)}")
-e(f"\tv_lshlrev_b32 {T(2)}, 2, {T(2)}")
-e(f"\tglobal_load_b32 v{VRR}, {T(2)}, s[10:11]")
-# LDS store address of the A / B row segment: r * 144 + (t % 2) * 64
-e(f"\tv_mul_u32_u24 v{VS}, {ROWB}, {T(0)}")
-e(f"\tv_lshl_add_u32 v{VS}, {T(1)}, 6, v{VS}")
-# slot(r) = (r & ~15) + (r & 1) * 8 + ((r & 15) >> 1)
-e(f"\tv_and_b32 {T(3)}, 0x70, {T(0)}")
-e(f"\tv_and_b32 {T(4)}, 1, {T(0)}")
-e(f"\tv_lshl_add_u32 {T(3)}, {T(4)}, 3, {T(3)}")
-e(f"\tv_bfe_u32 {T(4)}, {T(0)}, 1, 3")
-e(f"\tv_add_nc_u32 {T(3)}, {T(3)}, {T(4)}")         # slot
-e(f"\tv_lshlrev_b32 {T(3)}, 2, {T(3)}")
-e(f"\tv_lshl_add_u32 v{VXS}, {T(1)}, 9, {T(3)}")    # + half * 512
-e(f"\tv_add_nc_u32 v{VXS}, {XOFF}, v{VXS}")
-e("\ts_waitcnt vmcnt(0)")
-# output rows to LDS (even threads), same slots
-e(f"\tv_cmp_eq_u32 vcc_lo, 0, {T(1)}")
-e("\ts_mov_b32 s45, exec_lo")
-e("\ts_and_b32 exec_lo, exec_lo, vcc_lo")
-e(f"\tds_store_b32 {T(3)}, v{VRR} offset:{ROFF}")
-e("\ts_mov_b32 exec_lo, s45")
-# global offsets: A = rr * K * 2 + (t % 2) * 64; xd = (rr * (K / 32) + t % 2) * 4; B = (t / 2) * (K / 64) * 36 + (t % 2) * 16 (+ 4 for the
-# nibbles, the two scale bytes at (t % 2) * 2: loaded with offset -16 from VGB + ... see below)
-e("\ts_lshl_b32 s46, s21, 1")
-e(f"\tv_mul_lo_u32 v{VGA}, v{VRR}, s46")
-e(f"\tv_lshl_add_u32 v{VGA}, {T(1)}, 6, v{VGA}")
-e("\ts_lshr_b32 s46, s21, 5")
-e(f"\tv_mul_lo_u32 v{VXD}, v{VRR}, s46")
-e(f"\tv_add_nc_u32 v{VXD}, v{VXD}, {T(1)}")
-e(f"\tv_lshlrev_b32 v{VXD}, 2, v{VXD}")
-e(f"\ts_mul_i32 s46, s24, {NVB}")                   # bytes per weight row
-e(f"\tv_mul_lo_u32 v{VGB}, {T(0)}, s46")
-e(f"\tv_lshl_add_u32 v{VGB}, {T(1)}, 4, v{VGB}")    # + (t % 2) * 16: nibbles of the thread's two sub-blocks at + 4
-# the scale bytes sit at row + (t % 2) * 2 = VGB - (t % 2) * 14: keep a second offset register in RS's loader via offset -16:
-# scale address = VGB + 16 - 16 - (t % 2) * 14 -> precompute VGS = VGB - (t % 2) * 14 and load with offset 0
-e(f"\tv_mul_u32_u24 {T(5)}, 14, {T(1)}")
-e(f"\tv_sub_nc_u32 v{VRR}, v{VGB}, {T(5)}")          # VRR reused as the scale offset (rows are in LDS now)
-# B base = W + (e * N + n0) * bytes per row
-e("\ts_mul_i32 s47, s25, s20")
-e("\ts_add_u32 s47, s47, s43")
-e("\ts_mul_i32 s47, s47, s46")
-e("\ts_add_u32 s4, s4, s47")
-e("\ts_addc_u32 s5, s5, 0")
-# fragment bases
-e(f"\tv_and_b32 {T(6)}, 15, v{VT}")                 # l & 15
-e(f"\tv_lshrrev_b32 {T(7)}, 7, v{VT}")              # wm
-e(f"\tv_lshl_add_u32 v{VFA}, {T(7)}, 6, {T(6)}")
-e(f"\tv_mul_u32_u24 v{VFA}, {ROWB}, v{VFA}")
-e(f"\tv_bfe_u32 {T(8)}, v{VT}, 5, 2")               # wn
-e(f"\tv_lshl_add_u32 v{VFB}, {T(8)}, 5, {T(6)}")
-e(f"\tv_mul_u32_u24 v{VFB}, {ROWB}, v{VFB}")
-e(f"\tv_add_nc_u32 v{VFB}, {BOFF}, v{VFB}")
-# xd / row slots of the wave: (wm * 64 + (l >> 4) * 8) * 4
-e(f"\tv_bfe_u32 {T(9)}, v{VT}, 4, 1")               # l >> 4
-e(f"\tv_lshlrev_b32 v{VXL}, 6, {T(7)}")
-e(f"\tv_lshl_add_u32 v{VXL}, {T(9)}, 3, v{VXL}")
-e(f"\tv_lshlrev_b32 v{VXL}, 2, v{VXL}")
-# prefetch block 0; bases of block 1
-PRE0 = len(out)
-prefetch(14, 4, 16)
-e("\ts_add_u32 s30, s14, 128")
-e("\ts_addc_u32 s31, s15, 0")
-e(f"\ts_add_u32 s32, s4, {NVB}")
-e("\ts_addc_u32 s33, s5, 0")
-e("\ts_add_u32 s34, s16, 8")
-e("\ts_addc_u32 s35, s17, 0")
-e("\ts_mov_b32 s29, 1")
-e("\ts_mov_b32 s42, s24")
-e(".Lloop_moe:")
-block()
-e("\ts_sub_u32 s42, s42, 1")
-e("\ts_cmp_lg_u32 s42, 0")
-e("\ts_cbranch_scc1 .Lloop_moe")
-e("\ts_waitcnt vmcnt(0)")
-# epilogue: out[row][n0 + wn * 32 + j * 16 + (l & 15)] = acc * escale
-e(f"\tv_and_b32 {T(10)}, 15, v{VT}")
-e(f"\tv_bfe_u32 {T(11)}, v{VT}, 5, 2")
-e(f"\tv_lshl_add_u32 {T(10)}, {T(11)}, 5, {T(10)}")
-e(f"\tv_add_nc_u32 {T(10)}, s43, {T(10)}")
-e(f"\tv_lshlrev_b32 {T(10)}, 2, {T(10)}")           # column byte offset (j = 0)
-for i in range(4):
-    o = ROFF + i * 16 * 4
-    e(f"\tds_load_b128 {vr(TMP, 4)}, v{VXL} offset:{o}")
-    e(f"\tds_load_b128 {vr(TMP + 4, 4)}, v{VXL} offset:{o + 16}")
+def kernel(GU):
+  name = "k_moe_gu_as" if GU else "k_moe_dn_as"
+  KA = 96 if GU else 80
+  if 1:
+    e("\t.text")
+    e(f"\t.globl {name}")
+    e("\t.p2align 8")
+    e(f"\t.type {name},@function")
+    e(f"{name}:")
+    e("\ts_load_b512 s[4:19], s[0:1], 0x0")
+    if GU:   # W, escale, off, lst, tl, xh, xd, oq | od, oh | K, pad | ntl
+        e("\ts_load_b128 s[52:55], s[0:1], 0x40")
+        e("\ts_load_b32 s21, s[0:1], 0x50")
+        e("\ts_load_b64 s[22:23], s[0:1], 0x58")
+        e("\ts_mov_b32 s20, 2304")           # rows per expert in the gate_up tensor (2 FF)
+    else:
+        e("\ts_load_b128 s[20:23], s[0:1], 0x40")
+    e(f"\tv_and_b32 v{VT}, 0x3ff, v0")
+    e(f"\tv_mov_b32 v{VZ}, 0")
     e("\ts_waitcnt lgkmcnt(0)")
-    for v in range(8):
-        e(f"\tv_mul_lo_u32 {T(12)}, v{TMP + v}, s44")
-        e(f"\tv_add_nc_u32 {T(12)}, {T(12)}, {T(10)}")
-        for j in range(2):
-            e(f"\tv_mul_f32 {T(13)}, s28, v{acc(i, j) + v}")
-            if "nostore" not in EXP: e(f"\tglobal_store_b32 {T(12)}, {T(13)}, s[18:19]" + (" offset:64" if j else ""))
-e(".Lend_moe:")
-e("\ts_endpgm")
-e(f".Lfunc_end_{name}:")
-e(f"\t.size {name}, .Lfunc_end_{name}-{name}")
-e("")
-e("\t.rodata")
-e("\t.p2align 6")
-e(f"\t.amdhsa_kernel {name}")
-for k, v in [("group_segment_fixed_size", LDS), ("private_segment_fixed_size", 0), ("kernarg_size", 80),
-             ("user_sgpr_count", 2), ("user_sgpr_kernarg_segment_ptr", 1), ("wavefront_size32", 1),
-             ("system_sgpr_workgroup_id_x", 1), ("system_sgpr_workgroup_id_y", 1), ("system_vgpr_workitem_id", 0),
-             ("next_free_vgpr", NVGPR), ("next_free_sgpr", NSGPR), ("reserve_vcc", 1),
-             ("float_denorm_mode_32", 3), ("float_denorm_mode_16_64", 3), ("workgroup_processor_mode", 1),
-             ("memory_ordered", 1), ("forward_progress", 1)]:
-    e(f"\t\t.amdhsa_{k} {v}")
-e("\t.end_amdhsa_kernel")
-e("")
+    sload_vec("s26", 22, "0", TMP)            # ntl[0]  (index register replaced below)
+    e("\ts_cmp_ge_u32 s3, s26")
+    e(f"\ts_cbranch_scc1 .Lend_{name}")
+    sload_vec("s25", 12, "s3", TMP)           # tv = tl[tile]
+    e("\ts_and_b32 s26, s25, 0xffff")         # m0
+    e("\ts_lshr_b32 s25, s25, 16")            # e
+    sload_vec("s27", 8, "s25", TMP)           # off[e]
+    e("\ts_add_u32 s27, s27, s26")            # first assignment of the tile in lst
+    sload_vec("s28", 6, "s25", TMP)           # escale[e] (bits)
+    e("\ts_lshr_b32 s24, s21, 6")             # nb = K / 64
+    e(f"\ts_lshl_b32 s43, s2, {6 if GU else 7}")   # n0 (gate_up: g0 = 64 gate columns per tile, and the matching up columns)
+    e("\ts_lshl_b32 s44, s20, 2")             # N * 4
+    e(f"\tv_mov_b32 v{VC3}, 0x4200")          # 3.0 (f16)
+    for r in range(ZERO, ZERO + 8): e(f"\tv_mov_b32 v{r}, 0")
+    for r in range(ACC, ACC + 64): e(f"\tv_mov_b32 v{r}, 0")
+    # rows: rr = lst[off[e] + m0 + t / 2]
+    e(f"\tv_lshrrev_b32 {T(0)}, 1, v{VT}")              # r = t / 2
+    e(f"\tv_and_b32 {T(1)}, 1, v{VT}")                  # t % 2
+    e(f"\tv_add_nc_u32 {T(2)}, s27, {T(0)}")
+    e(f"\tv_lshlrev_b32 {T(2)}, 2, {T(2)}")
+    e(f"\tglobal_load_b32 v{VRR}, {T(2)}, s[10:11]")
+    # LDS store address of the A / B row segment: r * 144 + (t % 2) * 64
+    e(f"\tv_mul_u32_u24 v{VS}, {ROWB}, {T(0)}")
+    e(f"\tv_lshl_add_u32 v{VS}, {T(1)}, 6, v{VS}")
+    # slot(r) = (r & ~15) + (r & 1) * 8 + ((r & 15) >> 1)
+    e(f"\tv_and_b32 {T(3)}, 0x70, {T(0)}")
+    e(f"\tv_and_b32 {T(4)}, 1, {T(0)}")
+    e(f"\tv_lshl_add_u32 {T(3)}, {T(4)}, 3, {T(3)}")
+    e(f"\tv_bfe_u32 {T(4)}, {T(0)}, 1, 3")
+    e(f"\tv_add_nc_u32 {T(3)}, {T(3)}, {T(4)}")         # slot
+    e(f"\tv_lshlrev_b32 {T(3)}, 2, {T(3)}")
+    e(f"\tv_lshl_add_u32 v{VXS}, {T(1)}, 9, {T(3)}")    # + half * 512
+    e(f"\tv_add_nc_u32 v{VXS}, {XOFF}, v{VXS}")
+    e("\ts_waitcnt vmcnt(0)")
+    # output rows to LDS (even threads), same slots
+    e(f"\tv_cmp_eq_u32 vcc_lo, 0, {T(1)}")
+    e("\ts_mov_b32 s45, exec_lo")
+    e("\ts_and_b32 exec_lo, exec_lo, vcc_lo")
+    e(f"\tds_store_b32 {T(3)}, v{VRR} offset:{ROFF}")
+    e(f"\tv_lshlrev_b32 {T(14)}, 2, {T(0)}")
+    e(f"\tds_store_b32 {T(14)}, v{VRR} offset:{ROFF2}")
+    e("\ts_mov_b32 exec_lo, s45")
+    # global offsets: A = rr * K * 2 + (t % 2) * 64; xd = (rr * (K / 32) + t % 2) * 4; B = (t / 2) * (K / 64) * 36 + (t % 2) * 16 (+ 4 for the
+    # nibbles, the two scale bytes at (t % 2) * 2: loaded with offset -16 from VGB + ... see below)
+    if GU: e(f"\tv_lshrrev_b32 {T(12)}, 3, v{VRR}")      # token of the assignment (x per token)
+    else: e(f"\tv_mov_b32 {T(12)}, v{VRR}")
+    e("\ts_lshl_b32 s46, s21, 1")
+    e(f"\tv_mul_lo_u32 v{VGA}, {T(12)}, s46")
+    e(f"\tv_lshl_add_u32 v{VGA}, {T(1)}, 6, v{VGA}")
+    e("\ts_lshr_b32 s46, s21, 5")
+    e(f"\tv_mul_lo_u32 v{VXD}, {T(12)}, s46")
+    e(f"\tv_add_nc_u32 v{VXD}, v{VXD}, {T(1)}")
+    e(f"\tv_lshlrev_b32 v{VXD}, 2, v{VXD}")
+    e(f"\ts_mul_i32 s46, s24, {NVB}")                   # bytes per weight row
+    if GU:
+        e(f"\tv_cmp_le_u32 vcc_lo, 64, {T(0)}")
+        e(f"\tv_add_nc_u32 {T(13)}, {1152 - 64}, {T(0)}")
+        e(f"\tv_cndmask_b32 {T(13)}, {T(0)}, {T(13)}, vcc_lo")
+        e(f"\tv_mul_lo_u32 v{VGB}, {T(13)}, s46")
+    else: e(f"\tv_mul_lo_u32 v{VGB}, {T(0)}, s46")
+    e(f"\tv_lshl_add_u32 v{VGB}, {T(1)}, 4, v{VGB}")    # + (t % 2) * 16: nibbles of the thread's two sub-blocks at + 4
+    # the scale bytes sit at row + (t % 2) * 2 = VGB - (t % 2) * 14: keep a second offset register in RS's loader via offset -16:
+    # scale address = VGB + 16 - 16 - (t % 2) * 14 -> precompute VGS = VGB - (t % 2) * 14 and load with offset 0
+    e(f"\tv_mul_u32_u24 {T(5)}, 14, {T(1)}")
+    e(f"\tv_sub_nc_u32 v{VRR}, v{VGB}, {T(5)}")          # VRR reused as the scale offset (rows are in LDS now)
+    # B base = W + (e * N + n0) * bytes per row
+    e("\ts_mul_i32 s47, s25, s20")
+    e("\ts_add_u32 s47, s47, s43")
+    e("\ts_mul_i32 s47, s47, s46")
+    e("\ts_add_u32 s4, s4, s47")
+    e("\ts_addc_u32 s5, s5, 0")
+    # fragment bases
+    e(f"\tv_and_b32 {T(6)}, 15, v{VT}")                 # l & 15
+    e(f"\tv_lshrrev_b32 {T(7)}, 7, v{VT}")              # wm
+    e(f"\tv_mov_b32 v{VWM}, {T(7)}")
+    e(f"\tv_lshl_add_u32 v{VFA}, {T(7)}, 6, {T(6)}")
+    e(f"\tv_mul_u32_u24 v{VFA}, {ROWB}, v{VFA}")
+    e(f"\tv_bfe_u32 {T(8)}, v{VT}, 5, 2")               # wn
+    e(f"\tv_lshl_add_u32 v{VFB}, {T(8)}, 5, {T(6)}")
+    e(f"\tv_mul_u32_u24 v{VFB}, {ROWB}, v{VFB}")
+    e(f"\tv_add_nc_u32 v{VFB}, {BOFF}, v{VFB}")
+    # xd / row slots of the wave: (wm * 64 + (l >> 4) * 8) * 4
+    e(f"\tv_bfe_u32 {T(9)}, v{VT}, 4, 1")               # l >> 4
+    e(f"\tv_lshlrev_b32 v{VXL}, 6, {T(7)}")
+    e(f"\tv_lshl_add_u32 v{VXL}, {T(9)}, 3, v{VXL}")
+    e(f"\tv_lshlrev_b32 v{VXL}, 2, v{VXL}")
+    # prefetch block 0; bases of block 1
+    prefetch_a(14, 16)
+    prefetch_b(0, 4)
+    e(f"\ts_add_u32 s32, s4, {NVB}")
+    e("\ts_addc_u32 s33, s5, 0")
+    prefetch_b(1, 32)
+    e("\ts_add_u32 s30, s14, 128")
+    e("\ts_addc_u32 s31, s15, 0")
+    e(f"\ts_add_u32 s32, s4, {2 * NVB}")
+    e("\ts_addc_u32 s33, s5, 0")
+    e("\ts_add_u32 s34, s16, 8")
+    e("\ts_addc_u32 s35, s17, 0")
+    e("\ts_mov_b32 s29, 1")
+    e("\ts_lshr_b32 s42, s24, 1")             # two blocks per iteration (K / 64 is even)
+    e(f".Lloop_{name}:")
+    block(0)
+    block(1)
+    e("\ts_sub_u32 s42, s42, 1")
+    e("\ts_cmp_lg_u32 s42, 0")
+    e(f"\ts_cbranch_scc1 .Lloop_{name}")
+    e("\ts_waitcnt vmcnt(0)")
 
-# the scale bytes: fix the placeholder load (VRR holds the scale offset after the prologue)
-text = "\n".join(out) + "\n"
-text = text.replace(f"\tglobal_load_u16 v{RS}, v{VGB}, s[", f"\tglobal_load_u16 v{RS}, v{VRR}, s[").replace("] offset:-16\n", "]\n")
-META = f"""  - .args:
-""" + "".join(f"      - .address_space: global\n        .offset: {o}\n        .size: 8\n        .value_kind: global_buffer\n" for o in range(0, 64, 8)) + \
-"      - .offset: 64\n        .size: 4\n        .value_kind: by_value\n      - .offset: 68\n        .size: 4\n        .value_kind: by_value\n" + \
-"      - .address_space: global\n        .offset: 72\n        .size: 8\n        .value_kind: global_buffer\n" + f"""    .group_segment_fixed_size: {LDS}
+    def situ_tanh(X, scale_hex):
+        A, Bv, C, Lg, S2, Q, Sm = T(4), T(5), T(6), T(7), T(8), T(9), T(10)
+        e(f"\tv_mul_f32_e32 {X}, {scale_hex}, {X}")
+        e(f"\tv_mul_f32_e64 {A}, |{X}|, -2.0")
+        e(f"\tv_fma_f32 {Bv}, |{X}|, -2.0, 0x42800000")
+        e(f"\tv_cmp_gt_f32_e64 s46, 0xc2aeac50, {A}")
+        e(f"\tv_cndmask_b32_e64 {A}, {A}, {Bv}, s46")
+        e(f"\tv_mul_f32_e32 {A}, 0x3fb8aa3b, {A}")
+        e(f"\tv_exp_f32_e32 {A}, {A}")
+        e(f"\tv_mul_f32_e32 {Bv}, 0x114b4ea4, {A}")
+        e(f"\tv_cndmask_b32_e64 {A}, {A}, {Bv}, s46")
+        e(f"\tv_cmp_gt_f32_e64 s46, 0, {X}")
+        e(f"\tv_add_f32_e32 {Bv}, 1.0, {A}")
+        e(f"\tv_sub_f32_e32 {C}, -1.0, {A}")
+        e(f"\tv_rcp_f32_e32 {Bv}, {Bv}")
+        e(f"\tv_rcp_f32_e32 {C}, {C}")
+        e(f"\tv_fmac_f32_e32 {Bv}, {A}, {C}")
+        e(f"\tv_cndmask_b32_e64 {Lg}, {Bv}, -{Bv}, s46")
+        e(f"\tv_mul_f32_e32 {S2}, {X}, {X}")
+        e(f"\tv_fmaak_f32 {Q}, s47, {S2}, 0x3e088889")
+        e(f"\tv_fmaak_f32 {Q}, {Q}, {S2}, 0xbeaaaaab")
+        e(f"\tv_mul_f32_e32 {S2}, {Q}, {S2}")
+        e(f"\tv_mov_b32_e32 {Sm}, {X}")
+        e(f"\tv_fmac_f32_e32 {Sm}, {S2}, {X}")
+        e(f"\tv_cmp_le_f32_e64 s46, 0x3d800000, |{X}|")
+        e(f"\tv_cndmask_b32_e64 {X}, {Sm}, {Lg}, s46")
+    if GU:
+        # ---- SITU + q8 of the tile, 4 passes of 32 rows through LDS, the instruction sequence of moe_mm's epilogue
+        # (tanh / sigmoid / rounding as compiled there; the two tanh branches are both computed and selected per lane)
+        G, U, RRV = T(0), T(1), T(2)
+        e("\ts_mov_b32 s47, 0xbd5d0dd1")
+        e("\ts_mov_b32 s48, 0x76543210")
+        e(f"\tv_and_b32 {T(14)}, 15, v{VT}")
+        e(f"\tv_bfe_u32 {T(15)}, v{VT}, 5, 2")             # wn
+        e(f"\tv_lshl_add_u32 {T(14)}, {T(15)}, 5, {T(14)}")  # wn * 32 + (l & 15)
+        e(f"\tv_bfe_u32 {T(15)}, v{VT}, 4, 1")             # l >> 4
+        e(f"\tv_mul_u32_u24 {T(15)}, {LE}, {T(15)}")
+        e(f"\tv_add_nc_u32 {T(14)}, {T(14)}, {T(15)}")
+        e(f"\tv_lshlrev_b32 v{VS}, 2, {T(14)}")            # VS: Ep store base ((l >> 4) * LE + wn * 32 + (l & 15)) * 4
+        e(f"\tv_lshrrev_b32 {T(14)}, 5, v{VT}")            # w
+        e(f"\tv_and_b32 {T(15)}, 1, {T(14)}")              # cb = w % 2
+        e(f"\tv_lshrrev_b32 {T(16)}, 1, {T(14)}")          # w / 2
+        e(f"\tv_and_b32 {T(17)}, 31, v{VT}")               # l
+        e(f"\tv_lshl_add_u32 {T(17)}, {T(15)}, 5, {T(17)}")  # cb * 32 + l
+        e(f"\tv_mul_u32_u24 {T(18)}, {LE * 4}, {T(16)}")
+        e(f"\tv_lshl_add_u32 v{VXS}, {T(17)}, 2, {T(18)}")   # VXS: Ep read base ((w / 2) * LE + cb * 32 + l) * 4
+        e(f"\tv_lshlrev_b32 v{VXL}, 2, {T(16)}")           # VXL: plain row table base (w / 2) * 4
+        e(f"\tv_lshl_add_u32 v{VFA}, s2, 6, {T(17)}")      # VFA: output column bn * 64 + cb * 32 + l
+        e(f"\tv_lshl_add_u32 v{VFB}, s2, 1, {T(15)}")      # VFB: scale block bn * 2 + cb
+        e(f"\tv_lshlrev_b32 v{VFB}, 2, v{VFB}")
+        for P in range(0 if "noepi" in EXP else 4):
+            e("\ts_barrier")
+            e(f"\tv_cmp_eq_u32 vcc_lo, {P // 2}, v{VWM}")
+            e("\ts_mov_b32 s45, exec_lo")
+            e("\ts_and_b32 exec_lo, exec_lo, vcc_lo")
+            for q in range(2):
+                i = 2 * (P % 2) + q
+                for j in range(2):
+                    for v in range(8):
+                        e(f"\tv_mul_f32 {T(3)}, s28, v{acc(i, j) + v}")
+                        e(f"\tds_store_b32 v{VS}, {T(3)} offset:{(q * 16 + 2 * v) * LE * 4 + j * 64}")
+            e("\ts_mov_b32 exec_lo, s45")
+            e("\ts_waitcnt lgkmcnt(0)")
+            e("\ts_barrier")
+            for n in range(8):
+                e(f"\tds_load_b32 {G}, v{VXS} offset:{n * 4 * LE * 4}")
+                e(f"\tds_load_b32 {U}, v{VXS} offset:{n * 4 * LE * 4 + 256}")
+                e(f"\tds_load_b32 {RRV}, v{VXL} offset:{ROFF2 + 4 * (P * 32 + 4 * n)}")
+                e("\ts_waitcnt lgkmcnt(0)")
+                X = T(3)
+                e(f"\tv_mov_b32_e32 {X}, {G}")
+                situ_tanh(X, "0x3e800000")                # tanh(g / 4)
+                situ_tanh(U, "0x3d23d70a")                # tanh(u / 25)
+                W_, H_ = T(11), T(12)
+                e(f"\tv_cmp_lt_f32_e64 s46, 0x42aeac50, {G}")
+                e(f"\tv_mul_f32_e32 {X}, 0x42c80000, {X}")
+                e(f"\tv_add_f32_e32 {W_}, 0xc2800000, {G}")
+                e(f"\tv_mul_f32_e32 {U}, {X}, {U}")
+                e(f"\tv_cndmask_b32_e64 {G}, {G}, {W_}, s46")
+                e(f"\tv_mul_f32_e32 {G}, 0xbfb8aa3b, {G}")
+                e(f"\tv_exp_f32_e32 {G}, {G}")
+                e(f"\tv_mul_f32_e32 {W_}, 0x114b4ea4, {G}")
+                e(f"\tv_cndmask_b32_e64 {G}, {G}, {W_}, s46")
+                e(f"\tv_add_f32_e32 {G}, 1.0, {G}")
+                e(f"\tv_rcp_f32_e32 {G}, {G}")
+                e(f"\tv_mul_f32_e32 {U}, {G}, {U}")        # the activation
+                e(f"\tv_and_b32_e32 {G}, 0x7fffffff, {U}")
+                e(f"\tv_permlanex16_b32 {G}, {G}, s48, 0xfedcba98")
+                e(f"\tv_max_f32_e64 {G}, |{U}|, {G}")
+                e(f"\tv_max_f32_dpp {G}, {G}, {G} row_ror:8 row_mask:0xf bank_mask:0xf bound_ctrl:1")
+                e(f"\tv_max_f32_dpp {G}, {G}, {G} row_xmask:4 row_mask:0xf bank_mask:0xf bound_ctrl:1")
+                e(f"\tv_max_f32_dpp {G}, {G}, {G} quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1")
+                e(f"\tv_mov_b32_dpp {X}, {G} quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1")
+                e(f"\tv_max_f32_e32 {X}, {G}, {X}")        # amax of the 32 values
+                e(f"\tv_mul_f32_e32 {G}, 0x3c010204, {X}")  # d = amax / 127
+                e(f"\tv_cmp_lg_f32_e64 s46, 0, {X}")
+                e(f"\tv_rcp_f32_e32 {X}, {G}")
+                e(f"\tv_mul_f32_e32 {W_}, {X}, {U}")
+                e(f"\tv_trunc_f32_e32 {H_}, {W_}")
+                e(f"\tv_fma_f32 {U}, {X}, {U}, -{H_}")
+                e(f"\tv_cmp_ge_f32_e64 s49, |{U}|, 0.5")
+                e(f"\tv_cndmask_b32_e64 {U}, 0, 1.0, s49")
+                e(f"\tv_bfi_b32 {U}, 0x7fffffff, {U}, {W_}")
+                e(f"\tv_add_f32_e32 {U}, {H_}, {U}")
+                e(f"\tv_cvt_i32_f32_e32 {X}, {U}")
+                e(f"\tv_cndmask_b32_e64 {X}, 0, {X}, s46")   # 0 when amax == 0
+                # oq[row * FF + col] (i8), oh (the same as f16, for k_moe_dn_as), od[row * (FF / 32) + col / 32] = d (lane 0)
+                e("\ts_mov_b32 s46, 1152")
+                e(f"\tv_mul_lo_u32 {W_}, {RRV}, s46")
+                e(f"\tv_add_nc_u32 {W_}, {W_}, v{VFA}")
+                e(f"\tglobal_store_b8 {W_}, {X}, s[18:19]")
+                e(f"\tv_cvt_f32_i32_e32 v{PART}, {X}")        # (16-bit results need a register below v128)
+                e(f"\tv_cvt_f16_f32_e32 v{PART}, v{PART}")
+                e(f"\tv_lshlrev_b32 {W_}, 1, {W_}")
+                e(f"\tglobal_store_b16 {W_}, v{PART}, s[54:55]")
+                e("\ts_mov_b32 s46, 144")
+                e(f"\tv_mul_lo_u32 {W_}, {RRV}, s46")
+                e(f"\tv_add_nc_u32 {W_}, {W_}, v{VFB}")
+                e("\ts_mov_b32 s45, exec_lo")
+                e("\ts_mov_b32 exec_lo, 1")
+                e(f"\tglobal_store_b32 {W_}, {G}, s[52:53]")
+                e("\ts_mov_b32 exec_lo, s45")
+    else:
+        # epilogue: out[row][n0 + wn * 32 + j * 16 + (l & 15)] = acc * escale
+        e(f"\tv_and_b32 {T(10)}, 15, v{VT}")
+        e(f"\tv_bfe_u32 {T(11)}, v{VT}, 5, 2")
+        e(f"\tv_lshl_add_u32 {T(10)}, {T(11)}, 5, {T(10)}")
+        e(f"\tv_add_nc_u32 {T(10)}, s43, {T(10)}")
+        e(f"\tv_lshlrev_b32 {T(10)}, 2, {T(10)}")           # column byte offset (j = 0)
+        for i in range(4):
+            o = ROFF + i * 16 * 4
+            e(f"\tds_load_b128 {vr(TMP, 4)}, v{VXL} offset:{o}")
+            e(f"\tds_load_b128 {vr(TMP + 4, 4)}, v{VXL} offset:{o + 16}")
+            e("\ts_waitcnt lgkmcnt(0)")
+            for v in range(8):
+                e(f"\tv_mul_lo_u32 {T(12)}, v{TMP + v}, s44")
+                e(f"\tv_add_nc_u32 {T(12)}, {T(12)}, {T(10)}")
+                for j in range(2):
+                    e(f"\tv_mul_f32 {T(13)}, s28, v{acc(i, j) + v}")
+                    if "nostore" not in EXP: e(f"\tglobal_store_b32 {T(12)}, {T(13)}, s[18:19]" + (" offset:64" if j else ""))
+    e(f".Lend_{name}:")
+    e("\ts_endpgm")
+    e(f".Lfunc_end_{name}:")
+    e(f"\t.size {name}, .Lfunc_end_{name}-{name}")
+    e("")
+    e("\t.rodata")
+    e("\t.p2align 6")
+    e(f"\t.amdhsa_kernel {name}")
+    for k, v in [("group_segment_fixed_size", LDS), ("private_segment_fixed_size", 0), ("kernarg_size", KA),
+                 ("user_sgpr_count", 2), ("user_sgpr_kernarg_segment_ptr", 1), ("wavefront_size32", 1),
+                 ("system_sgpr_workgroup_id_x", 1), ("system_sgpr_workgroup_id_y", 1), ("system_vgpr_workitem_id", 0),
+                 ("next_free_vgpr", NVGPR), ("next_free_sgpr", NSGPR), ("reserve_vcc", 1),
+                 ("float_denorm_mode_32", 3), ("float_denorm_mode_16_64", 3), ("workgroup_processor_mode", 1),
+                 ("memory_ordered", 1), ("forward_progress", 1)]:
+        e(f"\t\t.amdhsa_{k} {v}")
+    e("\t.end_amdhsa_kernel")
+    e("")
+
+    return name
+
+def meta(name, ka, sizes):
+    m = "  - .args:\n"
+    off = 0
+    for sz in sizes:
+        if sz == 8: m += f"      - .address_space: global\n        .offset: {off}\n        .size: 8\n        .value_kind: global_buffer\n"
+        else: m += f"      - .offset: {off}\n        .size: 4\n        .value_kind: by_value\n"
+        off += sz
+    return m + f"""    .group_segment_fixed_size: {LDS}
     .kernarg_segment_align: 8
-    .kernarg_segment_size: 80
+    .kernarg_segment_size: {ka}
     .max_flat_workgroup_size: 256
     .name: {name}
     .private_segment_fixed_size: 0
@@ -344,6 +507,12 @@ META = f"""  - .args:
     .wavefront_size: 32
     .workgroup_processor_mode: 1
 """
+
+kernel(0)
+kernel(1)
+# the scale bytes: the placeholder load uses the scale offset register (VRR after the prologue)
+text = "\n".join(out) + "\n"
+META = meta("k_moe_dn_as", 80, [8] * 8 + [4, 4, 8]) + meta("k_moe_gu_as", 96, [8] * 10 + [4, 4, 8])
 if __name__ == "__main__":
     open(sys.argv[1], "w").write(text)
     open(sys.argv[2], "w").write(META)

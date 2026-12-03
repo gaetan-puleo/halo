@@ -25,6 +25,14 @@ Facts measured by halo on strix-002 (gfx1151, 128 GB). Tools: `build/wbench4`, `
 - Profile with a barrier after every dispatch (`INK_PROF=2`). Without it, grouped dispatches are misattributed, and
   dropping a kernel (`INK_SKIPK`) changes the routing downstream: both misled the search for a while.
 
+## Expert GEMM in assembly (opt-in, `INK_MOE_AS=1`)
+
+`k_moe_gu_as` / `k_moe_dn_as` (`engine/gen_moe_asm.py`): full 128-row tiles, bit-identical, SITU + q8 epilogue included.
+Their WMMA part runs at the peak rate, but pp2048 does not move: the kernels wait for their operands. A tile re-reads its
+activations for each of its 18 output tiles (60 GB per 2048-token pass for gate_up, from the caches, in 64-byte pieces
+of 128 different rows), plus 36 GB of weights from DRAM per pass. Without the loads gate_up drops from 262 to 182 ms.
+Prefetching the weights two blocks ahead changes nothing.
+
 ## Dead ends
 
 - Megakernel (in-dispatch sync 20x a CP barrier).
