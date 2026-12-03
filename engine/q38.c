@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #include "halo.h"
 #include "q38.h"
+#include "llama.h"   // tokenizer only (vocab_only model) for the server
 #include <fcntl.h>
 #include <math.h>
 #include <stdarg.h>
@@ -291,7 +292,7 @@ static hd_kernel k_q81, k_embed, k_hcnorm, k_hcmix, k_mvq8, k_mvq8_8, k_mvq8_4, 
                  k_q81u, k_embed_b, k_hcnorm_b, k_hcmix_b, k_mvf_b, k_gq8, k_gq8_16, k_gq51, k_gq51_16, k_gq4k, k_gq4k_16, k_gq5k, k_gq5k_16,
                  k_gconv_b, k_gl2_b, k_gscan, k_gnorm_b, k_aprep_b, k_adec_b, k_route_b, k_sort_count, k_sort_scan, k_sort_scatter,
                  k_moe_tiles, k_moe_act_b, k_moe_comb_b, k_ple_b1, k_ple_b2, k_ple_hist, k_touch, k_gemm_f32, k_gl2_t, k_g2q8, k_g2q51, k_g2q4k, k_g2q5k, k_attn_b, k_gscan2, k_attn_b_x1, k_attn_b_x3, k_hcnorm_inj, k_g2hcmix, k_g2hcmix_x,
-                 k_gconv_m, k_grec_m, k_aprep_m, k_adec_m, k_ple_m, k_argmax_m, k_gq_reduce, k_mvf_m;
+                 k_gconv_m, k_grec_m, k_aprep_m, k_adec_m, k_ple_m, k_argmax_m, k_gq_reduce, k_mvf_m, k_cand_m;
 static int g1, old_att, old_scan;   // Q38_G1: first GEMM version (64 + 16-row expert tiles); Q38_OLDATT / Q38_OLDSCAN
 static int grp;
 static uint64_t *prof_ts; static const char *prof_nm[262144]; static int prof_n = -1;
@@ -407,7 +408,10 @@ static void reset_state(void) {
 }
 
 // ---- per-layer n-gram embedding rows (host): hash of the token and its 2 predecessors, EOS cuts the window
-#define Q38_EOS 248044u
+#define Q38_EOS 248044u        // <|endoftext|>
+#define Q38_IM_END 248046u     // <|im_end|>
+#define Q38_THINK 248068u      // <think>
+#define Q38_THINK_END 248069u  // </think>
 static const int8_t kv_iq4nl[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
 // The table is a file mapping (28.8 GB): a row not in the page cache is a random NVMe read, so callers gather many rows
 // in parallel (OpenMP): 16 per token, one task per (token, head).
@@ -469,7 +473,8 @@ static void prefill_alloc(void) {
   const size_t T = PT, NA = (size_t)PT * Q38_TOPK;
   static hd_buf vb;
   if (getenv("Q38_VRAM_RES") && hd_alloc(dev, T * Q38_HCD * 4, HD_MEM_VRAM, &vb) == 0) { P_res = vb.ptr; fprintf(stderr, "P_res in VRAM\n"); }
-  else P_res = dalloc(T * Q38_HCD * 4); P_xn = dalloc(T * Q38_HCD * 4); P_lo = dalloc(T * Q38_HCR * 4); P_gate = dalloc(T * Q38_HCD * 4);
+  else P_res = dalloc(T * Q38_HCD * 4);
+  P_xn = dalloc(T * Q38_HCD * 4); P_lo = dalloc(T * Q38_HCR * 4); P_gate = dalloc(T * Q38_HCD * 4);
   P_mixed = dalloc(T * Q38_D * 4); P_inj_a = dalloc(T * 16); P_inj_f = dalloc(T * 16); P_hsc = dalloc(T * 16);
   P_part = dalloc((size_t)192 * 64 * 128 * 4);   // split-K partial sums (M <= 64, slices x tiles <= 192)
   P_xq = q8u_alloc(T * Q38_HCD); P_loq = q8u_alloc(T * Q38_HCR); P_mq = q8u_alloc(T * Q38_D); P_yq = q8u_alloc(T * Q38_GZ);
@@ -775,8 +780,8 @@ static void forward_m(uint32_t S) {   // rows = sessions; P_tok, P_cs, P_emb, ta
   gq8(&lm_head, P_mq, M_lg, Q38_V, NULL, NULL, S, Q38_V, Q38_D, GE_STORE);
   { struct { const float *l; uint32_t *t; } a = { M_lg, M_tok }; D(&k_argmax_m, S, 1, 1024, &a, sizeof a); }
 }
-// one greedy step for the sessions sid[0..S): feeds each pending token, leaves the next one pending
-static void step(const uint32_t *sid, uint32_t S) {
+// host inputs of a batched step: tokens, positions, rope rows, state tables, n-gram rows
+static void step_begin(const uint32_t *sid, uint32_t S) {
   const float ts = powf(Q38_THETA, -2.0f / (float)Q38_AROT);
   for (uint32_t r = 0; r < S; r++) {
     q38s *e = &SS[sid[r]];
@@ -792,6 +797,10 @@ static void step(const uint32_t *sid, uint32_t S) {
   { const uint32_t *tk[64]; uint32_t ps[64];
     for (uint32_t r = 0; r < S; r++) { tk[r] = SS[sid[r]].toks; ps[r] = SS[sid[r]].pos; }
     ple_embed_rows(tk, ps, S, P_emb); }
+}
+// one greedy step for the sessions sid[0..S): feeds each pending token, leaves the next one pending
+static void step(const uint32_t *sid, uint32_t S) {
+  step_begin(sid, S);
   forward_m(S); hd_finish(q);
   for (uint32_t r = 0; r < S; r++) { q38s *e = &SS[sid[r]]; e->pos++; e->pend = M_tok[r]; }
 }
@@ -905,8 +914,13 @@ static void forward(const uint32_t *toks, uint32_t pos) {
   { struct { const float *l; uint32_t *t; } a = { logits, outtok }; D(&k_argmax, 1, 1, 1024, &a, sizeof a); }
 }
 
+static const struct llama_vocab *vocab;
+static void quiet_log(enum ggml_log_level l, const char *t, void *u) { (void)l; (void)t; (void)u; }
+#include "q38_serve.h"
+
 int main(int argc, char **argv) {
-  if (argc < 3 || (strcmp(argv[2], "hold") && argc < 5))
+  const int serving = argc >= 4 && !strcmp(argv[3], "serve");
+  if (argc < 3 || (strcmp(argv[2], "hold") && argc < 5 && !serving))
     DIE("usage: q38 model-00001-of-0000N.gguf q38.hsaco <n_gen> tok0 [tok1 ...]\n       q38 model-00001-of-0000N.gguf hold   (keep the weights on the GPU for other q38 processes)");
   {   // shards: ...-00001-of-0000N.gguf
     const char *p = strstr(argv[1], "-00001-of-");
@@ -940,11 +954,20 @@ int main(int argc, char **argv) {
     { &k_moe_act_b, "k_moe_act_b" }, { &k_moe_comb_b, "k_moe_comb_b" }, { &k_ple_b1, "k_ple_b1" }, { &k_ple_b2, "k_ple_b2" }, { &k_ple_hist, "k_ple_hist" }, { &k_touch, "k_touch" }, { &k_gemm_f32, "k_gemm_f32" }, { &k_gl2_t, "k_gl2_t" },
     { &k_g2q8, "k_g2q8" }, { &k_g2q51, "k_g2q51" }, { &k_g2q4k, "k_g2q4k" }, { &k_g2q5k, "k_g2q5k" }, { &k_attn_b, "k_attn_b" }, { &k_gscan2, "k_gscan2" }, { &k_attn_b_x1, "k_attn_b_x1" }, { &k_attn_b_x3, "k_attn_b_x3" }, { &k_hcnorm_inj, "k_hcnorm_inj" }, { &k_g2hcmix, "k_g2hcmix" }, { &k_g2hcmix_x, "k_g2hcmix_x" },
     { &k_gconv_m, "k_gconv_m" }, { &k_grec_m, "k_grec_m" }, { &k_aprep_m, "k_aprep_m" }, { &k_adec_m, "k_adec_m" }, { &k_ple_m, "k_ple_m" },
-    { &k_argmax_m, "k_argmax_m" }, { &k_gq_reduce, "k_gq_reduce" }, { &k_mvf_m, "k_mvf_m" } };
+    { &k_argmax_m, "k_argmax_m" }, { &k_gq_reduce, "k_gq_reduce" }, { &k_mvf_m, "k_mvf_m" }, { &k_cand_m, "k_cand_m" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
   { const hd_buf b[5] = { wbuf, arena, hostbuf, phostbuf, *hd_code_mem(code) }; hd_probe(q, &k_touch, b, 5); }
 
   g1 = getenv("Q38_G1") != NULL; old_att = getenv("Q38_OLDATT") != NULL; old_scan = getenv("Q38_OLDSCAN") != NULL;
+  if (serving) {
+    llama_log_set(quiet_log, NULL);
+    struct llama_model_params mp = llama_model_default_params(); mp.vocab_only = true;
+    struct llama_model *vm = llama_model_load_from_file(argv[1], mp);
+    if (!vm) DIE("tokenizer: cannot load the vocabulary of %s", argv[1]);
+    vocab = llama_model_get_vocab(vm);
+    serve(argc - 4, argv + 4);
+    return 0;
+  }
   if (getenv("Q38_KB")) {   // kernel micro-timings on the prefill buffers (T = Q38_KB)
     const uint32_t T = (uint32_t)atoi(getenv("Q38_KB"));
     memset(P_qr, 0, (size_t)T * Q38_AH * 256 * 4); memset(P_qf, 0, (size_t)T * Q38_AQF * 4);

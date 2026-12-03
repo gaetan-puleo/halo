@@ -1666,3 +1666,24 @@ HD_KERNEL HD_BLOCK(256) void k_mvf_m(mvfm_args a) {
     if (l == 0) epilogue(a.mode, acc, n, a.y + (u64)tk * a.N, nullptr, nullptr, a.N);
   }
 }
+
+// sampling candidates of row r: every token within delta[r] of the greedy one (delta < 0: none), unordered
+HD_KERNEL HD_BLOCK(1024) void k_cand_m(const f32 *lg, const u32 *tok, const f32 *delta, u32 *cnt, u32 *ci, f32 *cv, u32 cmax) {
+  HD_SHARED u32 n;
+  const u32 r = bid(), t = tid();
+  const f32 dl = delta[r];
+  if (dl < 0.0f) { if (t == 0) cnt[r] = 0; return; }
+  if (t == 0) n = 0;
+  sync();
+  const f32 *l = lg + (u64)r * Q38_V;
+  const f32 thr = l[tok[r]] - dl;
+  for (u32 i = t; i < Q38_V; i += 1024) {
+    const f32 v = l[i];
+    if (v >= thr) {
+      const u32 k = __hip_atomic_fetch_add(&n, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+      if (k < cmax) { ci[(u64)r * cmax + k] = i; cv[(u64)r * cmax + k] = v; }
+    }
+  }
+  sync();
+  if (t == 0) cnt[r] = n < cmax ? n : cmax;
+}

@@ -7,6 +7,7 @@ GPUFLAGS = -x hip --cuda-device-only --offload-arch=gfx1151 -nogpulib -nogpuinc 
            -Xclang -target-feature -Xclang -real-true16
 
 B := build
+LLAMA_UP ?= $(HOME)/dev/llama_upstream
 
 all: $(B)/libhalo.a $(B)/smoke $(B)/test.hsaco engine
 
@@ -45,8 +46,8 @@ $(B)/vmid_hog: tools/vmid_hog.c $(B)/libhalo.a
 
 q38: $(B)/q38 $(B)/q38.hsaco
 
-$(B)/q38: engine/q38.c engine/q38.h $(B)/libhalo.a
-	$(CC) $(CFLAGS) -fopenmp -Iengine $< -L$(B) -lhalo -lm -o $@
+$(B)/q38: engine/q38.c engine/q38.h engine/q38_serve.h $(B)/libhalo.a
+	$(CC) $(CFLAGS) -fopenmp -pthread -Iengine -I$(LLAMA_UP)/include -I$(LLAMA_UP)/ggml/include $< -L$(B) -lhalo -lm -L$(LLAMA_UP)/build/bin -lllama -Wl,-rpath,$(LLAMA_UP)/build/bin -o $@
 
 $(B)/q38.hsaco: engine/q38.hip engine/q38.h kernels/halo_dev.h | $(B)
 	$(GPUCC) $(GPUFLAGS) $< -o $@
@@ -57,7 +58,6 @@ $(B)/q35.hsaco: engine/q35.hip engine/q35.h kernels/halo_dev.h | $(B)
 $(B)/q35p.hsaco: engine/q35p.hip engine/q35.h kernels/halo_dev.h | $(B)
 	$(GPUCC) $(GPUFLAGS) $< -o $@
 
-LLAMA_UP ?= $(HOME)/dev/llama_upstream
 $(B)/ref_up: engine/ref.cpp | $(B)
 	g++ -O2 -I$(LLAMA_UP)/include -I$(LLAMA_UP)/ggml/include $< -L$(LLAMA_UP)/build/bin -lllama -Wl,-rpath,$(LLAMA_UP)/build/bin -o $@
 
