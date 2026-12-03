@@ -171,6 +171,7 @@ static hd_kernel k_embed, k_rmsnorm, k_mix, k_control, k_mv_bf16, k_mv_f32, k_co
                  k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax, k_ctl_h, k_ctl_o, k_head_q, k_head_s1, k_head_t1, k_head_s2, k_head_t, k_head_x, k_mv_p12, k_mv_p12x, k_xperm,
                  k_embed_b, k_rmsnorm_b, k_mix_b, k_control_b, k_gemm_bf16, k_mv_f32_b, k_conv_b, k_prep_b, k_attn_b, k_gate_b,
                  k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as, k_conv_p, k_router_mm, k_sort_count, k_sort_scan, k_sort_scatter, k_ctl_o_t, k_moe_gu_nv, k_moe_gu_nv16, k_rmsnorm_bb, k_prep_m, k_attn_m, k_attn_mg, k_argmax_m, k_cand_m, k_gemm_sk16, k_gemm_sk32, k_gemm_sk64, k_gemm_skp16, k_gemm_skp32, k_gemm_skp64, k_situ_q8, k_comb_conv, k_attn_m3s, k_attn_m3f, k_fa_d, k_tab_d, k_q2h, k_moe_dn_as, k_moe_gu_as;
+static hd_kernel k_moex[8][2], k_moe_gu_as16, k_moe_dn_as16; static int n_moex, moex16[8];
 // INK_PROF: per-kernel GPU time (timestamp after every dispatch)
 static uint64_t *prof_ts; static const char *prof_nm[65536]; static int prof_n = -1;
 // GB()..GE(): the dispatches in between are independent (no barrier between them, they overlap on the GPU)
@@ -716,7 +717,7 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
   // remainder above thr rows -> one more 64-row tile, else 16-row tiles. 0: 64-row tiles only (their padded waves and
   // 16-row fragments are skipped: cheaper than a 16 x 256 tile whatever the number of rows)
   static int thr = -1; if (thr < 0) thr = getenv("INK_MOE_THR") ? atoi(getenv("INK_MOE_THR")) : 0;
-  { struct { const uint32_t *c; uint32_t *tl, *ntl, *tl16, *ntl16; uint32_t thr; uint32_t *tl128, *ntl128; } a = { P_cnt, P_tl, P_ntl, P_tl16, P_ntl16, (uint32_t)thr, NULL, NULL };
+  { struct { const uint32_t *c; uint32_t *tl, *ntl, *tl16, *ntl16; uint32_t thr; uint32_t *tl128, *ntl128; uint32_t amin, cap; const uint32_t *off; const float *gus, *dns; } a = { P_cnt, P_tl, P_ntl, P_tl16, P_ntl16, (uint32_t)thr, NULL, NULL, 128, 0, NULL, NULL, NULL };
     D(&k_moe_tiles, 1, 1, 128, &a, sizeof a); }
   const uint32_t mt = na / 64 + INK_NE, mt16 = !thr ? 0 : na / 16 < 4 * INK_NE ? na / 16 + INK_NE : 4 * INK_NE;   // tile-count upper bounds
   if (getenv("INK_TILESTAT")) {   // rows per tile class for this layer visit
@@ -766,22 +767,29 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
     } else {
       { struct { const float *x; int8_t *q; float *d; uint32_t n; } a = { P_mn, P_xq, P_xd, T * INK_D }; D(&k_q8, T * INK_D / 256, 1, 256, &a, sizeof a); }
       static int das = -1; static uint32_t *P_tlB, *P_ntlB, *P_tl16B, *P_ntl16B, *P_tl128, *P_ntl128; static uint16_t *P_xh2, *P_xh;
-      if (das < 0) { das = getenv("INK_MOE_AS") != NULL || fast_as;
+      static int amin = 1;     // INK_MOE_AMIN: the remainder of an expert goes to the assembly kernels when it has at least this many rows (128: full tiles only)
+      if (das < 0 && getenv("INK_MOE_AMIN")) amin = atoi(getenv("INK_MOE_AMIN"));
+      const uint32_t nt128 = amin < 128 ? na / 128 + INK_NE : na / 128;   // tile-count upper bound
+      if (das < 0) { das = getenv("INK_MOE_AS") ? (atoi(getenv("INK_MOE_AS")) == 16 ? 16 : atoi(getenv("INK_MOE_AS")) ? 1 : 0) : 1;   // 1: 8 waves x 128 columns, 16: 16 waves x 256 columns
         if (das) { P_tlB = dalloc((PT * INK_TOPK / 64 + INK_NE) * 4); P_ntlB = dalloc(64); P_tl16B = dalloc((5 * INK_NE) * 4); P_ntl16B = dalloc(64);
-                   P_tl128 = dalloc((PT * INK_TOPK / 128 + 1) * 4); P_ntl128 = dalloc(64); P_xh2 = dalloc((size_t)PT * INK_TOPK * INK_FF * 2 + 64); P_xh = dalloc((size_t)PT * INK_D * 2 + 64); } }
+                   P_tl128 = dalloc((PT * INK_TOPK / 128 + INK_NE + 1) * 16); P_ntl128 = dalloc(64); P_xh2 = dalloc((size_t)PT * INK_TOPK * INK_FF * 2 + 64); P_xh = dalloc((size_t)PT * INK_D * 2 + 64); } }
       if (getenv("INK_GU_OLD")) {
         MOE_MM(&k_moe_mm_nv, &k_moe_mm_nv16, y->gu, y->gu_s, P_xq, P_xd, P_gu, 2 * INK_FF, INK_D, 1);
         { struct { const float *gu; float *act; } a = { P_gu, P_act }; D(&k_situ_b, 5, na, 256, &a, sizeof a); }
         { struct { const float *x; int8_t *q; float *d; uint32_t n; } a = { P_act, P_xq2, P_xd2, na * INK_FF }; D(&k_q8, na * INK_FF / 256, 1, 256, &a, sizeof a); }
-      } else if (das && na >= 128) {   // full 128-row tiles in assembly (k_moe_gu_as / k_moe_dn_as), the rest as before, on a second tiling
-        { struct { const uint32_t *c; uint32_t *tl, *ntl, *tl16, *ntl16; uint32_t thr; uint32_t *tl128, *ntl128; } a = { P_cnt, P_tlB, P_ntlB, P_tl16B, P_ntl16B, (uint32_t)thr, P_tl128, P_ntl128 };
+      } else if (das && na >= 512) {   // 128-row tiles (full or partial) in assembly (k_moe_gu_as / k_moe_dn_as), what is left (INK_MOE_AMIN) as before on a second tiling; under 64 tokens the compiled 16 x 256 tiles are ~2 % faster
+        { struct { const uint32_t *c; uint32_t *tl, *ntl, *tl16, *ntl16; uint32_t thr; uint32_t *tl128, *ntl128; uint32_t amin, cap; const uint32_t *off; const float *gus, *dns; } a = { P_cnt, P_tlB, P_ntlB, P_tl16B, P_ntl16B, (uint32_t)thr, P_tl128, P_ntl128, (uint32_t)amin, nt128, P_off, y->gu_s, y->dn_s };
           GB(); D(&k_moe_tiles, 1, 1, 128, &a, sizeof a);
           struct { const int8_t *q; uint16_t *h; uint32_t n; const float *d; } c = { P_xq, P_xh, T * INK_D, P_xd };
           if (fast_as) D(&k_q2hs, T * INK_D / 256, 1, 256, &c, sizeof c); else D(&k_q2h, T * INK_D / 256, 1, 256, &c, 20); GE(); }
         mma a_ = { y->gu, y->gu_s, P_off, P_lst, P_tlB, P_ntlB, P_xq, P_xd, NULL, 2 * INK_FF, INK_D, 1, P_xq2, P_xd2, (uint32_t)sw };
         struct { const void *w; const float *s; const uint32_t *off, *lst, *tl; const uint16_t *xh; const float *xd; int8_t *oq; float *od; uint16_t *oh; uint32_t k, pad; const uint32_t *ntl; } b =
           { y->gu, y->gu_s, P_off, P_lst, P_tl128, P_xh, P_xd, P_xq2, P_xd2, P_xh2, INK_D, 0, P_ntl128 };
-        GB(); D(&k_moe_gu_as, INK_FF / 64, na / 128, 256, &b, sizeof b);
+        if (n_moex) { static int8_t *xq; static float *xd; static uint16_t *xh;
+          if (!xq) { xq = dalloc((size_t)PT * INK_TOPK * INK_FF); xd = dalloc((size_t)PT * INK_TOPK * (INK_FF / 32) * 4); xh = dalloc((size_t)PT * INK_TOPK * INK_FF * 2 + 64); }
+          __typeof__(b) c = b; c.oq = xq; c.od = xd; c.oh = xh;
+          for (int i = 0; i < n_moex; i++) D(&k_moex[i][0], INK_FF / (moex16[i] ? 128 : 64), nt128, moex16[i] ? 512 : 256, &c, sizeof c); }
+        GB(); if (das == 16) D(&k_moe_gu_as16, INK_FF / 128, nt128, 512, &b, sizeof b); else D(&k_moe_gu_as, INK_FF / 64, nt128, 256, &b, sizeof b);
         DT(&k_moe_gu_nv, mt, INK_FF / 64, &a_);
         if (mt16) { a_.tl = P_tl16B; a_.ntl = P_ntl16B; DT(&k_moe_gu_nv16, mt16, INK_FF / 128, &a_); } GE();
       } else {   // gate_up GEMM with SITU + q8 in its epilogue -> P_xq2 / P_xd2
@@ -790,11 +798,14 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
         if (mt16) { a_.tl = P_tl16; a_.ntl = P_ntl16; DT(&k_moe_gu_nv16, mt16, INK_FF / 128, &a_); } GE();
       }
       static hd_kernel kx, *kxp; if (!kxp) { kxp = &k_moe_mm_nv; if (getenv("INK_MMX")) { char nm[32]; snprintf(nm, 32, "k_mmx%s", getenv("INK_MMX")); if (hd_kernel_get(g_code, nm, &kx)) DIE("mmx"); kxp = &kx; } }
-      if (das && na >= 128) {   // down projection: full 128-row tiles in assembly (k_moe_dn_as), the rest as before, on a second tiling
+      if (das && na >= 512) {   // down projection: full 128-row tiles in assembly (k_moe_dn_as), the rest as before, on a second tiling
         mma a_ = { y->dn, y->dn_s, P_off, P_lst, P_tlB, P_ntlB, P_xq2, P_xd2, P_dn, INK_D, INK_FF, 0, NULL, NULL, (uint32_t)sw };
         struct { const void *w; const float *s; const uint32_t *off, *lst, *tl; const uint16_t *xh; const float *xd; float *out; uint32_t n, k; const uint32_t *ntl; } b =
           { y->dn, y->dn_s, P_off, P_lst, P_tl128, P_xh2, P_xd2, P_dn, INK_D, INK_FF, P_ntl128 };
-        GB(); D(&k_moe_dn_as, INK_D / 128, na / 128, 256, &b, sizeof b);
+        if (n_moex) { static float *xo; if (!xo) xo = dalloc((size_t)PT * INK_TOPK * INK_D * 4);
+          __typeof__(b) c = b; c.out = xo;
+          for (int i = 0; i < n_moex; i++) D(&k_moex[i][1], INK_D / (moex16[i] ? 256 : 128), nt128, moex16[i] ? 512 : 256, &c, sizeof c); }
+        GB(); if (das == 16) D(&k_moe_dn_as16, INK_D / 256, nt128, 512, &b, sizeof b); else D(&k_moe_dn_as, INK_D / 128, nt128, 256, &b, sizeof b);
         DT(kxp, mt, INK_D / 128, &a_);
         if (mt16) { a_.tl = P_tl16B; a_.ntl = P_ntl16B; DT(&k_moe_mm_nv16, mt16, INK_D / 256, &a_); } GE();
       } else
@@ -1183,9 +1194,16 @@ int main(int argc, char **argv) {
     char *sl = strrchr(ap, '/'); snprintf(sl ? sl + 1 : ap, sizeof ap - (size_t)(sl ? sl + 1 - ap : 0), "ink_asm.hsaco");
     hd_code *ac = hd_load(dev, ap);
     if (hd_kernel_get(ac, "k_gemm_as", &k_gemm_as)) DIE("kernel k_gemm_as missing in %s", ap);
-    fast_as = getenv("INK_FAST") && !getenv("INK_FAST_BF");   // fast mode: block scale folded into f16 activations, 128-row tiles
-    if (hd_kernel_get(ac, fast_as ? "k_moe_dn_fs" : "k_moe_dn_as", &k_moe_dn_as) || hd_kernel_get(ac, fast_as ? "k_moe_gu_fs" : "k_moe_gu_as", &k_moe_gu_as)) DIE("kernel k_moe_*_as missing in %s", ap);
-    if (fast_as && hd_kernel_get(code, "k_q2hs", &k_q2hs)) DIE("k_q2hs");
+    fast_as = 0;   // fast mode (INK_FAST): its k_moe_*_fs kernels are to be regenerated on the new assembly kernels
+    if (hd_kernel_get(ac, "k_moe_dn_as", &k_moe_dn_as) || hd_kernel_get(ac, "k_moe_gu_as", &k_moe_gu_as)) DIE("kernel k_moe_*_as missing in %s", ap);
+    if (hd_kernel_get(ac, "k_moe_dn_as16", &k_moe_dn_as16) || hd_kernel_get(ac, "k_moe_gu_as16", &k_moe_gu_as16)) DIE("kernel k_moe_*_as16 missing in %s", ap);
+    if (getenv("INK_MOE_X")) {   // timing variants of the assembly expert GEMM (MOE_VARS of gen_moe_asm.py), run on scratch outputs
+      char b[256]; snprintf(b, sizeof b, "%s", getenv("INK_MOE_X"));
+      for (char *t = strtok(b, ","); t && n_moex < 8; t = strtok(NULL, ","), n_moex++) {
+        char nm[64]; snprintf(nm, 64, "k_moe_gu_%s", t); if (hd_kernel_get(ac, nm, &k_moex[n_moex][0])) DIE("kernel %s missing", nm);
+        snprintf(nm, 64, "k_moe_dn_%s", t); if (hd_kernel_get(ac, nm, &k_moex[n_moex][1])) DIE("kernel %s missing", nm);
+        moex16[n_moex] = strlen(t) > 2 && !strcmp(t + strlen(t) - 2, "16"); }
+    }
   }
   if (!getenv("INK_HEAD_FULL")) {   // int8 screening copy of the lm_head
     struct { const void *w; uint8_t *h, *l; float *sc, *bd1, *bd2; float ql; } a = { lm_head, head_h, head_l, head_sc, head_bd1, head_bd, 127.0f };

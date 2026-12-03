@@ -976,17 +976,25 @@ HD_KERNEL HD_BLOCK(256) void k_combine_b(const f32 *dn, const f32 *w, f32 *out) 
 // (thr = 0, the default: 64-row tiles only).
 // tl[i] = (e << 16) | m0; ntl[0] / ntl16[0] = number of tiles of each list.
 // tl128 (when given): full 128-row tiles first (the per-block staging cost is shared by twice the WMMAs)
-HD_KERNEL HD_BLOCK(128) void k_moe_tiles(const u32 *cnt, u32 *tl, u32 *ntl, u32 *tl16, u32 *ntl16, u32 thr, u32 *tl128, u32 *ntl128) {
+// tl128 (k_moe_*_as): 16-byte records { ((rows - 1) << 23) | (e << 16) | m0, off[e] + m0, gate_up scale, down scale },
+// full 128-row tiles and the partial tiles of at least amin rows; the unused records up to cap have first = ~0
+HD_KERNEL HD_BLOCK(128) void k_moe_tiles(const u32 *cnt, u32 *tl, u32 *ntl, u32 *tl16, u32 *ntl16, u32 thr, u32 *tl128, u32 *ntl128, u32 amin, u32 cap,
+                                         const u32 *off, const u32 *gus, const u32 *dns) {
   if (tid() != 0) return;
   u32 n = 0, n16 = 0, n128 = 0;
   for (u32 e = 0; e < INK_NE; e++) {
     u32 m = 0;
-    if (tl128) for (; m + 128 <= cnt[e]; m += 128) tl128[n128++] = (e << 16) | m;
+    if (tl128) for (; m < cnt[e]; m += 128) {
+      const u32 r = cnt[e] - m < 128 ? cnt[e] - m : 128;
+      if (r < amin) break;
+      tl128[4 * n128] = ((r - 1) << 23) | (e << 16) | m; tl128[4 * n128 + 1] = off[e] + m; tl128[4 * n128 + 2] = gus[e]; tl128[4 * n128 + 3] = dns[e];
+      n128++;
+    }
     for (; m + thr < cnt[e]; m += 64) tl[n++] = (e << 16) | m;
     for (; m < cnt[e]; m += 16) tl16[n16++] = (e << 16) | m;
   }
   ntl[0] = n; ntl16[0] = n16;
-  if (tl128) ntl128[0] = n128;
+  if (tl128) { ntl128[0] = n128; for (; n128 < cap; n128++) tl128[4 * n128 + 1] = ~0u; }
 }
 HD_DEV v8f wmma_f16(i32x8 a, i32x8 b, v8f c) {
   asm("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+v"(c) : "v"(a), "v"(b));
