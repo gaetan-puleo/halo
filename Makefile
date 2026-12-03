@@ -90,5 +90,9 @@ $(B)/wbench3: tools/wbench3.c $(B)/libhalo.a
 $(B)/wbench4: tools/wbench4.c $(B)/libhalo.a
 	$(CC) $(CFLAGS) $< -L$(B) -lhalo -lm -o $@
 
+$(B)/lbench: tools/lbench.c $(B)/libhalo.a kernels/lbench.hip kernels/halo_dev.h
+	$(CC) $(CFLAGS) $< -L$(B) -lhalo -lm -o $@
+	$(GPUCC) $(GPUFLAGS) kernels/lbench.hip -o $(B)/lbench.hsaco
+
 $(B)/wbench5: tools/wbench5.c $(B)/libhalo.a
 	$(CC) $(CFLAGS) -mavx512f $< -L$(B) -lhalo -lm -lpthread -o $@
