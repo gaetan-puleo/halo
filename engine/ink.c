@@ -759,7 +759,7 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
     } else {
       { struct { const float *x; int8_t *q; float *d; uint32_t n; } a = { P_mn, P_xq, P_xd, T * INK_D }; D(&k_q8, T * INK_D / 256, 1, 256, &a, sizeof a); }
       static int das = -1; static uint32_t *P_tlB, *P_ntlB, *P_tl16B, *P_ntl16B, *P_tl128, *P_ntl128; static uint16_t *P_xh2, *P_xh;
-      static int amin = 128;   // INK_MOE_AMIN: partial tiles of at least this many rows go to the assembly kernels too
+      static int amin = 1;     // INK_MOE_AMIN: the remainder of an expert goes to the assembly kernels when it has at least this many rows (128: full tiles only)
       if (das < 0 && getenv("INK_MOE_AMIN")) amin = atoi(getenv("INK_MOE_AMIN"));
       const uint32_t nt128 = amin < 128 ? na / 128 + INK_NE : na / 128;   // tile-count upper bound
       if (das < 0) { das = getenv("INK_MOE_AS") ? (atoi(getenv("INK_MOE_AS")) == 16 ? 16 : 1) : 0;   // 1: 8 waves x 128 columns, 16: 16 waves x 256 columns
@@ -769,7 +769,7 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
         MOE_MM(&k_moe_mm_nv, &k_moe_mm_nv16, y->gu, y->gu_s, P_xq, P_xd, P_gu, 2 * INK_FF, INK_D, 1);
         { struct { const float *gu; float *act; } a = { P_gu, P_act }; D(&k_situ_b, 5, na, 256, &a, sizeof a); }
         { struct { const float *x; int8_t *q; float *d; uint32_t n; } a = { P_act, P_xq2, P_xd2, na * INK_FF }; D(&k_q8, na * INK_FF / 256, 1, 256, &a, sizeof a); }
-      } else if (das && na >= (uint32_t)amin) {   // full 128-row tiles in assembly (k_moe_gu_as / k_moe_dn_as), the rest as before, on a second tiling
+      } else if (das && na >= 512) {   // 128-row tiles (full or partial) in assembly (k_moe_gu_as / k_moe_dn_as), what is left (INK_MOE_AMIN) as before on a second tiling; under 64 tokens the compiled 16 x 256 tiles are ~2 % faster
         { struct { const uint32_t *c; uint32_t *tl, *ntl, *tl16, *ntl16; uint32_t thr; uint32_t *tl128, *ntl128; uint32_t amin, cap; const uint32_t *off; const float *gus, *dns; } a = { P_cnt, P_tlB, P_ntlB, P_tl16B, P_ntl16B, (uint32_t)thr, P_tl128, P_ntl128, (uint32_t)amin, nt128, P_off, y->gu_s, y->dn_s };
           GB(); D(&k_moe_tiles, 1, 1, 128, &a, sizeof a);
           struct { const int8_t *q; uint16_t *h; uint32_t n; } c = { P_xq, P_xh, T * INK_D }; D(&k_q2h, T * INK_D / 256, 1, 256, &c, sizeof c); GE(); }
@@ -789,7 +789,7 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
         a_.tl = P_tl16; a_.ntl = P_ntl16; DT(&k_moe_gu_nv16, mt16, INK_FF / 128, &a_); GE();
       }
       static hd_kernel kx, *kxp; if (!kxp) { kxp = &k_moe_mm_nv; if (getenv("INK_MMX")) { char nm[32]; snprintf(nm, 32, "k_mmx%s", getenv("INK_MMX")); if (hd_kernel_get(g_code, nm, &kx)) DIE("mmx"); kxp = &kx; } }
-      if (das && na >= (uint32_t)amin) {   // down projection: full 128-row tiles in assembly (k_moe_dn_as), the rest as before, on a second tiling
+      if (das && na >= 512) {   // down projection: full 128-row tiles in assembly (k_moe_dn_as), the rest as before, on a second tiling
         mma a_ = { y->dn, y->dn_s, P_off, P_lst, P_tlB, P_ntlB, P_xq2, P_xd2, P_dn, INK_D, INK_FF, 0, NULL, NULL, (uint32_t)sw };
         struct { const void *w; const float *s; const uint32_t *off, *lst, *tl; const uint16_t *xh; const float *xd; float *out; uint32_t n, k; const uint32_t *ntl; } b =
           { y->dn, y->dn_s, P_off, P_lst, P_tl128, P_xh2, P_xd2, P_dn, INK_D, INK_FF, P_ntl128 };
