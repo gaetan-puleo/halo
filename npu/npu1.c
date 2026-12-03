@@ -80,7 +80,8 @@ int main(int argc, char **argv) {
   // The buffer addresses are patched here into the transaction (the ddr-patch ops, 0x81, name a shim BD address
   // register and an argument index): address low at that register, high 16 bits in the next one; the op becomes a
   // no-op write of the same low word. Then ERT_START_NPU: instruction buffer, its size, no property, the register map.
-  {
+  const int cu = getenv("NPU_CU") != NULL;   // ERT_START_CU: the firmware patches the addresses itself from the register map
+  if (!cu) {
     uint32_t *w = bins.ptr; const uint32_t nops = w[2], total = w[3] / 4; const int va = getenv("NPU_VA") != NULL;   // which address space do the shim DMAs use?
     uint64_t args[2] = { va ? (uint64_t)(uintptr_t)bin.ptr : bin.addr, va ? (uint64_t)(uintptr_t)bout.ptr : bout.addr };
     if (getenv("NPU_OFF")) { args[0] = bin.addr - heap_addr; args[1] = bout.addr - heap_addr; }   // heap-relative
@@ -105,13 +106,16 @@ int main(int argc, char **argv) {
   uint32_t *cmd = bcmd.ptr;
   const uint32_t pay[] = { (uint32_t)bins.addr, (uint32_t)(bins.addr >> 32), (uint32_t)nins, 0,
                            3, 0, 0, 0, 0, (uint32_t)bin.addr, (uint32_t)(bin.addr >> 32), (uint32_t)bout.addr, (uint32_t)(bout.addr >> 32) };
-  const uint32_t count = 1 + sizeof pay / 4;
-  cmd[1] = 1; memcpy(cmd + 2, pay, sizeof pay);
+  const uint32_t nw = getenv("NPU_NW") ? (uint32_t)atoi(getenv("NPU_NW")) : (uint32_t)(nins / 4);
+  const uint32_t payc[] = { 3, 0, (uint32_t)bins.addr, (uint32_t)(bins.addr >> 32), nw,
+                            (uint32_t)bin.addr, (uint32_t)(bin.addr >> 32), (uint32_t)bout.addr, (uint32_t)(bout.addr >> 32) };
+  const uint32_t count = 1 + (cu ? sizeof payc : sizeof pay) / 4;
+  cmd[1] = 1; if (cu) memcpy(cmd + 2, payc, sizeof payc); else memcpy(cmd + 2, pay, sizeof pay);
   uint32_t hd[] = { bins.handle, bin.handle, bout.handle };
   uint8_t *snap = NULL; if (getenv("NPU_SCAN")) { snap = malloc((size_t)64 << 20); memcpy(snap, heap_va, (size_t)64 << 20); }
   double best = 1e9;
   for (int it = 0; it < 5; it++) {
-    cmd[0] = 1u /* NEW */ | (count << 12) | (20u /* ERT_START_NPU */ << 23);
+    cmd[0] = 1u /* NEW */ | (count << 12) | ((cu ? 0u /* ERT_START_CU */ : 20u /* ERT_START_NPU */) << 23);
     struct amdxdna_drm_exec_cmd x = { .hwctx = h.handle, .type = AMDXDNA_CMD_SUBMIT_EXEC_BUF, .cmd_handles = bcmd.handle,
                                       .args = (uint64_t)(uintptr_t)hd, .cmd_count = 1, .arg_count = 3 };
     const double t0 = now();
