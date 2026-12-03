@@ -1610,3 +1610,62 @@ HD_KERNEL HD_BLOCK(256) void k_conv_p(convp_args a) {
     a.st[c * 3 + 0] = n0; a.st[c * 3 + 1] = n1; a.st[c * 3 + 2] = n2;
   }
 }
+
+// router logits for a token chunk: grid (NE / 16, ceil(T / 64)), a wave keeps 2 expert rows in registers and walks 64
+// tokens (the f32 router matrix is read once per chunk instead of once per token). Per logit: the same lane chains
+// (k = l + 32 i, ascending fma) and the same wave_sum as k_mv_f32_b: bit-identical.
+HD_KERNEL HD_BLOCK(256) void k_router_mm(const f32 *W, const f32 *x, f32 *y, u32 T) {
+  constexpr u32 KI = INK_D / 32, TT = 64;
+  const u32 w = tid() / 32, l = lane();
+  const u32 n0 = bid() * 16 + w * 2;
+  f32 w0[KI], w1[KI];
+  for (u32 i = 0; i < KI; i++) { w0[i] = W[(u64)n0 * INK_D + l + i * 32]; w1[i] = W[(u64)(n0 + 1) * INK_D + l + i * 32]; }
+  const u32 t0 = bidy() * TT, t1 = t0 + TT < T ? t0 + TT : T;
+  for (u32 r = t0; r < t1; r++) {
+    const f32 *xr = x + (u64)r * INK_D;
+    f32 xv[KI];
+    for (u32 i = 0; i < KI; i++) xv[i] = xr[l + i * 32];
+    f32 a0 = 0, a1 = 0;
+    for (u32 i = 0; i < KI; i++) { a0 = __builtin_fmaf(xv[i], w0[i], a0); a1 = __builtin_fmaf(xv[i], w1[i], a1); }
+    a0 = wave_sum(a0); a1 = wave_sum(a1);
+    if (l == 0) { y[(u64)r * INK_NE + n0] = a0; y[(u64)r * INK_NE + n0 + 1] = a1; }
+  }
+}
+
+// ======================================================================== prefill: parallel expert grouping
+// Same output as k_moe_sort (lst = assignments sorted by expert, ascending assignment index within an expert), in three
+// passes over chunks of 256 assignments: per-chunk counts, per-expert prefix over the chunks, scatter.
+HD_KERNEL HD_BLOCK(256) void k_sort_count(const u32 *sel, u32 *cc, u32 na) {
+  HD_SHARED u32 c[INK_NE];
+  const u32 t = tid(), a = bid() * 256 + t;
+  if (t < INK_NE) c[t] = 0;
+  sync();
+  if (a < na) __hip_atomic_fetch_add(&c[sel[a]], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+  sync();
+  if (t < INK_NE) cc[bid() * INK_NE + t] = c[t];
+}
+// one thread per expert: cc[chunk][e] -> exclusive offsets; cnt / off (NE + 1 entries) as k_moe_sort
+HD_KERNEL HD_BLOCK(128) void k_sort_scan(u32 *cc, u32 *cnt, u32 *off, u32 nch, u32 na) {
+  HD_SHARED u32 tot[INK_NE];
+  const u32 e = tid();
+  u32 s = 0;
+  for (u32 ch = 0; ch < nch; ch++) { const u32 v = cc[ch * INK_NE + e]; cc[ch * INK_NE + e] = s; s += v; }
+  tot[e] = s;
+  sync();
+  if (e == 0) { u32 o = 0; for (u32 i = 0; i < INK_NE; i++) { const u32 v = tot[i]; tot[i] = o; o += v; } }
+  sync();
+  cnt[e] = s; off[e] = tot[e];
+  if (e == 0) off[INK_NE] = na;
+  for (u32 ch = 0; ch < nch; ch++) cc[ch * INK_NE + e] += tot[e];
+}
+HD_KERNEL HD_BLOCK(256) void k_sort_scatter(const u32 *sel, const u32 *cc, u32 *lst, u32 na) {
+  HD_SHARED u32 se[256];
+  const u32 t = tid(), a = bid() * 256 + t;
+  se[t] = a < na ? sel[a] : 0xffffffffu;
+  sync();
+  if (a >= na) return;
+  const u32 e = se[t];
+  u32 rk = 0;
+  for (u32 i = 0; i < t; i++) rk += se[i] == e;
+  lst[cc[bid() * INK_NE + e] + rk] = a;
+}
