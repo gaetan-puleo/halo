@@ -170,7 +170,7 @@ static void load_model(void) {
 static hd_kernel k_embed, k_rmsnorm, k_mix, k_control, k_mv_bf16, k_mv_f32, k_conv, k_prep, k_attn, k_gate, k_add,
                  k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax, k_ctl_h, k_ctl_o, k_head_q, k_head_s1, k_head_t1, k_head_s2, k_head_t, k_head_x, k_mv_p12, k_mv_p12x, k_xperm,
                  k_embed_b, k_rmsnorm_b, k_mix_b, k_control_b, k_gemm_bf16, k_mv_f32_b, k_conv_b, k_prep_b, k_attn_b, k_gate_b,
-                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as, k_conv_p, k_router_mm, k_sort_count, k_sort_scan, k_sort_scatter, k_ctl_o_t, k_moe_gu_nv, k_moe_gu_nv16, k_rmsnorm_bb, k_prep_m, k_attn_m, k_attn_mg, k_argmax_m, k_cand_m, k_gemm_sk16, k_gemm_sk32, k_gemm_sk64, k_gemm_skp16, k_gemm_skp32, k_gemm_skp64, k_situ_q8, k_comb_conv, k_attn_m3s, k_attn_m3f, k_fa_d, k_tab_d;
+                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as, k_conv_p, k_router_mm, k_sort_count, k_sort_scan, k_sort_scatter, k_ctl_o_t, k_moe_gu_nv, k_moe_gu_nv16, k_rmsnorm_bb, k_prep_m, k_attn_m, k_attn_mg, k_argmax_m, k_cand_m, k_gemm_sk16, k_gemm_sk32, k_gemm_sk64, k_gemm_skp16, k_gemm_skp32, k_gemm_skp64, k_situ_q8, k_comb_conv, k_attn_m3s, k_attn_m3f, k_fa_d, k_tab_d, k_q2h, k_moe_dn_as;
 // INK_PROF: per-kernel GPU time (timestamp after every dispatch)
 static uint64_t *prof_ts; static const char *prof_nm[65536]; static int prof_n = -1;
 // GB()..GE(): the dispatches in between are independent (no barrier between them, they overlap on the GPU)
@@ -713,6 +713,18 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
   { struct { const uint32_t *c; uint32_t *tl, *ntl, *tl16, *ntl16; uint32_t thr; uint32_t *tl128, *ntl128; } a = { P_cnt, P_tl, P_ntl, P_tl16, P_ntl16, (uint32_t)thr, NULL, NULL };
     D(&k_moe_tiles, 1, 1, 128, &a, sizeof a); }
   const uint32_t mt = na / 64 + INK_NE, mt16 = na / 16 < 4 * INK_NE ? na / 16 + INK_NE : 4 * INK_NE;   // tile-count upper bounds
+  if (getenv("INK_TILESTAT")) {   // rows per tile class for this layer visit
+    hd_finish(q);
+    static uint64_t r128, r64, r16, pad64, pad16, nv;
+    for (uint32_t e = 0; e < INK_NE; e++) {
+      uint32_t c = P_cnt[e], m = 0;
+      for (; m + 128 <= c; m += 128) r128 += 128;
+      for (; m + thr < c; m += 64) { const uint32_t k = c - m < 64 ? c - m : 64; r64 += k; pad64 += 64 - k; }
+      for (; m < c; m += 16) { const uint32_t k = c - m < 16 ? c - m : 16; r16 += k; pad16 += 16 - k; }
+    }
+    if (++nv % 48 == 0) fprintf(stderr, "tiles: rows in full 128 %.1f %% | 64-row %.1f %% (+%.1f %% padding) | 16-row %.1f %% (+%.1f %% padding)\n",
+      100.0 * r128 / (r128 + r64 + r16), 100.0 * r64 / (r128 + r64 + r16), 100.0 * pad64 / (r128 + r64 + r16), 100.0 * r16 / (r128 + r64 + r16), 100.0 * pad16 / (r128 + r64 + r16));
+  }
   if (getenv("INK_MOE_OLD")) {
   if (y->exp_bf16) {
     { struct { const void *w; const uint32_t *c, *o, *l; const float *x; float *out; uint32_t n, k, pt; } a = { y->gu, P_cnt, P_off, P_lst, P_mn, P_gu, 2 * INK_FF, INK_D, 1 };
@@ -755,6 +767,21 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
         a_.tl = P_tl16; a_.ntl = P_ntl16; DT(&k_moe_gu_nv16, mt16, INK_FF / 128, &a_); GE();
       }
       static hd_kernel kx, *kxp; if (!kxp) { kxp = &k_moe_mm_nv; if (getenv("INK_MMX")) { char nm[32]; snprintf(nm, 32, "k_mmx%s", getenv("INK_MMX")); if (hd_kernel_get(g_code, nm, &kx)) DIE("mmx"); kxp = &kx; } }
+      static int das = -1; static uint32_t *P_tlB, *P_ntlB, *P_tl16B, *P_ntl16B, *P_tl128, *P_ntl128; static uint16_t *P_xh2;
+      if (das < 0) { das = getenv("INK_MOE_AS") != NULL;
+        if (das) { P_tlB = dalloc((PT * INK_TOPK / 64 + INK_NE) * 4); P_ntlB = dalloc(64); P_tl16B = dalloc((5 * INK_NE) * 4); P_ntl16B = dalloc(64);
+                   P_tl128 = dalloc((PT * INK_TOPK / 128 + 1) * 4); P_ntl128 = dalloc(64); P_xh2 = dalloc((size_t)PT * INK_TOPK * INK_FF * 2 + 64); } }
+      if (das && na >= 128) {   // down projection: full 128-row tiles in assembly (k_moe_dn_as), the rest as before, on a second tiling
+        { struct { const uint32_t *c; uint32_t *tl, *ntl, *tl16, *ntl16; uint32_t thr; uint32_t *tl128, *ntl128; } a = { P_cnt, P_tlB, P_ntlB, P_tl16B, P_ntl16B, (uint32_t)thr, P_tl128, P_ntl128 };
+          GB(); D(&k_moe_tiles, 1, 1, 128, &a, sizeof a);
+          struct { const int8_t *q; uint16_t *h; uint32_t n; } c = { P_xq2, P_xh2, na * INK_FF }; D(&k_q2h, na * INK_FF / 256, 1, 256, &c, sizeof c); GE(); }
+        mma a_ = { y->dn, y->dn_s, P_off, P_lst, P_tlB, P_ntlB, P_xq2, P_xd2, P_dn, INK_D, INK_FF, 0, NULL, NULL, (uint32_t)sw };
+        struct { const void *w; const float *s; const uint32_t *off, *lst, *tl; const uint16_t *xh; const float *xd; float *out; uint32_t n, k; const uint32_t *ntl; } b =
+          { y->dn, y->dn_s, P_off, P_lst, P_tl128, P_xh2, P_xd2, P_dn, INK_D, INK_FF, P_ntl128 };
+        GB(); D(&k_moe_dn_as, INK_D / 128, na / 128, 256, &b, sizeof b);
+        DT(kxp, mt, INK_D / 128, &a_);
+        a_.tl = P_tl16B; a_.ntl = P_ntl16B; DT(&k_moe_mm_nv16, mt16, INK_D / 256, &a_); GE();
+      } else
       { mma a_ = { y->dn, y->dn_s, P_off, P_lst, P_tl, P_ntl, P_xq2, P_xd2, P_dn, INK_D, INK_FF, 0, NULL, NULL, (uint32_t)sw }; GB(); DT(kxp, mt, INK_D / 128, &a_);
         a_.tl = P_tl16; a_.ntl = P_ntl16; DT(&k_moe_mm_nv16, mt16, INK_D / 256, &a_); GE(); }
     }
@@ -1133,13 +1160,14 @@ int main(int argc, char **argv) {
     { &k_embed_b, "k_embed_b" }, { &k_rmsnorm_b, "k_rmsnorm_b" }, { &k_mix_b, "k_mix_b" }, { &k_control_b, "k_control_b" },
     { &k_gemm_bf16, "k_gemm_bf16" }, { &k_mv_f32_b, "k_mv_f32_b" }, { &k_conv_b, "k_conv_b" }, { &k_prep_b, "k_prep_b" },
     { &k_attn_b, "k_attn_b" }, { &k_gate_b, "k_gate_b" }, { &k_router_b, "k_router_b" }, { &k_moe_sort, "k_moe_sort" },
-    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" }, { &k_moe_mm_nv16, "k_moe_mm_nv16" }, { &k_moe_mm_bf16, "k_moe_mm_bf16" },  { &k_f2bf_b, "k_f2bf_b" }, { &k_gemm_bb, "k_gemm_bb" }, { &k_ctl_h_b, "k_ctl_h_b" }, { &k_ctl_o_b, "k_ctl_o_b" }, { &k_attn_g, "k_attn_g" }, { &k_conv_p, "k_conv_p" }, { &k_router_mm, "k_router_mm" }, { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_ctl_o_t, "k_ctl_o_t" }, { &k_moe_gu_nv, "k_moe_gu_nv" }, { &k_moe_gu_nv16, "k_moe_gu_nv16" }, { &k_rmsnorm_bb, "k_rmsnorm_bb" }, { &k_prep_m, "k_prep_m" }, { &k_attn_m, "k_attn_m" }, { &k_attn_mg, "k_attn_mg" }, { &k_argmax_m, "k_argmax_m" }, { &k_cand_m, "k_cand_m" }, { &k_gemm_sk16, "k_gemm_sk16" }, { &k_gemm_sk32, "k_gemm_sk32" }, { &k_gemm_sk64, "k_gemm_sk64" }, { &k_gemm_skp16, "k_gemm_skp16" }, { &k_gemm_skp32, "k_gemm_skp32" }, { &k_gemm_skp64, "k_gemm_skp64" }, { &k_situ_q8, "k_situ_q8" }, { &k_comb_conv, "k_comb_conv" }, { &k_attn_m3s, "k_attn_m3s" }, { &k_attn_m3f, "k_attn_m3f" }, { &k_fa_d, "k_fa_d" }, { &k_tab_d, "k_tab_d" } };
+    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" }, { &k_moe_mm_nv16, "k_moe_mm_nv16" }, { &k_moe_mm_bf16, "k_moe_mm_bf16" },  { &k_f2bf_b, "k_f2bf_b" }, { &k_gemm_bb, "k_gemm_bb" }, { &k_ctl_h_b, "k_ctl_h_b" }, { &k_ctl_o_b, "k_ctl_o_b" }, { &k_attn_g, "k_attn_g" }, { &k_conv_p, "k_conv_p" }, { &k_router_mm, "k_router_mm" }, { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_ctl_o_t, "k_ctl_o_t" }, { &k_moe_gu_nv, "k_moe_gu_nv" }, { &k_moe_gu_nv16, "k_moe_gu_nv16" }, { &k_rmsnorm_bb, "k_rmsnorm_bb" }, { &k_prep_m, "k_prep_m" }, { &k_attn_m, "k_attn_m" }, { &k_attn_mg, "k_attn_mg" }, { &k_argmax_m, "k_argmax_m" }, { &k_cand_m, "k_cand_m" }, { &k_gemm_sk16, "k_gemm_sk16" }, { &k_gemm_sk32, "k_gemm_sk32" }, { &k_gemm_sk64, "k_gemm_sk64" }, { &k_gemm_skp16, "k_gemm_skp16" }, { &k_gemm_skp32, "k_gemm_skp32" }, { &k_gemm_skp64, "k_gemm_skp64" }, { &k_situ_q8, "k_situ_q8" }, { &k_comb_conv, "k_comb_conv" }, { &k_attn_m3s, "k_attn_m3s" }, { &k_attn_m3f, "k_attn_m3f" }, { &k_fa_d, "k_fa_d" }, { &k_tab_d, "k_tab_d" }, { &k_q2h, "k_q2h" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
   {   // hand-written assembly kernels: <dir>/ink_asm.hsaco next to ink.hsaco
     char ap[4096]; snprintf(ap, sizeof ap, "%s", argv[2]);
     char *sl = strrchr(ap, '/'); snprintf(sl ? sl + 1 : ap, sizeof ap - (size_t)(sl ? sl + 1 - ap : 0), "ink_asm.hsaco");
     hd_code *ac = hd_load(dev, ap);
     if (hd_kernel_get(ac, "k_gemm_as", &k_gemm_as)) DIE("kernel k_gemm_as missing in %s", ap);
+    if (hd_kernel_get(ac, "k_moe_dn_as", &k_moe_dn_as)) DIE("kernel k_moe_dn_as missing in %s", ap);
   }
   if (!getenv("INK_HEAD_FULL")) {   // int8 screening copy of the lm_head
     struct { const void *w; uint8_t *h, *l; float *sc, *bd1, *bd2; float ql; } a = { lm_head, head_h, head_l, head_sc, head_bd1, head_bd, 127.0f };

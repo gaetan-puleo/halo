@@ -1223,6 +1223,12 @@ HD_KERNEL HD_BLOCK(256) void k_mmxd(moemm_args a) { moe_mm<1, 64, 128, 256, 0, 0
 HD_KERNEL HD_BLOCK(256) void k_mmxd2(moemm_args a) { moe_mm<1, 64, 128, 256, 0, 2, 1>(a); }
 // (128-row tiles: moe_mm<1, 128, 128, 256> needs more VGPRs than the compiler manages without scratch)
 
+// q8 activations as f16 (exact) for the assembly expert GEMM (k_moe_dn_as)
+HD_KERNEL HD_BLOCK(256) void k_q2h(const i8 *q, f16 *h, u32 n) {
+  const u32 i = bid() * 256 + tid();
+  if (i < n) h[i] = (f16)(f32)q[i];
+}
+
 // ======================================================================== flash attention (prefill), WMMA f16
 // grid (ceil(T/16), 8 kv groups), 96 threads = 3 waves = the 3 query heads of the group, 16 queries each.
 // score = scale*q.k + table[q][h][min(dist, EXT)] (table holds -sink), causal, SWA window; the zero sink logit is the

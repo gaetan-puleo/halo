@@ -246,4 +246,7 @@ amdhsa.version:
 ...""")
 e("\t.end_amdgpu_metadata")
 
-open(sys.argv[1] if len(sys.argv) > 1 else "engine/ink_gemm.s", "w").write("\n".join(out) + "\n")
+text = "\n".join(out) + "\n"
+if len(sys.argv) > 3:   # more kernels for the same code object (gen_moe_asm.py): their text, their metadata entries
+    text = text.replace("\t.amdgpu_metadata\n", open(sys.argv[2]).read() + "\t.amdgpu_metadata\n").replace("amdhsa.target:", open(sys.argv[3]).read() + "amdhsa.target:")
+open(sys.argv[1] if len(sys.argv) > 1 else "engine/ink_gemm.s", "w").write(text)

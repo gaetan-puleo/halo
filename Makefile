@@ -70,8 +70,9 @@ ink: $(B)/ink $(B)/ink.hsaco $(B)/ink_asm.hsaco $(B)/ref_up
 $(B)/ink: engine/ink.c engine/ink.h engine/ink_serve.h $(B)/libhalo.a
 	$(CC) $(CFLAGS) -fopenmp -pthread -Iengine -I$(LLAMA_UP)/include -I$(LLAMA_UP)/ggml/include $< -L$(B) -lhalo -lm -L$(LLAMA_UP)/build/bin -lllama -Wl,-rpath,$(LLAMA_UP)/build/bin -o $@
 
-$(B)/ink_asm.hsaco: engine/gen_gemm_asm.py | $(B)
-	python3 engine/gen_gemm_asm.py $(B)/ink_gemm.s
+$(B)/ink_asm.hsaco: engine/gen_gemm_asm.py engine/gen_moe_asm.py | $(B)
+	python3 engine/gen_moe_asm.py $(B)/ink_moe.s $(B)/ink_moe.meta
+	python3 engine/gen_gemm_asm.py $(B)/ink_gemm.s $(B)/ink_moe.s $(B)/ink_moe.meta
 	$(GPUCC) -target amdgcn-amd-amdhsa -mcpu=gfx1151 -nostdlib $(B)/ink_gemm.s -o $@
 
 $(B)/ink.hsaco: engine/ink.hip engine/ink.h kernels/halo_dev.h | $(B)
