@@ -61,3 +61,4 @@ when it does not answer (`HALO_NO_REEXEC=1` disables it, `HALO_DEBUG=1` logs it)
 `~/dev/halo_base`), `ink-pp` (prefill dump hashes + benches), env: `INK_PP=n INK_PROF=1` (prefill profile), `INK_TG=1`
 (decode profile, `INK_TGCTX=n` after a context), `INK_MS=S [INK_MS_CHECK=1] [INK_PROF=1]` (multi-session bench),
 `INK_MARGINS=1`, `INK_SEQ=1`, `INK_DUMP=1` / `INK_DUMPLAST=1`.
+`./fax.sh "0 4 8 ..."` (timing-only variants of the prefill attention, `FA_X` in `engine/ink.hip`), `INK_ABLK=n` (attention batch rows).

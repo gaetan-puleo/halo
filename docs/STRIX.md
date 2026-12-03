@@ -13,6 +13,10 @@ Facts measured by halo on strix-002 (gfx1151, 128 GB). Tools: `build/wbench4`, `
 | Sync inside one dispatch | 8.8 us at 40 workgroups; plain cross-workgroup loads are stale |
 | GPU -> CPU -> GPU round trip | 5.6 us |
 | IOMMU on (NPU active) | GPU 5-9 % slower, cause not found |
+| LDS per compute unit | 64 KB: floor(65536 / LDS bytes of the kernel) workgroups run at once on a compute unit (35.8 KB: 1, <= 32768: 2, <= 21845: 3) |
+| LDS access | lanes of one access whose addresses are equal modulo 256 bytes are served one after the other, ~6.4 SIMD cycles each (reads and stores); an access not aligned to its size costs as much as a full conflict |
+| WMMA fragment from LDS | 32-byte read + WMMA: 38-46 cycles when aligned and conflict-free (WMMA alone: 32), 204 when the 16 rows are 256 bytes apart |
+| A pass of workgroups | takes about the same time whatever its size up to the capacity (k_fa_d: 3.8 ms for 32 workgroups, 4.9 for 80); one workgroup more than the capacity costs almost a second pass |
 
 ## What works
 
@@ -25,6 +29,11 @@ Facts measured by halo on strix-002 (gfx1151, 128 GB). Tools: `build/wbench4`, `
 - Profile with a barrier after every dispatch (`INK_PROF=2`). Without it, grouped dispatches are misattributed, and
   dropping a kernel (`INK_SKIPK`) changes the routing downstream: both misled the search for a while.
 
+- Prefill attention (`k_fa_d`), 125 -> 54 ms per 2048 tokens: LDS brought from 35.8 to 31.8 KB (blocks of 32 bytes split by
+  row parity instead of padded rows) so two workgroups run per compute unit, batches of exactly 160 rows = 80 workgroups =
+  one full pass, K / V prefetch issued after the barrier (the compiler waits for pending loads at a barrier), scores
+  without masks for the key blocks every query sees. Tools: `build/lbench` (LDS), `./fax.sh` (timing variants `FA_X`).
+
 ## Expert GEMM in assembly (opt-in, `INK_MOE_AS=1`)
 
 `k_moe_gu_as` / `k_moe_dn_as` (`engine/gen_moe_asm.py`): full 128-row tiles, bit-identical, SITU + q8 epilogue included.
@@ -34,6 +43,11 @@ of 128 different rows), plus 36 GB of weights from DRAM per pass. Without the lo
 Prefetching the weights two blocks ahead changes nothing.
 
 ## Dead ends
+
+- Flash attention: cheaper V^T staging (the u16 transposition stores are free: lanes at consecutive addresses do not
+  conflict), fragment loads for 16 lanes only, table loads issued before the WMMAs, a 4-wide `k_tab_d`, an f16 table.
+- Timing a kernel by dropping one of its parts: without the reads of an LDS array the compiler also deletes its stores
+  and the loads that fed them. Variants must keep every part alive (`FA_X`).
 
 - Megakernel (in-dispatch sync 20x a CP barrier).
 - More bandwidth for decode: CPU readers, VRAM carve-out, 1 GiB pages. A token reads 4.0 GB: 17.9 of 22.5 ms.
