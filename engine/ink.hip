@@ -1669,3 +1669,34 @@ HD_KERNEL HD_BLOCK(256) void k_sort_scatter(const u32 *sel, const u32 *cc, u32 *
   for (u32 i = 0; i < t; i++) rk += se[i] == e;
   lst[cc[bid() * INK_NE + e] + rk] = a;
 }
+
+// ======================================================================== prefill: loop controller, tiled (bit-identical to k_ctl_*_b)
+// out for 32 tokens per thread (gain / forget rows kept in registers), same expressions as k_ctl_o_b
+HD_KERNEL HD_BLOCK(256) void k_ctl_o_t(const f32 *cur, const f32 *msg, const bf16 *gain, const bf16 *forget, const f32 *h, f32 *out, u32 ldc, u32 ldm, u32 T) {
+  constexpr u32 TT = 32;
+  HD_SHARED f32 hs[TT][INK_RANK];
+  const u32 t = tid(), n = bid() * 256 + t, tk0 = bidy() * TT;
+  for (u32 e = t; e < TT * INK_RANK; e += 256) { const u32 a = e / INK_RANK; hs[a][e % INK_RANK] = tk0 + a < T ? h[(tk0 + a) * INK_RANK + e % INK_RANK] : 0.0f; }
+  sync();
+  static constexpr u8 go[INK_RANK] = { 15, 7, 23, 31, 39, 47, 55, 63, 11, 3, 19, 27, 35, 43, 51, 59, 13, 5, 21, 29, 37, 45, 53, 61,
+    9, 1, 17, 25, 33, 41, 49, 57, 14, 6, 22, 30, 38, 46, 54, 62, 10, 2, 18, 26, 34, 42, 50, 58, 12, 4, 20, 28, 36, 44, 52, 60,
+    8, 0, 16, 24, 32, 40, 48, 56 };
+  u16 gw[INK_RANK], fw[INK_RANK];
+  for (u32 i = 0; i < INK_RANK / 8; i++) {
+    const u32x4 gg = *(const u32x4 *)(gain + (u64)n * INK_RANK + i * 8), ff = *(const u32x4 *)(forget + (u64)n * INK_RANK + i * 8);
+    const u32 gs[4] = { gg.x, gg.y, gg.z, gg.w }, fs[4] = { ff.x, ff.y, ff.z, ff.w };
+    for (u32 j = 0; j < 4; j++) { gw[i * 8 + 2 * j] = (u16)gs[j]; gw[i * 8 + 2 * j + 1] = (u16)(gs[j] >> 16);
+                                  fw[i * 8 + 2 * j] = (u16)fs[j]; fw[i * 8 + 2 * j + 1] = (u16)(fs[j] >> 16); }
+  }
+  for (u32 a0 = 0; a0 < TT && tk0 + a0 < T; a0++) {
+    const u32 tk = tk0 + a0;
+    f32 a = 0, b = 0;
+    for (u32 k = 0; k < INK_RANK; k++) {
+      a = __builtin_fmaf(bf(gw[go[k]]), hs[a0][go[k]], a);
+      b = __builtin_fmaf(bf(fw[k]), hs[a0][k], b);
+    }
+    const f32 ga = tanh_ctl(a), fo = tanh_ctl(b);
+    const f32 c = cur[(u64)tk * ldc + n], m = msg[(u64)tk * ldm + n];
+    out[(u64)tk * INK_D + n] = __builtin_fmaf(-c, fo, __builtin_fmaf(ga, m, c));
+  }
+}
