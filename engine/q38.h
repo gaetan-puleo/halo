@@ -35,7 +35,14 @@
 #define Q38_PLE_HD  160u
 #define Q38_PLE_HIST 9u         // (conv kernel 4 - 1) * dilation 3
 
-// v1: full attention is dense, which equals QSA (top 512 blocks of 4 + tail) while the context is <= 2048 + 3
-#define Q38_MAXCTX  2048u
+// QSA (full-attention layers): an indexer scores blocks of 4 cells; a token at position p attends to the cells of the
+// top 512 visible blocks plus the (p + 1) % 4 cells of its incomplete block. Up to p = 2050 every block is selected
+// (dense attention); beyond, at most Q38_SEL cells.
+#define Q38_IDXH    4u          // indexer heads
+#define Q38_IDXD    128u        // indexer head size
+#define Q38_KP      4u          // cells per block
+#define Q38_TOPP    512u        // selected blocks
+#define Q38_SEL     2051u       // max attended cells (512 * 4 + 3)
+#define Q38_MAXCTX  32768u      // single-sequence context (KV + indexer caches)
 
 static inline int q38_is_attn(unsigned l) { return (l % 4u) == 3u; }

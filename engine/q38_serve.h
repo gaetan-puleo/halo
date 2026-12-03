@@ -225,7 +225,7 @@ static int req_token(req *r, uint32_t t, uint32_t pos) {
     const int k = llama_token_to_piece(vocab, (llama_token)t, piece, sizeof piece, 0, false);
     if (k > 0) sb_add(r->thinking ? &r->think : &r->text, piece, (size_t)k);
   }
-  if (r->ngen >= r->max_tokens || pos + 2 >= Q38_MAXCTX) { r->finish = 2; return 1; }
+  if (r->ngen >= r->max_tokens || pos + 2 >= sctx) { r->finish = 2; return 1; }
   return 0;
 }
 
@@ -344,7 +344,7 @@ static void handle_chat(int fd, const char *bodytxt) {
   const int n = llama_tokenize(vocab, prompt.p, (int32_t)prompt.n, (llama_token *)r->toks, (int32_t)Q38_MAXCTX, false, true);
   if (n > 0) r->thinking = prompt.n >= 8 && !memcmp(prompt.p + prompt.n - 8, "<think>\n", 8);
   free(prompt.p);
-  if (n <= 0 || (uint32_t)n + 8 >= Q38_MAXCTX) { jfree(body); free(r->toks); free(r); http_error(fd, 400, "prompt too long for the session context"); return; }
+  if (n <= 0 || (uint32_t)n + 8 >= sctx) { jfree(body); free(r->toks); free(r); http_error(fd, 400, "prompt too long for the session context"); return; }
   r->ntok = (uint32_t)n;
   const double mt = jnum(body, "max_completion_tokens", jnum(body, "max_tokens", 4096));
   r->max_tokens = mt < 1 ? 1 : (uint32_t)mt;
@@ -481,7 +481,7 @@ static void serve(int argc, char **argv) {
   if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) DIE("bad --host %s", host);
   if (bind(ls, (struct sockaddr *)&sa, sizeof sa) || listen(ls, 256)) DIE("bind %s:%d: %s", host, port, strerror(errno));
   pthread_t et; pthread_create(&et, NULL, engine_thread, NULL);
-  fprintf(stderr, "halo q38 serve: http://%s:%d/v1/chat/completions — %u sessions x %u tokens\n", host, port, S_nsess, Q38_MAXCTX);
+  fprintf(stderr, "halo q38 serve: http://%s:%d/v1/chat/completions — %u sessions x %u tokens\n", host, port, S_nsess, sctx);
   for (;;) {
     const int fd = accept(ls, NULL, NULL);
     if (fd < 0) continue;

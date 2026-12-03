@@ -301,7 +301,7 @@ HD_KERNEL HD_BLOCK(256) void k_aprep(aprep_args a) {
 // dense causal attention over n keys (scores in LDS), output gate sigmoid, q8_1 for attn_output. grid 24 heads.
 struct adec_args { const f32 *qr; const f16 *kc, *vc; const f32 *qf; u32 n; i8 *oq; f32 *od, *os; };
 HD_KERNEL HD_BLOCK(256) void k_adec(adec_args a) {
-  HD_SHARED f32 q[256], sc[Q38_MAXCTX + 8], red[8];
+  HD_SHARED f32 q[256], sc[Q38_SEL + 13], red[8];
   const u32 h = bid(), t = tid(), g = h / (Q38_AH / Q38_AKV);
   q[t] = a.qr[h * 256 + t];
   sync();
@@ -757,7 +757,7 @@ HD_KERNEL HD_BLOCK(256) void k_aprep_b(aprepb_args a) {
 // grid (24, T): dense causal attention of query tk over positions 0 .. pos0 + tk, gate, q8_1
 struct adecb_args { const f32 *qr; const f16 *kc, *vc; const f32 *qf; u32 pos0; i8 *oq; f32 *od, *os, *ou; };
 HD_KERNEL HD_BLOCK(256) void k_adec_b(adecb_args a) {
-  HD_SHARED f32 q[256], sc[Q38_MAXCTX + 8], red[8];
+  HD_SHARED f32 q[256], sc[Q38_SEL + 13], red[8];
   const u32 h = bid(), t = tid(), tk = bidy(), g = h / (Q38_AH / Q38_AKV), n = a.pos0 + tk + 1;
   q[t] = a.qr[(u64)tk * Q38_AH * 256 + h * 256 + t];
   sync();
@@ -1551,7 +1551,7 @@ HD_KERNEL HD_BLOCK(256) void k_aprep_m(aprepm_args a) {
 // grid (24, S): row r attends to its keys 0 .. pos[r]
 struct adecm_args { const f32 *qr; const u64 *kcp, *vcp; const f32 *qf; const u32 *pos; i8 *oq; f32 *od, *os; };
 HD_KERNEL HD_BLOCK(256) void k_adec_m(adecm_args a) {
-  HD_SHARED f32 q[256], sc[Q38_MAXCTX + 8], red[8];
+  HD_SHARED f32 q[256], sc[Q38_SEL + 13], red[8];
   const u32 h = bid(), t = tid(), r = bidy(), g = h / (Q38_AH / Q38_AKV), n = a.pos[r] + 1;
   const f16 *kc = (const f16 *)a.kcp[r], *vc = (const f16 *)a.vcp[r];
   q[t] = a.qr[(u64)r * Q38_AH * 256 + h * 256 + t];
@@ -1686,4 +1686,216 @@ HD_KERNEL HD_BLOCK(1024) void k_cand_m(const f32 *lg, const u32 *tok, const f32 
   }
   sync();
   if (t == 0) cnt[r] = n < cmax ? n : cmax;
+}
+
+// ======================================================================== QSA indexer (full-attention layers)
+// qk rows [T][640] = index q_proj (512 = 4 heads x 128) | k_proj (128), f32 from the BF16 weights.
+// prep, grid (5, T), 128 threads: blocks 0..3 = q head h -> rms norm x q_norm, rope at its position -> qo [T][512];
+// block 4 = the raw key -> f16 cache ck [pos][128] (no norm / rope: pooling comes first). cs = cos[32] | sin[32] per row.
+struct idxp_args { const f32 *qk, *qn, *cs; f16 *ck; f32 *qo; u32 pos0; const u64 *ckp; const u32 *posv; };
+HD_KERNEL HD_BLOCK(128) void k_idx_prep(idxp_args a) {
+  HD_SHARED f32 red[4], xs[128];
+  const u32 h = bid(), t = tid(), tk = bidy();
+  const u32 pos = a.posv ? a.posv[tk] : a.pos0 + tk;
+  const f32 x = a.qk[(u64)tk * 640 + h * 128 + t];
+  if (h == 4) { f16 *ck = a.ckp ? (f16 *)a.ckp[tk] : a.ck; ck[(u64)pos * 128 + t] = (f16)x; return; }
+  const f32 ss = wave_sum(x * x);
+  if (lane() == 0) red[t / 32] = ss;
+  sync();
+  const f32 tot = red[0] + red[1] + red[2] + red[3];
+  f32 o = (x * (1.0f / __builtin_sqrtf(tot / 128.0f + Q38_EPS))) * a.qn[t];
+  xs[t] = o;
+  sync();
+  if (t < Q38_AROT) {
+    const u32 i = t % 32;
+    const f32 x0 = xs[i], x1 = xs[i + 32], c = a.cs[tk * 64 + i], s = a.cs[tk * 64 + 32 + i];
+    o = t < 32 ? x0 * c - x1 * s : x0 * s + x1 * c;
+  }
+  a.qo[(u64)tk * 512 + h * 128 + t] = o;
+}
+// pooled key of block b: ((k0 + k1) + k2) + k3 from the f16 raw cache, * 1/4, rms norm x k_norm, rope at 4 b -> f16.
+// grid nb (blocks b0 .. b0 + nb - 1), 128 threads; cs [nb][64] holds the rope of position 4 b.
+struct idxpool_args { f16 *ck, *cp; const f32 *kn, *cs; u32 b0; const u64 *ckp, *cpp; const u32 *bv; };
+HD_KERNEL HD_BLOCK(128) void k_idx_pool(idxpool_args a) {
+  HD_SHARED f32 red[4], xs[128];
+  const u32 t = tid(), r = bid(), b = a.bv ? a.bv[r] : a.b0 + r;
+  const f16 *ck = a.ckp ? (const f16 *)a.ckp[r] : a.ck;
+  f16 *cp = a.cpp ? (f16 *)a.cpp[r] : a.cp;
+  if (b == 0xffffffffu) return;
+  f32 v = (f32)ck[(u64)(4 * b) * 128 + t];
+  v = v + (f32)ck[(u64)(4 * b + 1) * 128 + t];
+  v = v + (f32)ck[(u64)(4 * b + 2) * 128 + t];
+  v = v + (f32)ck[(u64)(4 * b + 3) * 128 + t];
+  v = v * 0.25f;
+  const f32 ss = wave_sum(v * v);
+  if (lane() == 0) red[t / 32] = ss;
+  sync();
+  const f32 tot = red[0] + red[1] + red[2] + red[3];
+  f32 o = (v * (1.0f / __builtin_sqrtf(tot / 128.0f + Q38_EPS))) * a.kn[t];
+  xs[t] = o;
+  sync();
+  if (t < Q38_AROT) {
+    const u32 i = t % 32;
+    const f32 x0 = xs[i], x1 = xs[i + 32], c = a.cs[r * 64 + i], s = a.cs[r * 64 + 32 + i];
+    o = t < 32 ? x0 * c - x1 * s : x0 * s + x1 * c;
+  }
+  cp[(u64)b * 128 + t] = (f16)o;
+}
+// scores of token rows against their visible blocks b < (pos + 1) / 4: sum_h relu(q_h . k_b) / sqrt(128).
+// grid (ceil(nbmax / 256), T); sc [T][ldsc]. Rows with pos <= 2050 (every block selected) are skipped.
+struct idxsc_args { const f32 *qo; const f16 *cp; f32 *sc; u32 pos0, ldsc; const u64 *cpp; const u32 *posv; };
+HD_KERNEL HD_BLOCK(256) void k_idx_score(idxsc_args a) {
+  HD_SHARED f32 qs[512];
+  const u32 tk = bidy(), t = tid(), b = bid() * 256 + t;
+  const u32 pos = a.posv ? a.posv[tk] : a.pos0 + tk, nvis = (pos + 1) / Q38_KP;
+  if (nvis <= Q38_TOPP || bid() * 256 >= nvis) return;
+  for (u32 i = t; i < 512; i += 256) qs[i] = a.qo[(u64)tk * 512 + i];
+  sync();
+  if (b >= nvis) return;
+  const f16 *cp = (a.cpp ? (const f16 *)a.cpp[tk] : a.cp) + (u64)b * 128;
+  f32 d[4] = { 0, 0, 0, 0 };
+  for (u32 i = 0; i < 128; i += 8) {
+    const u32x4 kv = *(const u32x4 *)(cp + i);
+    #pragma unroll
+    for (u32 c = 0; c < 4; c++) {
+      const f32 k0 = (f32)__builtin_bit_cast(f16, (u16)(kv[c] & 0xffffu)), k1 = (f32)__builtin_bit_cast(f16, (u16)(kv[c] >> 16));
+      #pragma unroll
+      for (u32 h = 0; h < 4; h++) { d[h] += qs[h * 128 + i + 2 * c] * k0; d[h] += qs[h * 128 + i + 2 * c + 1] * k1; }
+    }
+  }
+  f32 s = 0;
+  #pragma unroll
+  for (u32 h = 0; h < 4; h++) s += 0.08838834764831845f * __builtin_fmaxf(d[h], 0.0f);
+  a.sc[(u64)tk * a.ldsc + b] = s;
+}
+// top 512 visible blocks of each row (pos > 2050), as an ascending cell list (4 cells per block) + the incomplete tail:
+// sel [T][Q38_SEL + 1] (count first). The 512th largest score is found by a radix select on the f32 bits (scores >= 0),
+// ties at the threshold go to the lower block indices. Rows with pos <= 2050: count = 0 (dense attention).
+HD_KERNEL HD_BLOCK(1024) void k_idx_topk(const f32 *sc, u32 ldsc, u32 *sel, u32 pos0, const u32 *posv) {
+  HD_SHARED u32 hist[256], pref, need, cnt_hi, base[1024 / 32 + 1];
+  const u32 tk = bid(), t = tid(), pos = posv ? posv[tk] : pos0 + tk, nvis = (pos + 1) / Q38_KP;
+  u32 *out = sel + (u64)tk * (Q38_SEL + 1);
+  if (nvis <= Q38_TOPP) { if (t == 0) out[0] = 0; return; }
+  const f32 *s = sc + (u64)tk * ldsc;
+  if (t == 0) { pref = 0; need = Q38_TOPP; }
+  for (int sh = 24; sh >= 0; sh -= 8) {   // most significant byte first: find the bits of the need-th largest
+    for (u32 i = t; i < 256; i += 1024) hist[i] = 0;
+    sync();
+    const u32 mask = sh == 24 ? 0u : 0xffffffffu << (sh + 8);
+    for (u32 b = t; b < nvis; b += 1024) {
+      const u32 v = __builtin_bit_cast(u32, s[b]);
+      if ((v & mask) == pref) __hip_atomic_fetch_add(&hist[(v >> sh) & 255], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+    }
+    sync();
+    if (t == 0) {
+      u32 acc = 0, d = 255;
+      for (;; d--) { if (acc + hist[d] >= need || d == 0) break; acc += hist[d]; }
+      pref |= d << sh; need -= acc;
+    }
+    sync();
+  }
+  const u32 thr = pref, neq = need;   // take every score > thr and the first neq blocks with score == thr
+  // pass 1: count per thread chunk (contiguous ranges keep the output ascending)
+  const u32 per = (nvis + 1023) / 1024, b0 = t * per, b1 = b0 + per < nvis ? b0 + per : nvis;
+  u32 cg = 0, ce = 0;
+  for (u32 b = b0; b < b1; b++) { const u32 v = __builtin_bit_cast(u32, s[b]); cg += v > thr; ce += v == thr; }
+  // exclusive prefix sums of the equal counts (to cap them at neq) and of the taken counts, over threads in order
+  HD_SHARED u32 pe[1024], pt[1024];
+  pe[t] = ce;
+  sync();
+  if (t == 0) { u32 a2 = 0; for (u32 i = 0; i < 1024; i++) { const u32 v = pe[i]; pe[i] = a2; a2 += v; } }
+  sync();
+  const u32 eq_before = pe[t];
+  const u32 take_eq = eq_before >= neq ? 0 : (ce < neq - eq_before ? ce : neq - eq_before);
+  pt[t] = cg + take_eq;
+  sync();
+  if (t == 0) { u32 a2 = 0; for (u32 i = 0; i < 1024; i++) { const u32 v = pt[i]; pt[i] = a2; a2 += v; } }
+  sync();
+  u32 o = pt[t], eq_left = take_eq;
+  for (u32 b = b0; b < b1; b++) {
+    const u32 v = __builtin_bit_cast(u32, s[b]);
+    if (v > thr || (v == thr && eq_left)) {
+      if (v == thr) eq_left--;
+      for (u32 k = 0; k < Q38_KP; k++) out[1 + 4 * o + k] = 4 * b + k;
+      o++;
+    }
+  }
+  if (t == 0) {
+    const u32 nt = (pos + 1) % Q38_KP;
+    for (u32 k = 0; k < nt; k++) out[1 + 4 * Q38_TOPP + k] = pos - (nt - 1) + k;
+    out[0] = 4 * Q38_TOPP + nt;
+  }
+  (void)cnt_hi; (void)base;
+}
+// decode attention over a cell list (QSA): as k_adec, keys / values of cells sel[1 .. sel[0]] (ascending); an empty
+// list = dense over positions 0 .. pos (the row's position). Per-row caches (kcp / vcp) for batched sessions.
+struct adecs_args { const f32 *qr; const f16 *kc, *vc; const f32 *qf; const u32 *sel; i8 *oq; f32 *od, *os; const u64 *kcp, *vcp; u32 ldsel;
+                    const u32 *posv; u32 pos; };
+HD_KERNEL HD_BLOCK(256) void k_adec_sel(adecs_args a) {
+  HD_SHARED f32 q[256], sc[Q38_SEL + 13], red[8];
+  const u32 h = bid(), t = tid(), r = bidy(), g = h / (Q38_AH / Q38_AKV);
+  const u32 *sl = a.sel + (u64)r * a.ldsel;
+  const bool dense = sl[0] == 0;
+  const u32 n = dense ? (a.posv ? a.posv[r] : a.pos) + 1 : sl[0];
+  #define CELL(j) (dense ? (j) : sl[1 + (j)])
+  const f16 *kc = a.kcp ? (const f16 *)a.kcp[r] : a.kc, *vc = a.vcp ? (const f16 *)a.vcp[r] : a.vc;
+  q[t] = a.qr[(u64)r * Q38_AH * 256 + h * 256 + t];
+  sync();
+  f32 mx = -3.0e38f;
+  for (u32 j = t; j < n; j += 256) {
+    const f16 *k = kc + (u64)CELL(j) * 512 + g * 256;
+    f32 d = 0;
+    for (u32 i = 0; i < 256; i++) d += q[i] * (f32)k[i];
+    d *= 0.0625f;
+    sc[j] = d;
+    mx = __builtin_fmaxf(mx, d);
+  }
+  mx = block_max<8>(mx, red);
+  f32 sum = 0;
+  for (u32 j = t; j < n; j += 256) { const f32 e = exp_(sc[j] - mx); sc[j] = e; sum += e; }
+  sum = block_sum<8>(sum, red);
+  sync();
+  f32 o = 0;
+  for (u32 j = 0; j < n; j++) o += sc[j] * (f32)vc[(u64)CELL(j) * 512 + g * 256 + t];
+  #undef CELL
+  o = o / sum;
+  const f32 y = o * sigmoid(a.qf[(u64)r * Q38_AQF + h * 512 + 256 + t]);
+  q81_store(y, r * Q38_AH * 256 + h * 256 + t, a.oq, a.od, a.os);
+}
+// prefill attention of the rows with a cell list (pos > 2050): grid (24, T), q8_1 with block sums (prefill buffers)
+struct asel_args { const f32 *qr; const f16 *kc, *vc; const f32 *qf; const u32 *sel; i8 *oq; f32 *od, *os, *ou; };
+HD_KERNEL HD_BLOCK(256) void k_asel_b(asel_args a) {
+  HD_SHARED f32 q[256], sc[Q38_SEL + 13], red[8];
+  const u32 h = bid(), t = tid(), r = bidy(), g = h / (Q38_AH / Q38_AKV);
+  const u32 *sl = a.sel + (u64)r * (Q38_SEL + 1);
+  const u32 n = sl[0];
+  if (n == 0) return;   // dense row: done by k_attn_b
+  q[t] = a.qr[(u64)r * Q38_AH * 256 + h * 256 + t];
+  sync();
+  f32 mx = -3.0e38f;
+  for (u32 j = t; j < n; j += 256) {
+    const f16 *k = a.kc + (u64)sl[1 + j] * 512 + g * 256;
+    f32 d = 0;
+    for (u32 i = 0; i < 256; i += 8) {
+      const u32x4 kv = *(const u32x4 *)(k + i);
+      #pragma unroll
+      for (u32 c = 0; c < 4; c++) {
+        d += q[i + 2 * c] * (f32)__builtin_bit_cast(f16, (u16)(kv[c] & 0xffffu));
+        d += q[i + 2 * c + 1] * (f32)__builtin_bit_cast(f16, (u16)(kv[c] >> 16));
+      }
+    }
+    d *= 0.0625f;
+    sc[j] = d;
+    mx = __builtin_fmaxf(mx, d);
+  }
+  mx = block_max<8>(mx, red);
+  f32 sum = 0;
+  for (u32 j = t; j < n; j += 256) { const f32 e = exp_(sc[j] - mx); sc[j] = e; sum += e; }
+  sum = block_sum<8>(sum, red);
+  sync();
+  f32 o = 0;
+  for (u32 j = 0; j < n; j++) o += sc[j] * (f32)a.vc[(u64)sl[1 + j] * 512 + g * 256 + t];
+  o = o / sum;
+  const f32 y = o * sigmoid(a.qf[(u64)r * Q38_AQF + h * 512 + 256 + t]);
+  q81u_store(y, r * Q38_AH * 256 + h * 256 + t, a.oq, a.od, a.os, a.ou);
 }

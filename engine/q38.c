@@ -146,6 +146,7 @@ typedef struct {
   const float *hca_norm, *hcf_norm, *hca_inj, *hcf_inj; q8w hca_down, hca_up, hcf_down, hcf_up;
   q8w qkv, z, ssm_out; const float *alpha, *beta, *conv1d, *dt, *A, *ssm_norm;     // gated delta net
   q8w wq, wk, wv, wo; const float *qn, *kn;                                          // full attention
+  const float *iw, *iqn, *ikn;                                                       // QSA indexer: f32 [640][2560] = q | k
   const float *router, *sh_inp; q8w sh_gate, sh_up, sh_down;                         // MoE
   const uint8_t *eg, *eu, *ed; int eg_q5, ed_q8; q8w ed8;
 } layer;
@@ -229,7 +230,7 @@ static void load_model(int holding) {
   ple_tab = SH[pt->sh].map + SH[pt->sh].data_off + pt->off;
   weights(holding);
   if (holding) return;
-  if (hd_alloc(dev, (size_t)5 << 30, HD_MEM_CACHED, &arena)) DIE("state arena");
+  if (hd_alloc(dev, (size_t)6 << 30, HD_MEM_CACHED, &arena)) DIE("state arena");
   tok_embd = Q8(need(GG_Q8_0, D, Q38_V, 1, "token_embd.weight"));
   lm_head = Q8(need(GG_Q8_0, D, Q38_V, 1, "output.weight"));
   ohc_norm = (const float *)need(GG_F32, Q38_HCD, 1, 1, "output_hc_norm.weight")->dev;   // flat [hc][D]
@@ -259,6 +260,17 @@ static void load_model(int holding) {
       y->wo = Q8(need(GG_Q8_0, Q38_AH * Q38_AHD, D, 1, "blk.%u.attn_output.weight", l));
       y->qn = F32P(Q38_AHD, 1, "blk.%u.attn_q_norm.weight", l);
       y->kn = F32P(Q38_AHD, 1, "blk.%u.attn_k_norm.weight", l);
+      y->iqn = F32P(Q38_IDXD, 1, "blk.%u.indexer.q_norm.weight", l);
+      y->ikn = F32P(Q38_IDXD, 1, "blk.%u.indexer.k_norm.weight", l);
+      {   // BF16 projections -> one f32 matrix (exact), rows 0..511 = q heads, 512..639 = k
+        const tens *tq = need(GG_BF16, D, Q38_IDXH * Q38_IDXD, 1, "blk.%u.indexer.q_proj.weight", l);
+        const tens *tk = need(GG_BF16, D, Q38_IDXD, 1, "blk.%u.indexer.k_proj.weight", l);
+        float *w = dalloc((size_t)640 * D * 4);
+        const uint16_t *bq = (const uint16_t *)tq->dev, *bk = (const uint16_t *)tk->dev;
+        for (size_t i = 0; i < (size_t)512 * D; i++) { const uint32_t v = (uint32_t)bq[i] << 16; memcpy(&w[i], &v, 4); }
+        for (size_t i = 0; i < (size_t)128 * D; i++) { const uint32_t v = (uint32_t)bk[i] << 16; memcpy(&w[512 * D + i], &v, 4); }
+        y->iw = w;
+      }
     } else {
       y->qkv = Q8(need(GG_Q8_0, D, Q38_GQKV, 1, "blk.%u.attn_qkv.weight", l));
       y->z = Q8(need(GG_Q8_0, D, Q38_GZ, 1, "blk.%u.attn_gate.weight", l));
@@ -292,7 +304,8 @@ static hd_kernel k_q81, k_embed, k_hcnorm, k_hcmix, k_mvq8, k_mvq8_8, k_mvq8_4, 
                  k_q81u, k_embed_b, k_hcnorm_b, k_hcmix_b, k_mvf_b, k_gq8, k_gq8_16, k_gq51, k_gq51_16, k_gq4k, k_gq4k_16, k_gq5k, k_gq5k_16,
                  k_gconv_b, k_gl2_b, k_gscan, k_gnorm_b, k_aprep_b, k_adec_b, k_route_b, k_sort_count, k_sort_scan, k_sort_scatter,
                  k_moe_tiles, k_moe_act_b, k_moe_comb_b, k_ple_b1, k_ple_b2, k_ple_hist, k_touch, k_gemm_f32, k_gl2_t, k_g2q8, k_g2q51, k_g2q4k, k_g2q5k, k_attn_b, k_gscan2, k_attn_b_x1, k_attn_b_x3, k_hcnorm_inj, k_g2hcmix, k_g2hcmix_x,
-                 k_gconv_m, k_grec_m, k_aprep_m, k_adec_m, k_ple_m, k_argmax_m, k_gq_reduce, k_mvf_m, k_cand_m;
+                 k_gconv_m, k_grec_m, k_aprep_m, k_adec_m, k_ple_m, k_argmax_m, k_gq_reduce, k_mvf_m, k_cand_m,
+                 k_idx_prep, k_idx_pool, k_idx_score, k_idx_topk, k_adec_sel, k_asel_b;
 static int g1, old_att, old_scan;   // Q38_G1: first GEMM version (64 + 16-row expert tiles); Q38_OLDATT / Q38_OLDSCAN
 static int grp;
 static uint64_t *prof_ts; static const char *prof_nm[262144]; static int prof_n = -1;
@@ -381,6 +394,8 @@ static uint32_t *sel, *tokb, *outtok;
 static float *wsel;
 static float *gS[Q38_NL], *gC[Q38_NL];        // gated delta net: state [48][128][128], conv state [10240][3]
 static _Float16 *kc[Q38_NL], *vc[Q38_NL];     // full attention caches [ctx][2][256]
+static _Float16 *ik[Q38_NL], *ip[Q38_NL];     // QSA indexer caches: raw keys [ctx][128], pooled block keys [ctx / 4][128]
+static float *d_iqk, *d_iq, *d_isc, *d_pcs; static uint32_t *d_isel;
 
 static void alloc_state(void) {
   res = dalloc(Q38_HCD * 4); xn = dalloc(Q38_HCD * 4); lo = dalloc(Q38_HCR * 4); gate = dalloc(Q38_HCD * 4); mixed = dalloc(Q38_D * 4);
@@ -395,11 +410,15 @@ static void alloc_state(void) {
   logits = dalloc((size_t)Q38_V * 4);
   keyb = dalloc(Q38_HCD * 4); valb = dalloc(Q38_D * 4); ple_hist = dalloc((size_t)Q38_PLE_HIST * Q38_HCD * 4);
   for (uint32_t l = 0; l < Q38_NL; l++) {
-    if (q38_is_attn(l)) { kc[l] = dalloc((size_t)Q38_MAXCTX * 512 * 2); vc[l] = dalloc((size_t)Q38_MAXCTX * 512 * 2); }
+    if (q38_is_attn(l)) {
+      kc[l] = dalloc((size_t)Q38_MAXCTX * 512 * 2); vc[l] = dalloc((size_t)Q38_MAXCTX * 512 * 2);
+      ik[l] = dalloc((size_t)Q38_MAXCTX * Q38_IDXD * 2); ip[l] = dalloc((size_t)Q38_MAXCTX / Q38_KP * Q38_IDXD * 2);
+    }
     else { gS[l] = dalloc((size_t)Q38_GVH * 128 * 128 * 4); gC[l] = dalloc((size_t)Q38_GQKV * 3 * 4); }
   }
   if (hd_alloc(dev, 65536, HD_MEM_UNCACHED, &hostbuf)) DIE("host buffer");
-  tokb = hostbuf.ptr; outtok = tokb + 16; rope_cs = (float *)(tokb + 64); emb = (float *)(tokb + 256);
+  tokb = hostbuf.ptr; outtok = tokb + 16; rope_cs = (float *)(tokb + 64); emb = (float *)(tokb + 256); d_pcs = (float *)(tokb + 4096);
+  d_iqk = dalloc(640 * 4); d_iq = dalloc(512 * 4); d_isc = dalloc((size_t)Q38_MAXCTX / Q38_KP * 4); d_isel = dalloc((Q38_SEL + 1) * 4);
 }
 static void reset_state(void) {
   for (uint32_t l = 0; l < Q38_NL; l++)
@@ -461,12 +480,17 @@ static void dsum(const char *name, int il, const float *p, uint32_t n) {
 }
 
 
+static void rope_row(uint32_t pos, float *cs) {   // cos[32] | sin[32] of a position (neox pairs over the 64 rotary dims)
+  const float ts = powf(Q38_THETA, -2.0f / (float)Q38_AROT);
+  for (uint32_t i = 0; i < Q38_AROT / 2; i++) { const float th = (float)pos * powf(ts, (float)i); cs[i] = cosf(th); cs[32 + i] = sinf(th); }
+}
 // ============================================================ batched prefill (chunks of PT tokens of one sequence)
 #define PT 2048u
 typedef struct { int8_t *q; float *d, *s, *u; } q8u;   // q8_1 + integer block sums
 static q8u q8u_alloc(size_t n) { return (q8u){ dalloc(n), dalloc(n / 32 * 4), dalloc(n / 32 * 4), dalloc(n / 32 * 4) }; }
 static float *P_res, *P_xn, *P_lo, *P_gate, *P_mixed, *P_inj_a, *P_inj_f, *P_qkv, *P_z, *P_al, *P_be, *P_cv, *P_o, *P_qf, *P_k, *P_v, *P_qr;
 static float *P_lg, *P_sg, *P_shg, *P_shu, *P_w, *P_gu, *P_dn, *P_sh, *P_key, *P_val, *P_nx, *P_gv, *P_cs, *P_emb, *P_hsc, *P_part;
+static float *P_iqk, *P_iq, *P_isc, *P_pcs; static uint32_t *P_isel, *P_bv;
 static uint32_t *P_tok, *P_sel, *P_cc, *P_off, *P_lst, *P_tl, *P_ntl, *P_tl16, *P_ntl16;
 static q8u P_xq, P_loq, P_mq, P_yq, P_oq, P_aq, P_embq;
 static void prefill_alloc(void) {
@@ -487,8 +511,9 @@ static void prefill_alloc(void) {
   P_lst = dalloc(NA * 4); P_tl = dalloc((NA / 64 + Q38_NE) * 4); P_ntl = dalloc(64); P_tl16 = dalloc((NA / 16 + Q38_NE) * 4); P_ntl16 = dalloc(64);
   P_gu = dalloc(NA * 2 * Q38_FF * 4); P_dn = dalloc(NA * Q38_D * 4); P_sh = dalloc(T * Q38_D * 4);
   P_key = dalloc(T * Q38_HCD * 4); P_val = dalloc(T * Q38_D * 4); P_nx = dalloc(T * Q38_HCD * 4); P_gv = dalloc(T * Q38_HCD * 4);
-  if (hd_alloc(dev, T * 4 + T * 64 * 4 + T * Q38_D * 4 + 4096, HD_MEM_UNCACHED, &phostbuf)) DIE("prefill host buffer");
-  P_tok = phostbuf.ptr; P_cs = (float *)(P_tok + T); P_emb = P_cs + T * 64;
+  if (hd_alloc(dev, T * 4 + T * 64 * 4 + T * Q38_D * 4 + (T / 4 + 64 + 64) * 64 * 4 + 64 * 4 + 4096, HD_MEM_UNCACHED, &phostbuf)) DIE("prefill host buffer");
+  P_tok = phostbuf.ptr; P_cs = (float *)(P_tok + T); P_emb = P_cs + T * 64; P_pcs = P_emb + T * Q38_D; P_bv = (uint32_t *)(P_pcs + (T / 4 + 128) * 64);
+  P_iqk = dalloc(T * 640 * 4); P_iq = dalloc(T * 512 * 4); P_isc = dalloc(T * (Q38_MAXCTX / Q38_KP) * 4); P_isel = dalloc(T * (Q38_SEL + 1) * 4);
 }
 static void quant_u(const float *x, q8u o, uint32_t n) {
   struct { const float *x; int8_t *q; float *d, *s, *u; uint32_t n; } a = { x, o.q, o.d, o.s, o.u, n };
@@ -602,24 +627,54 @@ static void gdn_b(uint32_t il, uint32_t T) {
     D(&k_gnorm_b, Q38_GVH, T, 128, &a, sizeof a); }
   gq8(&y->ssm_out, P_yq, NULL, 0, P_res, P_inj_a, T, Q38_D, Q38_GZ, GE_RES);
 }
+// QSA indexer of a prefill chunk: raw keys / q heads, pooled keys of the blocks the chunk completes (P_pcs: their rope rows,
+// filled once per chunk), then scores + top 512 for the rows past position 2050
+static void idx_b(uint32_t il, uint32_t pos0, uint32_t T) {
+  const layer *y = &L[il];
+  { struct { const float *qk, *qn, *cs; _Float16 *ck; float *qo; uint32_t pos0; const uint64_t *ckp; const uint32_t *posv; } a =
+      { P_iqk, y->iqn, P_cs, ik[il], P_iq, pos0, NULL, NULL };
+    D(&k_idx_prep, 5, T, 128, &a, sizeof a); }
+  const uint32_t b0 = pos0 / Q38_KP, b1 = (pos0 + T) / Q38_KP;
+  if (b1 > b0) {
+    struct { _Float16 *ck, *cp; const float *kn, *cs; uint32_t b0; const uint64_t *ckp, *cpp; const uint32_t *bv; } a =
+      { ik[il], ip[il], y->ikn, P_pcs, b0, NULL, NULL, NULL };
+    D(&k_idx_pool, b1 - b0, 1, 128, &a, sizeof a);
+  }
+  if (pos0 + T - 1 > 2050) {
+    const uint32_t nb = (pos0 + T) / Q38_KP;
+    struct { const float *qo; const _Float16 *cp; float *sc; uint32_t pos0, ldsc; const uint64_t *cpp; const uint32_t *posv; } a =
+      { P_iq, ip[il], P_isc, pos0, Q38_MAXCTX / Q38_KP, NULL, NULL };
+    D(&k_idx_score, (nb + 255) / 256, T, 256, &a, sizeof a);
+    struct { const float *sc; uint32_t ldsc; uint32_t *sel; uint32_t pos0; const uint32_t *posv; } b = { P_isc, Q38_MAXCTX / Q38_KP, P_isel, pos0, NULL };
+    D(&k_idx_topk, T, 1, 1024, &b, sizeof b);
+  }
+}
 static void attn_b(uint32_t il, uint32_t pos0, uint32_t T) {
   const layer *y = &L[il];
   GB();
   gq8(&y->wq, P_mq, P_qf, Q38_AQF, NULL, NULL, T, Q38_AQF, Q38_D, GE_STORE);
   gq8(&y->wk, P_mq, P_k, 512, NULL, NULL, T, 512, Q38_D, GE_STORE);
   gq8(&y->wv, P_mq, P_v, 512, NULL, NULL, T, 512, Q38_D, GE_STORE);
+  mvf_b(y->iw, P_mixed, Q38_D, P_iqk, 640, Q38_D, EP_STORE, T);
   GE();
   { struct { const float *qf, *k, *v, *qn, *kn, *cs; float *qr; _Float16 *kc, *vc; uint32_t pos0; } a =
       { P_qf, P_k, P_v, y->qn, y->kn, P_cs, P_qr, kc[il], vc[il], pos0 };
     D(&k_aprep_b, Q38_AH + Q38_AKV, T, 256, &a, sizeof a); }
-  if (old_att) {
+  idx_b(il, pos0, T);
+  const uint32_t td = pos0 > 2050 ? 0 : (2051 - pos0 < T ? 2051 - pos0 : T);   // rows attending densely (pos <= 2050)
+  if (td && old_att) {
     struct { const float *qr; const _Float16 *kc, *vc; const float *qf; uint32_t pos0; int8_t *oq; float *od, *os, *ou; } a =
       { P_qr, kc[il], vc[il], P_qf, pos0, P_oq.q, P_oq.d, P_oq.s, P_oq.u };
-    D(&k_adec_b, Q38_AH, T, 256, &a, sizeof a);
-  } else {
+    D(&k_adec_b, Q38_AH, td, 256, &a, sizeof a);
+  } else if (td) {
     struct { const float *qr; const _Float16 *kc, *vc; const float *qf; uint32_t pos0, t; int8_t *oq; float *od, *os, *ou; } a =
-      { P_qr, kc[il], vc[il], P_qf, pos0, T, P_oq.q, P_oq.d, P_oq.s, P_oq.u };
-    D(&k_attn_b, (T + 7) / 8, Q38_AH / 4, 256, &a, sizeof a);
+      { P_qr, kc[il], vc[il], P_qf, pos0, td, P_oq.q, P_oq.d, P_oq.s, P_oq.u };
+    D(&k_attn_b, (td + 7) / 8, Q38_AH / 4, 256, &a, sizeof a);
+  }
+  if (td < T) {   // the other rows: their selected cells
+    struct { const float *qr; const _Float16 *kc, *vc; const float *qf; const uint32_t *sel; int8_t *oq; float *od, *os, *ou; } a =
+      { P_qr, kc[il], vc[il], P_qf, P_isel, P_oq.q, P_oq.d, P_oq.s, P_oq.u };
+    D(&k_asel_b, Q38_AH, T, 256, &a, sizeof a);
   }
   gq8(&y->wo, P_oq, NULL, 0, P_res, P_inj_a, T, Q38_D, Q38_AH * Q38_AHD, GE_RES);
 }
@@ -672,6 +727,7 @@ static void prefill_chunk(const uint32_t *toks, uint32_t pos0, uint32_t T) {
       const float th = (float)(pos0 + t) * powf(ts, (float)i);
       P_cs[t * 64 + i] = cosf(th); P_cs[t * 64 + 32 + i] = sinf(th);
     }
+  for (uint32_t b = pos0 / Q38_KP; b < (pos0 + T) / Q38_KP; b++) rope_row(Q38_KP * b, P_pcs + (size_t)(b - pos0 / Q38_KP) * 64);
   { struct { const int8_t *qs; const uint16_t *d; const uint32_t *t; float *r; } a = { tok_embd.qs, tok_embd.d, P_tok, P_res }; D(&k_embed_b, T, 1, 256, &a, sizeof a); }
   for (uint32_t il = 0; il < Q38_NL; il++) {
     const layer *y = &L[il];
@@ -694,9 +750,10 @@ static void prefill(const uint32_t *toks, uint32_t pos0, uint32_t n) {
 // batched kernels: GEMMs / MoE shared, per-row state through pointer tables.
 typedef struct { float *S[Q38_NL], *C[Q38_NL], *hist; _Float16 *kc[Q38_NL], *vc[Q38_NL]; uint32_t *toks; uint32_t pos, pend; } q38s;
 static q38s *SS; static uint32_t NSESS;
+static uint32_t sctx = 2048;   // session context (KV rows); batched sessions attend densely, so at most 2051 for now
 static uint64_t *M_S, *M_C, *M_K, *M_V, *M_H; static uint32_t *M_pos, *M_tok; static float *M_lg;
 static size_t sess_bytes(void) {
-  return (size_t)36 * (Q38_GVH * 128 * 128 * 4 + Q38_GQKV * 3 * 4) + (size_t)12 * 2 * Q38_MAXCTX * 512 * 2 + (size_t)Q38_PLE_HIST * Q38_HCD * 4 + 65536;
+  return (size_t)36 * (Q38_GVH * 128 * 128 * 4 + Q38_GQKV * 3 * 4) + (size_t)12 * 2 * sctx * 512 * 2 + (size_t)Q38_PLE_HIST * Q38_HCD * 4 + 65536;
 }
 static void sess_alloc(uint32_t n) {
   SS = calloc(n, sizeof *SS); NSESS = n;
@@ -704,11 +761,11 @@ static void sess_alloc(uint32_t n) {
     hd_buf b; if (hd_alloc(dev, sess_bytes(), HD_MEM_CACHED, &b)) DIE("session %u state (%zu MiB)", i, sess_bytes() >> 20);
     uint8_t *p = b.ptr;
     for (uint32_t l = 0; l < Q38_NL; l++) {
-      if (q38_is_attn(l)) { SS[i].kc[l] = (_Float16 *)p; p += (size_t)Q38_MAXCTX * 512 * 2; SS[i].vc[l] = (_Float16 *)p; p += (size_t)Q38_MAXCTX * 512 * 2; }
+      if (q38_is_attn(l)) { SS[i].kc[l] = (_Float16 *)p; p += (size_t)sctx * 512 * 2; SS[i].vc[l] = (_Float16 *)p; p += (size_t)sctx * 512 * 2; }
       else { SS[i].S[l] = (float *)p; p += (size_t)Q38_GVH * 128 * 128 * 4; SS[i].C[l] = (float *)p; p += (size_t)Q38_GQKV * 3 * 4; }
     }
     SS[i].hist = (float *)p;
-    SS[i].toks = malloc((size_t)Q38_MAXCTX * 4);
+    SS[i].toks = malloc((size_t)sctx * 4);
   }
   hd_buf tb; const size_t tsz = (size_t)Q38_NL * n * 8;
   if (hd_alloc(dev, 4 * tsz + (size_t)n * 8 + (size_t)n * 8 + 4096, HD_MEM_UNCACHED, &tb)) DIE("session tables");
@@ -838,13 +895,34 @@ static void block_attn(uint32_t il, uint32_t pos) {
   mvq(&y->wq, NULL, mq, qf, NULL, NULL, Q38_AQF, Q38_D, 0, EP_STORE, 1);
   mvq(&y->wk, NULL, mq, kk, NULL, NULL, 512, Q38_D, 0, EP_STORE, 1);
   mvq(&y->wv, NULL, mq, vv, NULL, NULL, 512, Q38_D, 0, EP_STORE, 1);
+  mvf(y->iw, mixed, d_iqk, 640, Q38_D, EP_STORE);
   GE();
   { struct { const float *qf, *k, *v, *qn, *kn, *cs; float *qr; _Float16 *kc, *vc; uint32_t pos; } a =
       { qf, kk, vv, y->qn, y->kn, rope_cs, qr, kc[il], vc[il], pos };
     D(&k_aprep, Q38_AH + Q38_AKV, 1, 256, &a, sizeof a); }
-  { struct { const float *qr; const _Float16 *kc, *vc; const float *qf; uint32_t n; int8_t *oq; float *od, *os; } a =
+  { struct { const float *qk, *qn, *cs; _Float16 *ck; float *qo; uint32_t pos0; const uint64_t *ckp; const uint32_t *posv; } a =
+      { d_iqk, y->iqn, rope_cs, ik[il], d_iq, pos, NULL, NULL };
+    D(&k_idx_prep, 5, 1, 128, &a, sizeof a); }
+  if (pos % Q38_KP == Q38_KP - 1) {   // this token completes block pos / 4 (d_pcs: rope of its first cell, set by forward)
+    struct { _Float16 *ck, *cp; const float *kn, *cs; uint32_t b0; const uint64_t *ckp, *cpp; const uint32_t *bv; } a =
+      { ik[il], ip[il], y->ikn, d_pcs, pos / Q38_KP, NULL, NULL, NULL };
+    D(&k_idx_pool, 1, 1, 128, &a, sizeof a);
+  }
+  if (pos > 2050) {   // QSA: top 512 blocks + tail
+    const uint32_t nvis = (pos + 1) / Q38_KP;
+    { struct { const float *qo; const _Float16 *cp; float *sc; uint32_t pos0, ldsc; const uint64_t *cpp; const uint32_t *posv; } a =
+        { d_iq, ip[il], d_isc, pos, Q38_MAXCTX / Q38_KP, NULL, NULL };
+      D(&k_idx_score, (nvis + 255) / 256, 1, 256, &a, sizeof a); }
+    { struct { const float *sc; uint32_t ldsc; uint32_t *sel; uint32_t pos0; const uint32_t *posv; } b = { d_isc, Q38_MAXCTX / Q38_KP, d_isel, pos, NULL };
+      D(&k_idx_topk, 1, 1, 1024, &b, sizeof b); }
+    { struct { const float *qr; const _Float16 *kc, *vc; const float *qf; const uint32_t *sel; int8_t *oq; float *od, *os; const uint64_t *kcp, *vcp;
+               uint32_t ldsel; const uint32_t *posv; uint32_t pos; } a = { qr, kc[il], vc[il], qf, d_isel, oq.q, oq.d, oq.s, NULL, NULL, Q38_SEL + 1, NULL, pos };
+      D(&k_adec_sel, Q38_AH, 1, 256, &a, sizeof a); }
+  } else {
+    struct { const float *qr; const _Float16 *kc, *vc; const float *qf; uint32_t n; int8_t *oq; float *od, *os; } a =
       { qr, kc[il], vc[il], qf, pos + 1, oq.q, oq.d, oq.s };
-    D(&k_adec, Q38_AH, 1, 256, &a, sizeof a); }
+    D(&k_adec, Q38_AH, 1, 256, &a, sizeof a);
+  }
   mvq(&y->wo, NULL, oq, NULL, res, inj_a, Q38_D, Q38_AH * Q38_AHD, 0, EP_RES, 1);
 }
 static void block_moe(uint32_t il) {
@@ -896,6 +974,7 @@ static void rope_table(uint32_t pos) {
 static void forward(const uint32_t *toks, uint32_t pos) {
   tokb[0] = toks[pos];
   rope_table(pos);
+  if (pos % Q38_KP == Q38_KP - 1) rope_row(pos - (Q38_KP - 1), d_pcs);
   { struct { const int8_t *qs; const uint16_t *d; const uint32_t *t; float *r; } a = { tok_embd.qs, tok_embd.d, tokb, res }; D(&k_embed, 1, 1, 256, &a, sizeof a); }
   for (uint32_t il = 0; il < Q38_NL; il++) {
     const layer *y = &L[il];
@@ -954,7 +1033,9 @@ int main(int argc, char **argv) {
     { &k_moe_act_b, "k_moe_act_b" }, { &k_moe_comb_b, "k_moe_comb_b" }, { &k_ple_b1, "k_ple_b1" }, { &k_ple_b2, "k_ple_b2" }, { &k_ple_hist, "k_ple_hist" }, { &k_touch, "k_touch" }, { &k_gemm_f32, "k_gemm_f32" }, { &k_gl2_t, "k_gl2_t" },
     { &k_g2q8, "k_g2q8" }, { &k_g2q51, "k_g2q51" }, { &k_g2q4k, "k_g2q4k" }, { &k_g2q5k, "k_g2q5k" }, { &k_attn_b, "k_attn_b" }, { &k_gscan2, "k_gscan2" }, { &k_attn_b_x1, "k_attn_b_x1" }, { &k_attn_b_x3, "k_attn_b_x3" }, { &k_hcnorm_inj, "k_hcnorm_inj" }, { &k_g2hcmix, "k_g2hcmix" }, { &k_g2hcmix_x, "k_g2hcmix_x" },
     { &k_gconv_m, "k_gconv_m" }, { &k_grec_m, "k_grec_m" }, { &k_aprep_m, "k_aprep_m" }, { &k_adec_m, "k_adec_m" }, { &k_ple_m, "k_ple_m" },
-    { &k_argmax_m, "k_argmax_m" }, { &k_gq_reduce, "k_gq_reduce" }, { &k_mvf_m, "k_mvf_m" }, { &k_cand_m, "k_cand_m" } };
+    { &k_argmax_m, "k_argmax_m" }, { &k_gq_reduce, "k_gq_reduce" }, { &k_mvf_m, "k_mvf_m" }, { &k_cand_m, "k_cand_m" },
+    { &k_idx_prep, "k_idx_prep" }, { &k_idx_pool, "k_idx_pool" }, { &k_idx_score, "k_idx_score" }, { &k_idx_topk, "k_idx_topk" },
+    { &k_adec_sel, "k_adec_sel" }, { &k_asel_b, "k_asel_b" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
   { const hd_buf b[5] = { wbuf, arena, hostbuf, phostbuf, *hd_code_mem(code) }; hd_probe(q, &k_touch, b, 5); }
 
@@ -1046,11 +1127,15 @@ int main(int argc, char **argv) {
     if (getenv("Q38_MS_PRINT")) for (uint32_t i = 0; i < S; i++) { printf("s%u:", i); for (uint32_t k = 0; k < ng && k < 512; k++) printf(" %u", outs[i][k]); printf("\n"); }
     return 0;
   }
-  if (getenv("Q38_TG")) {   // decode profile of one token after a short context
-    static uint32_t tk[64]; for (uint32_t i = 0; i < 16; i++) tk[i] = 1000 + i * 37;
+  if (getenv("Q38_TG")) {   // decode profile of one token after a context of Q38_TG tokens (prefilled)
+    const uint32_t n = (uint32_t)atoi(getenv("Q38_TG")) < 9 ? 9 : (uint32_t)atoi(getenv("Q38_TG"));
+    static uint32_t tk[Q38_MAXCTX]; for (uint32_t i = 0; i < n + 8; i++) tk[i] = 1000 + (i * 7919) % 150000;
     reset_state();
-    for (uint32_t i = 0; i < 8; i++) { forward(tk, i); hd_finish(q); }
-    prof_start(); forward(tk, 8); hd_finish(q); prof_report();
+    prefill(tk, 0, n);
+    for (uint32_t i = n; i < n + 4; i++) { forward(tk, i); hd_finish(q); }
+    const double t0 = now(); for (uint32_t i = n + 4; i < n + 7; i++) { forward(tk, i); hd_finish(q); }
+    fprintf(stderr, "decode at %u: %.2f ms / token\n", n + 4, (now() - t0) * 1e3 / 3);
+    prof_start(); forward(tk, n + 7); hd_finish(q); prof_report();
     return 0;
   }
   if (getenv("Q38_JOBS")) {   // lines "name n_gen tok0 tok1 ...": greedy generation per line, one process
