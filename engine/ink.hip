@@ -1458,9 +1458,13 @@ HD_KERNEL HD_BLOCK(256) void k_tab_d(tabd_args a) {
   const i32 pq = (i32)(a.pos0 + q), wbase = (i32)(a.pos0 + q0) - 1055;
   f32 *dg = a.D + ((u64)bid() * INK_NH + h) * (FA_DW * 16);
   for (u32 x = t; x < FA_DW * 16; x += 256) {
-    const i32 e = pq - (wbase + (i32)(x / 16));
-    if (e < 0) continue;
+    const i32 kpos = wbase + (i32)(x / 16), e = pq - kpos;
+    if (e < 0 || kpos < 0) continue;   // a key after the query, or before position 0 (never read: half of the slots of the first 1055 positions)
     f32 v = nf(0.0f);
+#ifdef TAB_X   // timing only (./fax.sh with FAXD=-DTAB_X=n): 1 = the stores without the chains, 2 = the chains without the stores
+    if (TAB_X == 1) { dg[x] = nf((f32)e - sk); continue; }
+    if (TAB_X == 2) { const u32 ee = e < (i32)INK_EXT ? (u32)e : 0u; v = nf(a.relbias[ee * INK_NREL] * r[0]); for (u32 i = 1; i < INK_NREL; i++) v = nf(__builtin_fmaf(a.relbias[ee * INK_NREL + i], r[i], v)); if (x == t) dg[x] = v; continue; }
+#endif
     if (e < (i32)INK_EXT) {
       const f32 *b = a.relbias + (u32)e * INK_NREL;
       v = nf(b[0] * r[0]);
