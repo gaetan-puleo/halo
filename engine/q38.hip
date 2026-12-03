@@ -2046,3 +2046,110 @@ HD_KERNEL HD_BLOCK(128) void k_asel2_b(asel_args a) {
   *(u32x4 *)(a.oq + base + 16) = (u32x4){ pk[4], pk[5], pk[6], pk[7] };
   a.od[base / 32] = (f32)(f16)dd; a.os[base / 32] = (f32)(f16)sm; a.ou[base / 32] = us;
 }
+
+// ======================================================================== batched prefill of several sequences (varlen)
+// Rows = the concatenated prompt pieces of several sessions (each piece contiguous, in position order). Per row:
+// r0v = first row of its piece, state pointers from the row tables. Same arithmetic per sequence as the single-sequence
+// kernels (k_gconv_b, k_gscan2, k_ple_b2, k_ple_hist).
+// conv + silu, grid (40, ceil(T / 32)): the window restarts at each piece, inputs before it come from the piece's state
+HD_KERNEL HD_BLOCK(256) void k_gconv_v(const f32 *x, const f32 *w, const u64 *stp, const u32 *r0v, f32 *cv, u32 T) {
+  const u32 c = bid() * 256 + tid();
+  const u32 t0 = bidy() * 32, t1 = t0 + 32 < T ? t0 + 32 : T;
+  const f32 w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
+  f32 x0 = 0, x1 = 0, x2 = 0; u32 cur = 0xffffffffu;
+  for (u32 t = t0; t < t1; t++) {
+    const u32 r0 = r0v[t];
+    if (r0 != cur) {   // first row of the tile or of a new piece: window = the 3 previous inputs of this sequence
+      cur = r0;
+      const f32 *st = (const f32 *)stp[t];
+      auto X = [&](i32 u) -> f32 { return u >= (i32)r0 ? x[(u64)u * Q38_GQKV + c] : st[c * 3 + (u32)(u - (i32)r0 + 3)]; };
+      x0 = X((i32)t - 3); x1 = X((i32)t - 2); x2 = X((i32)t - 1);
+    }
+    const f32 x3 = x[(u64)t * Q38_GQKV + c];
+    f32 o = 0.0f;
+    o += x0 * w0; o += x1 * w1; o += x2 * w2; o += x3 * w3;
+    cv[(u64)t * Q38_GQKV + c] = silu(o);
+    x0 = x1; x1 = x2; x2 = x3;
+  }
+}
+// conv states after the pieces: the last 3 inputs of each sequence (old state for pieces shorter than 3). grid (40, nseq)
+HD_KERNEL HD_BLOCK(256) void k_gconv_vstate(const f32 *x, const u64 *stp, const u32 *sr0, const u32 *sn) {
+  const u32 c = bid() * 256 + tid(), k = bidy(), r0 = sr0[k], n = sn[k];
+  f32 *st = (f32 *)stp[r0];
+  auto X = [&](i32 u) -> f32 { return u >= (i32)r0 ? x[(u64)u * Q38_GQKV + c] : st[c * 3 + (u32)(u - (i32)r0 + 3)]; };
+  const i32 e = (i32)(r0 + n);
+  const f32 n0 = X(e - 3), n1 = X(e - 2), n2 = X(e - 1);
+  st[c * 3] = n0; st[c * 3 + 1] = n1; st[c * 3 + 2] = n2;
+}
+// delta rule per piece: grid (48 heads, nseq), as k_gscan2 over rows [sr0[k], sr0[k] + sn[k]) with that sequence's state
+struct gscanv_args { const f32 *cv, *alpha, *beta, *dt, *A; const u64 *Sp; f32 *o; const u32 *sr0, *sn; };
+HD_KERNEL HD_BLOCK(256) void k_gscan_v(gscanv_args a) {
+  HD_SHARED f32 qs[16][136], ks[16][136], vs[16][128], gl[16], bl[16];
+  const u32 h = bid(), t = tid(), kh = h % Q38_GKH, col = t / 2, half = t % 2, sq = bidy();
+  const u32 R0 = a.sr0[sq], T = a.sn[sq];
+  f32 *sp = (f32 *)a.Sp[R0] + ((u64)h * 128 + col) * 128 + half * 64;
+  f32 s[64];
+  for (u32 i = 0; i < 64; i += 4) { const f32x4 v = *(const f32x4 *)(sp + i); s[i] = v.x; s[i + 1] = v.y; s[i + 2] = v.z; s[i + 3] = v.w; }
+  const f32 dt = a.dt[h], A = a.A[h];
+  const u32 lt = t / 16, lq = (t % 16) * 16, lv = (t % 16) * 8;
+  f32x4 rq[4], rv[2]; f32 ra = 0, rb = 0;
+  auto fetch = [&](u32 c0) {
+    const u32 tk = c0 + lt;
+    if (tk < T) {
+      const f32 *c = a.cv + (u64)(R0 + tk) * Q38_GQKV;
+      const f32 *src = lq < 128 ? c + kh * 128 + lq : c + Q38_GKH * 128 + kh * 128 + (lq - 128);
+      #pragma unroll
+      for (u32 i = 0; i < 4; i++) rq[i] = *(const f32x4 *)(src + 4 * i);
+      const f32 *vsrc = c + 2 * Q38_GKH * 128 + h * 128 + lv;
+      rv[0] = *(const f32x4 *)vsrc; rv[1] = *(const f32x4 *)(vsrc + 4);
+    }
+    if (t < 16 && c0 + t < T) { ra = a.alpha[(u64)(R0 + c0 + t) * Q38_GVH + h]; rb = a.beta[(u64)(R0 + c0 + t) * Q38_GVH + h]; }
+  };
+  fetch(0);
+  for (u32 c0 = 0; c0 < T; c0 += 16) {
+    sync();
+    f32 *qd = lq < 128 ? &qs[lt][lq + (lq >= 64 ? 4 : 0)] : &ks[lt][lq - 128 + (lq >= 192 ? 4 : 0)];
+    #pragma unroll
+    for (u32 i = 0; i < 4; i++) *(f32x4 *)(qd + 4 * i) = rq[i];
+    *(f32x4 *)&vs[lt][lv] = rv[0]; *(f32x4 *)&vs[lt][lv + 4] = rv[1];
+    if (t < 16) { bl[t] = sigmoid(rb); gl[t] = exp_(softplus(ra + dt) * A); }
+    sync();
+    if (c0 + 16 < T) fetch(c0 + 16);
+    const u32 n = T - c0 < 16 ? T - c0 : 16;
+    for (u32 j = 0; j < n; j++) {
+      const f32 beta = bl[j], ge = gl[j];
+      f32 kv = 0;
+      for (u32 i = 0; i < 64; i++) kv += s[i] * ks[j][half * 68 + i];
+      kv += shfl_xor(kv, 1);
+      const f32 delta = (vs[j][col] - ge * kv) * beta;
+      f32 at = 0;
+      for (u32 i = 0; i < 64; i++) { s[i] = ge * s[i] + ks[j][half * 68 + i] * delta; at += s[i] * qs[j][half * 68 + i]; }
+      at += shfl_xor(at, 1);
+      if (half == 0) a.o[((u64)(R0 + c0 + j) * Q38_GVH + h) * 128 + col] = at * 0.08838834764831845f;
+    }
+  }
+  for (u32 i = 0; i < 64; i += 4) *(f32x4 *)(sp + i) = (f32x4){ s[i], s[i + 1], s[i + 2], s[i + 3] };
+}
+// n-gram conv per row: positions p - 9, p - 6, p - 3 from the piece's rows or the session's history ring. grid (40, T)
+struct pleb2v_args { const f32 *nx, *gv, *cw; const u64 *hp; f32 *res; const u32 *posv, *r0v; };
+HD_KERNEL HD_BLOCK(256) void k_ple_b2_v(pleb2v_args a) {
+  const u32 c = bid() * 256 + tid(), tk = bidy(), p = a.posv[tk], r0 = a.r0v[tk], p0 = a.posv[r0];
+  const f32 *hist = (const f32 *)a.hp[tk];
+  auto X = [&](u32 back) -> f32 {
+    if (p < back) return 0.0f;
+    const u32 q = p - back;
+    return q >= p0 ? a.nx[(u64)(r0 + (q - p0)) * Q38_HCD + c] : hist[(q % 9) * Q38_HCD + c];
+  };
+  f32 co = X(9) * a.cw[c * 4 + 0];
+  co = co + X(6) * a.cw[c * 4 + 1];
+  co = co + X(3) * a.cw[c * 4 + 2];
+  co = co + a.nx[(u64)tk * Q38_HCD + c] * a.cw[c * 4 + 3];
+  f32 *r = a.res + (u64)tk * Q38_HCD;
+  r[c] = r[c] + (a.gv[(u64)tk * Q38_HCD + c] + silu(co));
+}
+// history rings after the pieces: the last min(9, n) conv inputs of each sequence. grid (40, nseq)
+HD_KERNEL HD_BLOCK(256) void k_ple_hist_v(const f32 *nx, const u64 *hp, const u32 *posv, const u32 *sr0, const u32 *sn) {
+  const u32 c = bid() * 256 + tid(), k = bidy(), r0 = sr0[k], n = sn[k];
+  f32 *h = (f32 *)hp[r0];
+  for (u32 tk = n > 9 ? n - 9 : 0; tk < n; tk++) h[(posv[r0 + tk] % 9) * Q38_HCD + c] = nx[(u64)(r0 + tk) * Q38_HCD + c];
+}

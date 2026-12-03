@@ -158,7 +158,6 @@ static req *S_act[64];               // session -> request (decoding)
 static req *S_pre[64];               // session -> request (prefill in progress)
 static uint32_t S_nsess;
 static double S_used[64];
-#define PCHUNK 256u
 static uint64_t S_served, S_gen_tokens;
 
 // GPU candidates for sampling: rows with temp > 0 get every token within temp * ln(1 / min_p) of the max
@@ -238,7 +237,7 @@ static void *engine_thread(void *arg) {
     uint32_t nact = 0, npre = 0;
     for (uint32_t i = 0; i < S_nsess; i++) { if (S_act[i]) nact++; if (S_pre[i]) npre++; }
     while (!S_queue && nact == 0 && npre == 0) pthread_cond_wait(&S_ecv, &S_mu);
-    if (S_queue && nact + npre < S_nsess) {   // admission: a free session whose history the prompt extends, else LRU
+    while (S_queue && nact + npre < S_nsess) {   // admission (all that fit): a free session whose history the prompt extends, else LRU
       req *nr = S_queue; S_queue = nr->next; if (!S_queue) S_qtail = NULL;
       int best = -1; uint32_t bm = 0; double bu = 1e300;
       for (uint32_t i = 0; i < S_nsess; i++) {
@@ -255,24 +254,35 @@ static void *engine_thread(void *arg) {
       npre++;
     }
     pthread_mutex_unlock(&S_mu);
-    if (npre) {   // one prefill chunk of one request (round robin), then a decode step for the others
-      uint32_t i = 0;
-      for (uint32_t k = 0; k < S_nsess; k++) { i = (rr + k) % S_nsess; if (S_pre[i]) break; }
-      rr = i + 1;
-      req *r = S_pre[i];
-      q38s *e = &SS[i];
-      sess_use(i);
-      const uint32_t ch = nact ? PCHUNK : 2048;   // short chunks while others decode
-      const uint32_t todo = r->ntok - 1 - r->fed, n = todo < ch ? todo : ch;
-      if (n) {
-        memcpy(e->toks + r->fed, r->toks + r->fed, (size_t)n * 4);
-        prefill(e->toks, r->fed, n); e->pos = r->fed + n; r->fed += n;
+    if (npre) {   // prefill before the next decode step: the pending prompts (round robin) packed into one chunk of <= 2048 rows
+      static uint32_t pid[64], pn[64];
+      uint32_t np = 0, rows = 0;
+      const uint32_t cap = nact ? 512 : 2048;   // rows per iteration while sessions are decoding / idle
+      const uint32_t rstart = rr;   // round-robin start, fixed for this pass (each session at most once)
+      for (uint32_t k = 0; k < S_nsess && rows < cap; k++) {
+        const uint32_t i = (rstart + k) % S_nsess;
+        req *r = S_pre[i];
+        if (!r) continue;
+        const uint32_t todo = r->ntok - 1 - r->fed, n = todo < cap - rows ? todo : cap - rows;
+        memcpy(SS[i].toks + r->fed, r->toks + r->fed, (size_t)n * 4);
+        SS[i].pos = r->fed;
+        pid[np] = i; pn[np] = n; np++; rows += n;
+        rr = i + 1;
       }
-      if (r->fed == r->ntok - 1) {   // prompt done: the last token is the pending input of the first decode step
-        hd_finish(q);
-        e->pos = r->ntok - 1; e->pend = r->toks[r->ntok - 1];
-        r->t_prefill = now();
-        pthread_mutex_lock(&S_mu); S_pre[i] = NULL; S_act[i] = r; pthread_mutex_unlock(&S_mu);
+      if (np == 1 && pn[0]) { sess_use(pid[0]); prefill(SS[pid[0]].toks, SS[pid[0]].pos, pn[0]); SS[pid[0]].pos += pn[0]; }   // one sequence: its own kernels
+      else if (rows) {   // several: one varlen chunk (pieces with no new token are skipped)
+        uint32_t qid[64], qn[64], m = 0;
+        for (uint32_t k = 0; k < np; k++) if (pn[k]) { qid[m] = pid[k]; qn[m] = pn[k]; m++; }
+        prefill_multi(qid, qn, m);
+      }
+      for (uint32_t k = 0; k < np; k++) {
+        const uint32_t i = pid[k]; req *r = S_pre[i]; q38s *e = &SS[i];
+        r->fed += pn[k];
+        if (r->fed == r->ntok - 1) {   // prompt done: the last token is the pending input of the first decode step
+          e->pos = r->ntok - 1; e->pend = r->toks[r->ntok - 1];
+          r->t_prefill = now();
+          pthread_mutex_lock(&S_mu); S_pre[i] = NULL; S_act[i] = r; pthread_mutex_unlock(&S_mu);
+        }
       }
     }
     uint32_t S = 0;
