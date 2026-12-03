@@ -247,7 +247,17 @@ static void *engine_thread(void *arg) {
     uint32_t S = 0;
     for (uint32_t i = 0; i < S_nsess; i++) if (S_act[i]) sid[S++] = i;
     if (!S) continue;
-    step_sample(sid, S);
+    static int invariant = -1; if (invariant < 0) invariant = getenv("INK_SERVE_INVARIANT") != NULL;
+    if (S == 1 && !invariant) {   // a single active session: the dedicated decode path (packed matvecs, screened head)
+      sess *e = &SS[sid[0]]; req *q_ = S_act[sid[0]];
+      sess_use(sid[0]);
+      head_delta = q_->temp <= 0 ? 0.0f : q_->temp * logf(1.0f / (q_->min_p > 1e-6f ? q_->min_p : 1e-6f));
+      forward(e->pend, e->pos); hd_finish(q);
+      const uint64_t keep = rng; rng = q_->rng;
+      const uint32_t t = sample(q_->temp, q_->min_p);
+      q_->rng = rng; rng = keep;
+      e->pos++; e->pend = t;
+    } else step_sample(sid, S);
     pthread_mutex_lock(&S_mu);
     for (uint32_t r = 0; r < S; r++) {
       req *q_ = S_act[sid[r]];
