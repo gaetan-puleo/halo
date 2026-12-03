@@ -93,6 +93,12 @@ It removes the exactness block. What remains to make the NPU pay, in order:
    Either bf16 operands on the NPU (weights exact in bf16, activations rounded to 8 bits: to be accepted by
    `./ink-fast` first, simulated on the GPU), or int16 weights. Rate of the bf16 product on a core: not measured.
 3. Outputs back to the GPU, and the split of the expert tiles between the two devices.
+**Measured limit of the fast mode (`INK_FAST=1 INK_FAST_BF=1|2 ./ink-fast`, simulation on the GPU):** feeding the
+expert products with activation x block scale rounded to bf16 (8 bits) or even to f16 (11 bits) is rejected: the
+reference tokens diverge after 26-64 tokens, logits move by 2-4 (top-1 kept on the long prompts, KL 0.006-0.008 on
+the 2241-token one). The model amplifies a 2e-4 relative error; it tolerates the 1-ulp noise of the WMMA. So the fast
+mode can only relax rounding order, not operand precision: point 2 must be the integer path (int16 weights with the
+scale folded in, block scale applied in f32 on the core), and "no per-block scale" on the GPU is not acceptable either.
 GPU-only bound of the fast mode on the experts (timing knobs, assembly path): no per-block scale +5 % on pp2048,
 no decode at all +15 % (needs operands 2-4x larger in memory: not reachable).
 

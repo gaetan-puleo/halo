@@ -1248,7 +1248,12 @@ int main(int argc, char **argv) {
     }
     return 0;
   }
-  ink_fast = getenv("INK_FAST") != NULL; (void)ink_fast;
+  ink_fast = getenv("INK_FAST") != NULL;
+  if (ink_fast && getenv("INK_FAST_BF")) {   // simulation of NPU-fed expert products: activations x block scale rounded to bf16
+    const int h = atoi(getenv("INK_FAST_BF")) == 2;   // 2: rounded to f16 (11 bits) instead of bf16 (8 bits)
+    if (hd_kernel_get(g_code, h ? "k_moe_mm_nvh" : "k_moe_mm_nvf", &k_moe_mm_nv) || hd_kernel_get(g_code, h ? "k_moe_mm_nvh16" : "k_moe_mm_nvf16", &k_moe_mm_nv16) ||
+        hd_kernel_get(g_code, h ? "k_moe_gu_nvh" : "k_moe_gu_nvf", &k_moe_gu_nv) || hd_kernel_get(g_code, h ? "k_moe_gu_nvh16" : "k_moe_gu_nvf16", &k_moe_gu_nv16)) DIE("fast kernels");
+  }
   if (getenv("INK_PP")) {   // prefill benchmark: INK_PP=n tokens (+ INK_PROF for per-kernel time)
     const uint32_t n = (uint32_t)atoi(getenv("INK_PP"));
     static uint32_t tk[INK_MAXCTX]; for (uint32_t i = 0; i < n; i++) tk[i] = 1000 + (i * 7919) % 150000;

@@ -1042,7 +1042,7 @@ HD_DEV void moe_mm(const moemm_args &a) {
   // raw loads of a K block, staged in registers. They are issued for block k0 + BK before the WMMAs of block k0, so
   // the memory latency overlaps the compute; the conversion / NVFP4 decode happens after, just before the barrier.
   typedef f16 f16x2 __attribute__((ext_vector_type(2)));
-  i32x4_ ra_q[AV / 16]; f32x4 ra_f[AV / 4]; u32 rb_q[BS][2], rb_s[BS]; u32x4 rb_w[BV / 8]; f32 xsv = 0.0f;
+  i32x4_ ra_q[AV / 16]; f32x4 ra_f[AV / 4]; u32 rb_q[BS][2], rb_s[BS]; u32x4 rb_w[BV / 8]; f32 xsv = 0.0f; f32 xsa = 0.0f;
   const u32 brow = GU ? (br < BN / 2 ? bn * (BN / 2) + br : INK_FF + bn * (BN / 2) + br - BN / 2) : n0 + br;
   const bool bv = bon && brow < a.N, an = arow == 0xffffffffu;
   const u32 xrr = t < BM * 2 ? rows[t / 2] : 0xffffffffu;
@@ -1057,6 +1057,7 @@ HD_DEV void moe_mm(const moemm_args &a) {
         rb_s[sb] = bv ? blk[s] : 0;
       }
       if (t < BM * 2) xsv = xrr == 0xffffffffu ? 0.0f : a.xd[(u64)(a.per_tok ? xrr / INK_TOPK : xrr) * (a.K / 32) + k0 / 32 + t % 2];
+      if constexpr (EXP & 16) { if (aon) xsa = an ? 0.0f : a.xd[(u64)xi * (a.K / 32) + (k0 + ac) / 32]; if (t < BM * 2) xsv = 1.0f; }
     } else {
       if (aon) { const f32 *xr = (const f32 *)a.x + (u64)xi * a.K + k0 + ac;
                  for (u32 b = 0; b < AV / 4; b++) ra_f[b] = an ? (f32x4){0, 0, 0, 0} : *(const f32x4 *)(xr + b * 4); }
@@ -1075,7 +1076,11 @@ HD_DEV void moe_mm(const moemm_args &a) {
       for (u32 c = 0; c < AV / 16; c++)
         for (u32 b = 0; b < 4; b++) {
           const i32 d = ra_q[c][b];
-          const f16 h0 = (f16)(f32)(i8)(d), h1 = (f16)(f32)(i8)(d >> 8), h2 = (f16)(f32)(i8)(d >> 16), h3 = (f16)(f32)(i8)(d >> 24);
+          f16 h0 = (f16)(f32)(i8)(d), h1 = (f16)(f32)(i8)(d >> 8), h2 = (f16)(f32)(i8)(d >> 16), h3 = (f16)(f32)(i8)(d >> 24);
+          if constexpr (EXP & 16) {   // fast-mode simulation: activation x block scale rounded to bf16 (what an NPU core would be fed)
+            auto rb = [&](i32 q) { const f32 v = (f32)(i8)q * xsa; return (EXP & 32) ? (f16)v : (f16)__builtin_bit_cast(f32, (u32)f2bf(v) << 16); };
+            h0 = rb(d); h1 = rb(d >> 8); h2 = rb(d >> 16); h3 = rb(d >> 24);
+          }
           ap[c * 8 + b * 2] = (u32)__builtin_bit_cast(u16, h0) | ((u32)__builtin_bit_cast(u16, h1) << 16);
           ap[c * 8 + b * 2 + 1] = (u32)__builtin_bit_cast(u16, h2) | ((u32)__builtin_bit_cast(u16, h3) << 16);
         }
@@ -1217,6 +1222,14 @@ HD_KERNEL HD_BLOCK(256) void k_moe_mm_nv16(moemm_args a) { moe_mm<1, 16, 256, 25
 HD_KERNEL HD_BLOCK(256) void k_moe_mm_bf16(moemm_args a) { moe_mm<0, 16, 256, 256>(a); }
 HD_KERNEL HD_BLOCK(256) void k_moe_gu_nv(moemm_args a) { moe_mm<1, 64, 128, 256, 1>(a); }
 HD_KERNEL HD_BLOCK(256) void k_moe_gu_nv16(moemm_args a) { moe_mm<1, 16, 256, 256, 1>(a); }
+HD_KERNEL HD_BLOCK(256) void k_moe_mm_nvf(moemm_args a) { moe_mm<1, 64, 128, 256, 0, 16>(a); }
+HD_KERNEL HD_BLOCK(256) void k_moe_mm_nvf16(moemm_args a) { moe_mm<1, 16, 256, 256, 0, 16>(a); }
+HD_KERNEL HD_BLOCK(256) void k_moe_gu_nvf(moemm_args a) { moe_mm<1, 64, 128, 256, 1, 16>(a); }
+HD_KERNEL HD_BLOCK(256) void k_moe_gu_nvf16(moemm_args a) { moe_mm<1, 16, 256, 256, 1, 16>(a); }
+HD_KERNEL HD_BLOCK(256) void k_moe_mm_nvh(moemm_args a) { moe_mm<1, 64, 128, 256, 0, 48>(a); }
+HD_KERNEL HD_BLOCK(256) void k_moe_mm_nvh16(moemm_args a) { moe_mm<1, 16, 256, 256, 0, 48>(a); }
+HD_KERNEL HD_BLOCK(256) void k_moe_gu_nvh(moemm_args a) { moe_mm<1, 64, 128, 256, 1, 48>(a); }
+HD_KERNEL HD_BLOCK(256) void k_moe_gu_nvh16(moemm_args a) { moe_mm<1, 16, 256, 256, 1, 48>(a); }
 HD_KERNEL HD_BLOCK(256) void k_mmx1(moemm_args a) { moe_mm<1, 64, 128, 256, 0, 1>(a); }
 HD_KERNEL HD_BLOCK(256) void k_mmx2(moemm_args a) { moe_mm<1, 64, 128, 256, 0, 2>(a); }
 HD_KERNEL HD_BLOCK(256) void k_mmx4(moemm_args a) { moe_mm<1, 64, 128, 256, 0, 4>(a); }
