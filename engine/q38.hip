@@ -1938,3 +1938,111 @@ HD_KERNEL HD_BLOCK(512) void k_hcup_mix(const i8 *wqs, const f16 *wd, const f32 
     q81_store(m, i, q, qd, qsum);
   }
 }
+
+// prefill attention of the rows with a cell list (pos > 2050), v2: workgroup = one row x one kv group (12 heads), 128
+// threads = 16 rows of 8 lanes (rows 12..15 only load); K / V tiles of 16 selected cells staged in LDS once for the 12
+// heads (bank-conflict-free segments as k_attn_b), loaded one tile ahead; online softmax; q8_1 with block sums.
+HD_KERNEL HD_BLOCK(128) void k_asel2_b(asel_args a) {
+  HD_SHARED f16 ks[16 * 320], vs[16 * 320];
+  const u32 t = tid(), sg = t & 7, hr = t >> 3, r = bid(), g = bidy(), h = g * 12 + (hr < 12 ? hr : 11);
+  const u32 *sl = a.sel + (u64)r * (Q38_SEL + 1);
+  const u32 n = sl[0];
+  if (n == 0) return;   // dense row: done by k_attn_b
+  f32 qv[32], o[32];
+  {
+    const f32 *qp = a.qr + ((u64)r * Q38_AH + h) * 256 + sg * 32;
+    #pragma unroll
+    for (u32 i = 0; i < 32; i += 4) { const f32x4 x = *(const f32x4 *)(qp + i); qv[i] = x.x; qv[i + 1] = x.y; qv[i + 2] = x.z; qv[i + 3] = x.w; }
+  }
+  #pragma unroll
+  for (u32 i = 0; i < 32; i++) o[i] = 0;
+  f32 M = -3.0e38f, Ls = 0;
+  // loader: thread t -> cell t / 8 of the tile, 32 halfs of K (segment t % 8) and of V
+  const u32 lk = t >> 3, lc = (t & 7) * 32;
+  u32x4 kr[4], vr[4];
+  auto fetch = [&](u32 j0) {
+    const u32 jj = j0 + lk < n ? j0 + lk : n - 1;   // past the end: a valid cell, its weight is 0
+    const u32 cell = sl[1 + jj];
+    const u32x4 *kp = (const u32x4 *)(a.kc + (u64)cell * 512 + g * 256 + lc), *vp = (const u32x4 *)(a.vc + (u64)cell * 512 + g * 256 + lc);
+    #pragma unroll
+    for (u32 i = 0; i < 4; i++) { kr[i] = kp[i]; vr[i] = vp[i]; }
+  };
+  fetch(0);
+  for (u32 j0 = 0; j0 < n; j0 += 16) {
+    sync();
+    #pragma unroll
+    for (u32 i = 0; i < 4; i++) { *(u32x4 *)(ks + lk * 320 + (t & 7) * 40 + 8 * i) = kr[i]; *(u32x4 *)(vs + lk * 320 + (t & 7) * 40 + 8 * i) = vr[i]; }
+    sync();
+    if (j0 + 16 < n) fetch(j0 + 16);
+    f32 s[16];
+    #pragma unroll
+    for (u32 c0 = 0; c0 < 16; c0 += 4) {
+      f32 d[4] = { 0, 0, 0, 0 };
+      #pragma unroll
+      for (u32 i = 0; i < 32; i += 8) {
+        u32x4 kk[4];
+        #pragma unroll
+        for (u32 jj = 0; jj < 4; jj++) kk[jj] = *(const u32x4 *)(ks + (c0 + jj) * 320 + sg * 40 + i);
+        #pragma unroll
+        for (u32 c = 0; c < 4; c++)
+          #pragma unroll
+          for (u32 jj = 0; jj < 4; jj++) {
+            d[jj] = __builtin_fmaf(qv[i + 2 * c], (f32)__builtin_bit_cast(f16, (u16)(kk[jj][c] & 0xffffu)), d[jj]);
+            d[jj] = __builtin_fmaf(qv[i + 2 * c + 1], (f32)__builtin_bit_cast(f16, (u16)(kk[jj][c] >> 16)), d[jj]);
+          }
+      }
+      #pragma unroll
+      for (u32 jj = 0; jj < 4; jj++) d[jj] += dpp8<dpp8_xor(1)>(d[jj]);
+      #pragma unroll
+      for (u32 jj = 0; jj < 4; jj++) d[jj] += dpp8<dpp8_xor(2)>(d[jj]);
+      #pragma unroll
+      for (u32 jj = 0; jj < 4; jj++) { d[jj] += dpp8<dpp8_xor(4)>(d[jj]); s[c0 + jj] = j0 + c0 + jj < n ? d[jj] * 0.0625f : -3.0e38f; }
+    }
+    f32 mt = s[0];
+    #pragma unroll
+    for (u32 j = 1; j < 16; j++) mt = __builtin_fmaxf(mt, s[j]);
+    const f32 Mn = __builtin_fmaxf(M, mt), sc = exp_(M - Mn);
+    f32 ps = 0;
+    #pragma unroll
+    for (u32 j = 0; j < 16; j++) { s[j] = exp_(s[j] - Mn); ps += s[j]; }
+    Ls = Ls * sc + ps; M = Mn;
+    #pragma unroll
+    for (u32 i = 0; i < 32; i++) o[i] *= sc;
+    #pragma unroll
+    for (u32 j = 0; j < 16; j++) {
+      const f16 *vp = vs + j * 320 + sg * 40;
+      #pragma unroll
+      for (u32 i = 0; i < 32; i += 8) {
+        const u32x4 vv = *(const u32x4 *)(vp + i);
+        #pragma unroll
+        for (u32 c = 0; c < 4; c++) {
+          o[i + 2 * c] = __builtin_fmaf(s[j], (f32)__builtin_bit_cast(f16, (u16)(vv[c] & 0xffffu)), o[i + 2 * c]);
+          o[i + 2 * c + 1] = __builtin_fmaf(s[j], (f32)__builtin_bit_cast(f16, (u16)(vv[c] >> 16)), o[i + 2 * c + 1]);
+        }
+      }
+    }
+  }
+  if (hr >= 12) return;
+  const f32 *gp = a.qf + (u64)r * Q38_AQF + h * 512 + 256 + sg * 32;
+  f32 y[32], am = 0, sm = 0;
+  const f32 il = 1.0f / Ls;
+  #pragma unroll
+  for (u32 i = 0; i < 32; i++) { y[i] = (o[i] * il) * sigmoid(gp[i]); am = __builtin_fmaxf(am, __builtin_fabsf(y[i])); sm += y[i]; }
+  const f32 dd = am / 127.0f;
+  const u64 base = ((u64)r * Q38_AH + h) * 256 + sg * 32;
+  f32 us = 0;
+  u32 pk[8];
+  #pragma unroll
+  for (u32 i = 0; i < 32; i += 4) {
+    u32 w = 0;
+    #pragma unroll
+    for (u32 c = 0; c < 4; c++) {
+      const i32 qq = am == 0.0f ? 0 : (i32)__builtin_roundf(y[i + c] / dd);
+      us += (f32)qq; w |= ((u32)qq & 255u) << (8 * c);
+    }
+    pk[i / 4] = w;
+  }
+  *(u32x4 *)(a.oq + base) = (u32x4){ pk[0], pk[1], pk[2], pk[3] };
+  *(u32x4 *)(a.oq + base + 16) = (u32x4){ pk[4], pk[5], pk[6], pk[7] };
+  a.od[base / 32] = (f32)(f16)dd; a.os[base / 32] = (f32)(f16)sm; a.ou[base / 32] = us;
+}
