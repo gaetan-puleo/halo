@@ -144,3 +144,13 @@ HD_KERNEL HD_BLOCK(256) void k_wr(u32x4 *p, u32 *out, u32 per, u32 mode) {
   }
   if (mode) out[bid() * 256 + tid()] = s.x ^ s.y ^ s.z ^ s.w;
 }
+// rounding probe of v_wmma_f32_16x16x16_f16: D[r][c] = C[r][c] + sum_k A[r][k] B[c][k], one wave per workgroup (trial)
+HD_KERNEL HD_BLOCK(32) void k_wmr(const u16 *A, const u16 *B, const f32 *C, f32 *D) {
+  const u32 l = lane(), tr = bid();
+  A += tr * 256; B += tr * 256; C += tr * 256; D += tr * 256;
+  v8i a = *(const v8i *)(A + (l & 15) * 16), b = *(const v8i *)(B + (l & 15) * 16);
+  v8f c;
+  for (u32 v = 0; v < 8; v++) c[v] = C[(2 * v + (l >> 4)) * 16 + (l & 15)];
+  asm("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+v"(c) : "v"(a), "v"(b));
+  for (u32 v = 0; v < 8; v++) D[(2 * v + (l >> 4)) * 16 + (l & 15)] = c[v];
+}

@@ -50,7 +50,11 @@ No XRT: DRM ioctls of `amdxdna` on `/dev/accel/accel0` (`npu/npu0.c`, `npu/npu1.
 | Data path | `SHARE` BOs addressed by their process address; **the NPU's DMA does not see the CPU caches** (clflush before a run) |
 | Measured | run latency 60-100 us; one stream through a mem tile: ~12 GB/s (16 MiB loopback) |
 
-Status: programs run and return correct data (`docs/NPU.md`). No compute offloaded yet.
+| Compute | one core: 0.93 T int8 MAC/s (a 512-MAC product per cycle); 32 cores = 29.7 T MAC/s, the GPU's WMMA peak |
+
+Status: programs run and return correct data (`docs/NPU.md`). Nothing offloaded: the GPU's f16 matrix instruction is
+not exact (1 ulp off on 30 % of exact integer sums, `build/wmma_round`), so no other device can reproduce the engine's
+results; the NPU would need the expert products redefined as integer sums.
 
 ## Dead ends
 

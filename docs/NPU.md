@@ -39,6 +39,7 @@ NPU_CU=1 NPU_SHARE=1 NPU_ADD=0 ./build/npu1 ~/npu/lb/b16777216/lb.pdi ~/npu/lb/b
 |---|---|
 | Fixed cost of a run (submit to completion) | 60-100 us (a GPU dispatch + barrier: 0.43 us) |
 | One stream, DRAM -> shim -> mem tile -> shim -> DRAM | 16 MiB in 1.4 ms: ~12 GB/s (checked with new data at every run) |
+| One core, int8 x int8 -> int32 (`aie::mmul<8,8,8>`, operands in registers) | **0.93 T MAC/s**: one 512-MAC product per 1.8 GHz cycle. 32 cores: 29.7 T MAC/s, the announced 58 TOPS, and as much as the GPU's WMMA peak (28.7) |
 | CPU caches | **not seen by the NPU's DMA** |
 
 The cache trap: a line the CPU still holds in its caches is not read by the device (it reads the old DRAM content) and

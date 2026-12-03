@@ -86,6 +86,7 @@ int main(int argc, char **argv) {
   if (getenv("NPU_SLEEP_D")) usleep((useconds_t)atoi(getenv("NPU_SLEEP_D")));
   uint8_t *in = bin.ptr, *out = bout.ptr;
   for (size_t i = 0; i < nb; i++) { in[i] = (uint8_t)(i * 7 + 3); out[i] = 0xaa; }
+  if (getenv("NPU_N")) { const uint32_t n = (uint32_t)strtoul(getenv("NPU_N"), NULL, 0); memcpy(in, &n, 4); }   // first word = iteration count of a bench kernel
   bo_sync(&bin, SYNC_DIRECT_TO_DEVICE);
   if (getenv("NPU_SLEEP_C")) usleep((useconds_t)atoi(getenv("NPU_SLEEP_C")));
   bo bcmd = bo_create(AMDXDNA_BO_CMD, 4096);
@@ -181,6 +182,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "out: %zu non-zero bytes, first at %zu\n", nz, first);
   }
   size_t bad = 0; for (size_t i = 0; i < nb; i++) bad += out[i] != (uint8_t)(in[i] + (getenv("NPU_ADD") ? atoi(getenv("NPU_ADD")) : 1));
+  if (getenv("NPU_N")) { printf("bench: %.1f us, out words %d %d %d %d\n", best * 1e6, ((int32_t *)out)[0], ((int32_t *)out)[1], ((int32_t *)out)[2], ((int32_t *)out)[3]); return 0; }
   printf("run: %.1f us, %zu / %zu bytes wrong (out[0..3] = %u %u %u %u)\n", best * 1e6, bad, nb, out[0], out[1], out[2], out[3]);
   return bad != 0;
 }
