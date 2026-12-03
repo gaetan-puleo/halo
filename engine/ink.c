@@ -167,7 +167,7 @@ static void load_model(void) {
 static hd_kernel k_embed, k_rmsnorm, k_mix, k_control, k_mv_bf16, k_mv_f32, k_conv, k_prep, k_attn, k_gate, k_add,
                  k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax, k_ctl_h, k_ctl_o, k_head_q, k_head_s1, k_head_t1, k_head_s2, k_head_t, k_head_x, k_mv_p12, k_mv_p12x, k_xperm,
                  k_embed_b, k_rmsnorm_b, k_mix_b, k_control_b, k_gemm_bf16, k_mv_f32_b, k_conv_b, k_prep_b, k_attn_b, k_gate_b,
-                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g;
+                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as;
 // INK_PROF: per-kernel GPU time (timestamp after every dispatch)
 static uint64_t *prof_ts; static const char *prof_nm[65536]; static int prof_n = -1;
 // GB()..GE(): the dispatches in between are independent (no barrier between them, they overlap on the GPU)
@@ -508,7 +508,8 @@ static void f2bf_b(const float *X, uint32_t ldx, uint16_t *Xb, uint32_t T, uint3
 }
 static void gemm(const uint16_t *Xb, const void *Wt, float *Y, uint32_t ldy, uint32_t T, uint32_t N, uint32_t K) {
   struct { const uint16_t *x; const void *w; float *y; uint32_t t, n, k, ldy; } a = { Xb, Wt, Y, T, N, K, ldy };
-  D(&k_gemm_bb, (T + 127) / 128, (N + 127) / 128, 256, &a, sizeof a);
+  static int use_as = -1; if (use_as < 0) use_as = getenv("INK_GEMM_C") == NULL;   // hand-scheduled assembly GEMM (same bits)
+  D(use_as && K % 128 == 0 ? &k_gemm_as : &k_gemm_bb, (T + 127) / 128, (N + 127) / 128, 256, &a, sizeof a);
 }
 static void rms_b(const float *x, uint32_t ldx, const float *w, float *y, uint32_t T) {
   struct { const float *x, *w; float *y; uint32_t ldx; } a = { x, w, y, ldx };
@@ -905,6 +906,12 @@ int main(int argc, char **argv) {
     { &k_attn_b, "k_attn_b" }, { &k_gate_b, "k_gate_b" }, { &k_router_b, "k_router_b" }, { &k_moe_sort, "k_moe_sort" },
     { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" }, { &k_moe_mm_nv16, "k_moe_mm_nv16" }, { &k_moe_mm_bf16, "k_moe_mm_bf16" },  { &k_f2bf_b, "k_f2bf_b" }, { &k_gemm_bb, "k_gemm_bb" }, { &k_ctl_h_b, "k_ctl_h_b" }, { &k_ctl_o_b, "k_ctl_o_b" }, { &k_attn_g, "k_attn_g" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
+  {   // hand-written assembly kernels: <dir>/ink_asm.hsaco next to ink.hsaco
+    char ap[4096]; snprintf(ap, sizeof ap, "%s", argv[2]);
+    char *sl = strrchr(ap, '/'); snprintf(sl ? sl + 1 : ap, sizeof ap - (size_t)(sl ? sl + 1 - ap : 0), "ink_asm.hsaco");
+    hd_code *ac = hd_load(dev, ap);
+    if (hd_kernel_get(ac, "k_gemm_as", &k_gemm_as)) DIE("kernel k_gemm_as missing in %s", ap);
+  }
   if (!getenv("INK_HEAD_FULL")) {   // int8 screening copy of the lm_head
     struct { const void *w; uint8_t *h, *l; float *sc, *bd1, *bd2; float ql; } a = { lm_head, head_h, head_l, head_sc, head_bd1, head_bd, 127.0f };
     D(&k_head_q, (INK_V + 7) / 8, 1, 256, &a, sizeof a); hd_finish(q);

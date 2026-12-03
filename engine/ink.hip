@@ -1469,10 +1469,18 @@ HD_KERNEL HD_BLOCK(256) void k_gemm_bb(const bf16 *Xb, const bf16 *Wt, f32 *Y, u
   u32x4 xa[4], wb[4];
   for (u32 i = 0; i < 4; i++) { xa[i] = av ? *(const u32x4 *)(ap + i * 8) : (u32x4){0, 0, 0, 0}; wb[i] = bv ? *(const u32x4 *)(bp + i * 8) : (u32x4){0, 0, 0, 0}; }
   for (u32 k0 = 0; k0 < K; k0 += BK) {
+#ifndef EXP_NOBAR
     sync();
+#endif
     for (u32 i = 0; i < 4; i++) { *(u32x4 *)(As + ar * LD + ac + i * 8) = xa[i]; *(u32x4 *)(Bs + ar * LD + ac + i * 8) = wb[i]; }
+#ifndef EXP_NOBAR
     sync();
+#endif
+#ifndef EXP_NOLOAD
     if (k0 + BK < K)
+#else
+    if (k0 == 0xffffffffu)
+#endif
       for (u32 i = 0; i < 4; i++) {
         xa[i] = av ? *(const u32x4 *)(ap + k0 + BK + i * 8) : (u32x4){0, 0, 0, 0};
         wb[i] = bv ? *(const u32x4 *)(bp + k0 + BK + i * 8) : (u32x4){0, 0, 0, 0};
@@ -1481,7 +1489,11 @@ HD_KERNEL HD_BLOCK(256) void k_gemm_bb(const bf16 *Xb, const bf16 *Wt, f32 *Y, u
       i32x8 a[4], b[2];
       for (u32 i = 0; i < 4; i++) a[i] = *(const i32x8 *)(As + (wm * 64 + i * 16 + (l & 15)) * LD + kk);
       for (u32 j = 0; j < 2; j++) b[j] = *(const i32x8 *)(Bs + (wn * 32 + j * 16 + (l & 15)) * LD + kk);
+#ifndef EXP_NOWMMA
       for (u32 i = 0; i < 4; i++) for (u32 j = 0; j < 2; j++) acc[i][j] = wmma_bf16(a[i], b[j], acc[i][j]);
+#else
+      for (u32 i = 0; i < 4; i++) for (u32 j = 0; j < 2; j++) acc[i][j][0] += __builtin_bit_cast(f32, a[i][0] ^ b[j][1]);
+#endif
     }
   }
   for (u32 i = 0; i < 4; i++)

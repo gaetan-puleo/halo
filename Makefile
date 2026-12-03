@@ -54,10 +54,14 @@ $(B)/ref: engine/ref.cpp | $(B)
 	g++ -O2 -I$(LLAMA)/include -I$(LLAMA)/ggml/include $< -L$(LLAMA)/build/bin -lllama -Wl,-rpath,$(LLAMA)/build/bin -o $@
 
 # ---- engine: Inkling-2-Mini (inkling2_loop)
-ink: $(B)/ink $(B)/ink.hsaco $(B)/ref_up
+ink: $(B)/ink $(B)/ink.hsaco $(B)/ink_asm.hsaco $(B)/ref_up
 
 $(B)/ink: engine/ink.c engine/ink.h $(B)/libhalo.a
 	$(CC) $(CFLAGS) -fopenmp -Iengine -I$(LLAMA_UP)/include -I$(LLAMA_UP)/ggml/include $< -L$(B) -lhalo -lm -L$(LLAMA_UP)/build/bin -lllama -Wl,-rpath,$(LLAMA_UP)/build/bin -o $@
+
+$(B)/ink_asm.hsaco: engine/gen_gemm_asm.py | $(B)
+	python3 engine/gen_gemm_asm.py $(B)/ink_gemm.s
+	$(GPUCC) -target amdgcn-amd-amdhsa -mcpu=gfx1151 -nostdlib $(B)/ink_gemm.s -o $@
 
 $(B)/ink.hsaco: engine/ink.hip engine/ink.h kernels/halo_dev.h | $(B)
 	$(GPUCC) $(GPUFLAGS) $< -o $@
