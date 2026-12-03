@@ -2219,6 +2219,98 @@ HD_KERNEL HD_BLOCK(256) void k_mixn(mixn_args a) {
   }
 }
 
+HD_KERNEL HD_BLOCK(256) void k_mixn_cut(mixn_args a) {
+  const u32 cut = a.ns >> 8; a.ns &= 255;
+  HD_SHARED f32 red[28][8];
+  HD_SHARED f32 p[4][7];
+  HD_SHARED f32 rn[3][8];
+  const u32 t = tid(), w = t / 32, l = lane();
+  f32 v[7][9], qv[4][9], wv[3][9];
+  for (u32 s = 0; s < 7; s++) for (u32 i = 0; i < 9; i++) v[s][i] = 0;
+  for (u32 q = 0; q < 4; q++) for (u32 i = 0; i < 9; i++) qv[q][i] = 0;
+  for (u32 q = 0; q < 3; q++) for (u32 i = 0; i < 9; i++) wv[q][i] = 0;
+  for (u32 s = 0; s < 7; s++) if (s < a.ns) for (u32 i = 0; i < 9; i++) v[s][i] = a.s[s][t + i * 256];
+  for (u32 q = 0; q < 4; q++) if (q < a.nq) for (u32 i = 0; i < 9; i++) qv[q][i] = a.query[q * INK_D + t + i * 256];
+  for (u32 q = 0; q < 3; q++) if (a.w[q]) for (u32 i = 0; i < 9; i++) wv[q][i] = a.w[q][t + i * 256];
+  for (u32 s = 0; s < 7; s++) if (s < a.ns) {
+    f32 ss = v[s][0] * v[s][0];
+    for (u32 i = 1; i < 9; i++) ss = __builtin_fmaf(v[s][i], v[s][i], ss);
+    ss = wave_sum(ss);
+    if (l == 0) red[s][w] = ss;
+  }
+  if (cut == 1) { if (t == 0) a.out[0] = red[0][0]; return; }
+  sync();
+  f32 sc[7];
+  for (u32 s = 0; s < 7; s++) {
+    const f32 tot = sum8r(red[s]);
+    sc[s] = 1.0f / __builtin_sqrtf(tot / INK_D + INK_EPS);
+  }
+  sync();
+  for (u32 q = 0; q < 4; q++) if (q < a.nq)
+    for (u32 s = 0; s < 7; s++) if (s < a.ns) {
+      f32 d = (v[s][0] * sc[s]) * qv[q][0];
+      for (u32 i = 1; i < 9; i++) d = __builtin_fmaf(v[s][i] * sc[s], qv[q][i], d);
+      d = wave_sum(d);
+      if (l == 0) red[q * 7 + s][w] = d;
+    }
+  if (cut == 2) { if (t == 0) a.out[0] = red[0][0] + sc[0]; return; }
+  sync();
+  if (t < a.nq) {
+    const f32 scale = 1.0f / __builtin_sqrtf((f32)INK_D);
+    f32 pv[7];
+    f32 m = -3.0e38f;
+    for (u32 s = 0; s < 7; s++) if (s < a.ns) {
+      const f32 tot = sum8r(red[t * 7 + s]);
+      pv[s] = tot;
+      m = __builtin_fmaxf(m, tot * scale);
+    }
+    f32 sum = 0;
+    for (u32 s = 0; s < 7; s++) if (s < a.ns) { const f32 e = exp_(pv[s] * scale - m); pv[s] = e; sum += e; }
+    const f32 inv = 1.0f / sum;
+    for (u32 s = 0; s < 7; s++) if (s < a.ns) p[t][s] = pv[s] * inv;
+  }
+  if (cut == 3) { if (t == 0) a.out[0] = p[0][0]; return; }
+  sync();
+  for (u32 q = 0; q < 4; q++) if (q < a.nq) {
+    f32 c[7], o[9];
+    for (u32 s = 0; s < 7; s++) c[s] = s < a.ns ? sc[s] * p[q][s] : 0.0f;
+    for (u32 i = 0; i < 9; i++) {
+      f32 x = c[0] * v[0][i];
+      for (u32 s = 1; s < 7; s++) if (s < a.ns) x = __builtin_fmaf(c[s], v[s][i], x);
+      asm("" : "+v"(x));
+      o[i] = x;
+    }
+    if (a.out) for (u32 i = 0; i < 9; i++) a.out[q * INK_D + t + i * 256] = o[i];
+    if (q < 3 && a.w[q]) {   // k_rmsnorm as compiled: fma chain, waves summed low to high, v_rsq, (w * v) * sc
+      f32 ss = o[0] * o[0];
+      for (u32 i = 1; i < 9; i++) ss = __builtin_fmaf(o[i], o[i], ss);
+      ss = wave_sum(ss);
+      if (l == 0) rn[q][w] = ss;
+      sync();
+      const f32 r = __builtin_amdgcn_rsqf(__builtin_fmaf(sum8f(rn[q]), 1.0f / INK_D, INK_EPS));
+      for (u32 i = 0; i < 9; i++) { f32 m = wv[q][i] * o[i]; asm("" : "+v"(m)); a.y[q][t + i * 256] = m * r; }
+    }
+  }
+}
+
+// k_touch: pulls up to 16 ranges into the cache (one 4-byte load per 64-byte line, 4 lines per thread). Dispatched in the
+// group of an unrelated kernel, ahead of a one-workgroup kernel: a single workgroup reads cold memory at ~20-40 GB/s,
+// the whole GPU at ~200. No effect on any value.
+struct touch_args { const u8 *p[16]; u32 end[16]; u32 *sink; u32 nt; };
+HD_KERNEL HD_BLOCK(256) void k_touch(touch_args a) {
+  const u32 g = bid() * 256 + tid();
+  u32 acc = 0, v[4];
+  for (u32 j = 0; j < 4; j++) {
+    const u32 line = g + j * a.nt;
+    const u8 *base = a.p[0]; u32 off = line;
+    for (u32 r = 1; r < 16; r++) if (line >= a.end[r - 1]) { base = a.p[r]; off = line - a.end[r - 1]; }
+    v[j] = 0;
+    if (line < a.end[15]) v[j] = *(const u32 *)(base + (u64)off * 64);
+  }
+  for (u32 j = 0; j < 4; j++) acc += v[j];
+  if (acc == 0x9e3779b9u) a.sink[0] = acc;   // keeps the loads alive
+}
+
 // ---- bench: cold read bandwidth of G workgroups (each thread: nl b128 loads, F in flight), result xor-ed into out
 template <int F, int ST> HD_DEV void bw_body(const u32x4 *src, u32 *out, u32 nl) {
   const u32 t = tid(), b = bid();

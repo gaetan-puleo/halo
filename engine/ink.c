@@ -170,7 +170,7 @@ static void load_model(void) {
 static hd_kernel k_embed, k_rmsnorm, k_mix, k_control, k_mv_bf16, k_mv_f32, k_conv, k_prep, k_attn, k_gate, k_add,
                  k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax, k_ctl_h, k_ctl_o, k_head_q, k_head_s1, k_head_t1, k_head_s2, k_head_t, k_head_x, k_mv_p12, k_mv_p12x, k_xperm,
                  k_embed_b, k_rmsnorm_b, k_mix_b, k_control_b, k_gemm_bf16, k_mv_f32_b, k_conv_b, k_prep_b, k_attn_b, k_gate_b,
-                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as, k_conv_p, k_router_mm, k_sort_count, k_sort_scan, k_sort_scatter, k_ctl_o_t, k_moe_gu_nv, k_moe_gu_nv16, k_rmsnorm_bb, k_prep_m, k_attn_m, k_attn_mg, k_argmax_m, k_cand_m, k_gemm_sk16, k_gemm_sk32, k_gemm_sk64, k_gemm_skp16, k_gemm_skp32, k_gemm_skp64, k_situ_q8, k_comb_conv, k_attn_m3s, k_attn_m3f, k_fa_d, k_tab_d, k_q2h, k_moe_dn_as, k_moe_gu_as, k_mixn;
+                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as, k_conv_p, k_router_mm, k_sort_count, k_sort_scan, k_sort_scatter, k_ctl_o_t, k_moe_gu_nv, k_moe_gu_nv16, k_rmsnorm_bb, k_prep_m, k_attn_m, k_attn_mg, k_argmax_m, k_cand_m, k_gemm_sk16, k_gemm_sk32, k_gemm_sk64, k_gemm_skp16, k_gemm_skp32, k_gemm_skp64, k_situ_q8, k_comb_conv, k_attn_m3s, k_attn_m3f, k_fa_d, k_tab_d, k_q2h, k_moe_dn_as, k_moe_gu_as, k_mixn, k_touch;
 // INK_PROF: per-kernel GPU time (timestamp after every dispatch)
 static uint64_t *prof_ts; static const char *prof_nm[65536]; static int prof_n = -1;
 // GB()..GE(): the dispatches in between are independent (no barrier between them, they overlap on the GPU)
@@ -197,7 +197,7 @@ static void prof_report(void) {
     tt[j] += us; cnt[j]++; tot += us;
   }
   if (getenv("INK_PROFK")) {   // per-call times of one kernel
-    for (int i = 0; i < prof_n; i++) if (!strcmp(prof_nm[i], getenv("INK_PROFK"))) fprintf(stderr, "%.0f ", (prof_ts[i + 1] - prof_ts[i]) / hd_gpu_ticks_per_us());
+    for (int i = 0; i < prof_n; i++) if (!strcmp(prof_nm[i], getenv("INK_PROFK"))) fprintf(stderr, "%.1f ", (prof_ts[i + 1] - prof_ts[i]) / hd_gpu_ticks_per_us());
     fprintf(stderr, "\n");
   }
   for (int a = 0; a < nn; a++) for (int b = a + 1; b < nn; b++) if (tt[b] > tt[a]) {
@@ -210,7 +210,7 @@ static void prof_report(void) {
 static float *xcur[INK_NSLOT + 2];   // layer-visit outputs (+ embedding)
 static float *mixb, *inb[3], *nb[3], *Qb, *Kp, *Vp, *Kb, *Vb, *Rb, *Sb, *Gb, *dynk, *dynv, *qo, *table, *ob, *ab, *ffi, *mb, *mn;
 static float *rlog, *ew, *gub, *actb, *dnb, *moe, *msgs, *logits;
-static uint32_t *sel, *tokb, *outtok;
+static uint32_t *sel, *outtok;
 static int8_t *xq; static float *xd, *xpb, *attn_s;
 
 // pack rows x K BF16 into 12-bit groups. strided = 0: groups of 8 contiguous weights (k_mv_p12);
@@ -278,6 +278,25 @@ static void mix(float *const *blocks, int nb_, const float *cur, const float *qu
   a.s[nb_] = cur; a.query = query; a.out = out; a.ns = (uint32_t)nb_ + 1; a.nq = nq;
   D(&k_mix, 1, 1, 256, &a, sizeof a);
 }
+// cache warm-up of ranges a later one-workgroup kernel reads (see k_touch); queued with tq(), dispatched by tflush() inside
+// the current group. INK_NOTOUCH disables it.
+static struct { const uint8_t *p[16]; uint32_t end[16]; uint32_t *sink; uint32_t nt; } tqa; static uint32_t tqn;
+static uint32_t *tokb;
+static void tq(const void *p, size_t bytes) {
+  if (!p || tqn == 16) return;
+  const uintptr_t a = (uintptr_t)p & ~(uintptr_t)63; const uint32_t lines = (uint32_t)(((uintptr_t)p + bytes + 63 - a) / 64);
+  tqa.p[tqn] = (const uint8_t *)a; tqa.end[tqn] = (tqn ? tqa.end[tqn - 1] : 0) + lines; tqn++;
+}
+static void tflush(void) {
+  static int off = -1; if (off < 0) off = getenv("INK_NOTOUCH") != NULL;
+  if (tqn && !off) {
+    const uint32_t tot = tqa.end[tqn - 1]; uint32_t g = (tot + 1023) / 1024; if (g > 32) g = 32;
+    for (uint32_t r = tqn; r < 16; r++) { tqa.p[r] = tqa.p[0]; tqa.end[r] = tot; }
+    tqa.sink = tokb + 48; tqa.nt = g * 256;
+    D(&k_touch, g, 1, 256, &tqa, sizeof tqa);
+  }
+  tqn = 0;
+}
 // mix + optional rms norm of each output (wn[q] -> yn[q]) in one kernel; out (the raw mix) optional. INK_NOFUSE: separate kernels
 static void rms(const float *x, const float *w, float *y);
 static int nofuse = -1;
@@ -293,6 +312,17 @@ static void mixn(float *const *blocks, int nb_, const float *cur, const float *q
   if (nb_ + 1 > 7) DIE("too many blocks");
   for (int i = 0; i < nb_; i++) a.s[i] = blocks[nb_ - 1 - i];
   a.s[nb_] = cur; a.query = query; a.out = out; a.ns = (uint32_t)nb_ + 1; a.nq = nq;
+  if (nq > 1 && !(nofuse & 2)) {   // one workgroup per query (they are independent)
+    const int g0 = grp; if (!g0) GB();
+    a.nq = 1;
+    for (uint32_t j = 0; j < nq; j++) {
+      a.query = query + j * INK_D; a.out = out ? out + j * INK_D : NULL;
+      if (wn) { a.w[0] = wn[j]; a.y[0] = yn[j]; }
+      D(&k_mixn, 1, 1, 256, &a, sizeof a);
+    }
+    if (!g0) GE();
+    return;
+  }
   if (wn) for (uint32_t j = 0; j < nq; j++) { a.w[j] = wn[j]; a.y[j] = yn[j]; }
   D(&k_mixn, 1, 1, 256, &a, sizeof a);
 }
@@ -409,8 +439,12 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
   mvp(&y->po, y->wo, ob, ab, INK_D, INK_QD);
   // conv + residual add in one kernel (the attention-residual block start keeps the plain conv output)
   float *ffn_inp;
+  GB();
   if (ip % INK_BLK == 0) { conv(ab, y->aconv, NULL, cs[slot] + INK_CS_A * 3, ab, INK_D, 1); bl->b[bl->n++] = inpSA; ffn_inp = ab; }
   else { conv_r(ab, y->aconv, NULL, cs[slot] + INK_CS_A * 3, ffi, INK_D, 1, inpSA); ffn_inp = ffi; }
+  for (int i = 0; i < bl->n; i++) tq(bl->b[i], INK_D * 4);   // what the ffn mix reads
+  tq(y->ffn_res_q, INK_D * 4); tq(y->ffn_norm, INK_D * 4);
+  tflush(); GE();
 
   if (msg) {
     mixn(bl->b, bl->n, ffn_inp, y->ffn_res_q, 1, mb, NULL, NULL);
@@ -1195,7 +1229,7 @@ int main(int argc, char **argv) {
     { &k_embed_b, "k_embed_b" }, { &k_rmsnorm_b, "k_rmsnorm_b" }, { &k_mix_b, "k_mix_b" }, { &k_control_b, "k_control_b" },
     { &k_gemm_bf16, "k_gemm_bf16" }, { &k_mv_f32_b, "k_mv_f32_b" }, { &k_conv_b, "k_conv_b" }, { &k_prep_b, "k_prep_b" },
     { &k_attn_b, "k_attn_b" }, { &k_gate_b, "k_gate_b" }, { &k_router_b, "k_router_b" }, { &k_moe_sort, "k_moe_sort" },
-    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" }, { &k_moe_mm_nv16, "k_moe_mm_nv16" }, { &k_moe_mm_bf16, "k_moe_mm_bf16" },  { &k_f2bf_b, "k_f2bf_b" }, { &k_gemm_bb, "k_gemm_bb" }, { &k_ctl_h_b, "k_ctl_h_b" }, { &k_ctl_o_b, "k_ctl_o_b" }, { &k_attn_g, "k_attn_g" }, { &k_conv_p, "k_conv_p" }, { &k_router_mm, "k_router_mm" }, { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_ctl_o_t, "k_ctl_o_t" }, { &k_moe_gu_nv, "k_moe_gu_nv" }, { &k_moe_gu_nv16, "k_moe_gu_nv16" }, { &k_rmsnorm_bb, "k_rmsnorm_bb" }, { &k_prep_m, "k_prep_m" }, { &k_attn_m, "k_attn_m" }, { &k_attn_mg, "k_attn_mg" }, { &k_argmax_m, "k_argmax_m" }, { &k_cand_m, "k_cand_m" }, { &k_gemm_sk16, "k_gemm_sk16" }, { &k_gemm_sk32, "k_gemm_sk32" }, { &k_gemm_sk64, "k_gemm_sk64" }, { &k_gemm_skp16, "k_gemm_skp16" }, { &k_gemm_skp32, "k_gemm_skp32" }, { &k_gemm_skp64, "k_gemm_skp64" }, { &k_situ_q8, "k_situ_q8" }, { &k_comb_conv, "k_comb_conv" }, { &k_attn_m3s, "k_attn_m3s" }, { &k_attn_m3f, "k_attn_m3f" }, { &k_fa_d, "k_fa_d" }, { &k_tab_d, "k_tab_d" }, { &k_q2h, "k_q2h" }, { &k_mixn, "k_mixn" } };
+    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" }, { &k_moe_mm_nv16, "k_moe_mm_nv16" }, { &k_moe_mm_bf16, "k_moe_mm_bf16" },  { &k_f2bf_b, "k_f2bf_b" }, { &k_gemm_bb, "k_gemm_bb" }, { &k_ctl_h_b, "k_ctl_h_b" }, { &k_ctl_o_b, "k_ctl_o_b" }, { &k_attn_g, "k_attn_g" }, { &k_conv_p, "k_conv_p" }, { &k_router_mm, "k_router_mm" }, { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_ctl_o_t, "k_ctl_o_t" }, { &k_moe_gu_nv, "k_moe_gu_nv" }, { &k_moe_gu_nv16, "k_moe_gu_nv16" }, { &k_rmsnorm_bb, "k_rmsnorm_bb" }, { &k_prep_m, "k_prep_m" }, { &k_attn_m, "k_attn_m" }, { &k_attn_mg, "k_attn_mg" }, { &k_argmax_m, "k_argmax_m" }, { &k_cand_m, "k_cand_m" }, { &k_gemm_sk16, "k_gemm_sk16" }, { &k_gemm_sk32, "k_gemm_sk32" }, { &k_gemm_sk64, "k_gemm_sk64" }, { &k_gemm_skp16, "k_gemm_skp16" }, { &k_gemm_skp32, "k_gemm_skp32" }, { &k_gemm_skp64, "k_gemm_skp64" }, { &k_situ_q8, "k_situ_q8" }, { &k_comb_conv, "k_comb_conv" }, { &k_attn_m3s, "k_attn_m3s" }, { &k_attn_m3f, "k_attn_m3f" }, { &k_fa_d, "k_fa_d" }, { &k_tab_d, "k_tab_d" }, { &k_q2h, "k_q2h" }, { &k_mixn, "k_mixn" }, { &k_touch, "k_touch" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
   {   // hand-written assembly kernels: <dir>/ink_asm.hsaco next to ink.hsaco
     char ap[4096]; snprintf(ap, sizeof ap, "%s", argv[2]);
@@ -1316,6 +1350,19 @@ int main(int argc, char **argv) {
           fprintf(stderr, "bw %-6s %s %4u KB grid %2u: %.2f us (%.0f GB/s)\n", kn[v], hot ? "hot " : "cold", nl * g * 4 * st, g, us, nl * g * 4096.0 * st / us / 1e3);
         }
       }
+      {   // does a k_touch (other workgroups) make a cold region hot for a following one-workgroup reader ?
+        hd_kernel k_bw; if (hd_kernel_get(g_code, "k_bw32", &k_bw)) DIE("k_bw");
+        for (int mode = 0; mode < 3; mode++) {   // 0: reader alone (cold), 1: touch then reader, 2: touch alone
+          size_t off = 0; const int n = 2000; const uint32_t nl = 32;
+          hd_finish(q); double t0 = now();
+          for (int i = 0; i < n; i++) {
+            const uint8_t *src = wbase + (1u << 30) + off; off += (size_t)3 << 20;
+            if (mode) { tq(src, nl * 4096); tflush(); }
+            if (mode < 2) { struct { const void *s; uint32_t *o; uint32_t nl; } a = { src, tokb + 32, nl }; D(&k_bw, 1, 1, 256, &a, sizeof a); }
+          }
+          hd_finish(q); fprintf(stderr, "bw touch test mode %d: %.2f us\n", mode, (now() - t0) / n * 1e6);
+        }
+      }
       return 0;
     }
     const int N = 4000; const layer *y = &L[8]; double t0;
@@ -1324,6 +1371,13 @@ int main(int argc, char **argv) {
     UB("rmsnorm", rms(xcur[3], y->ffn_norm, mn));
     blist bl = { .n = 0 }; bl.b[bl.n++] = xcur[1]; bl.b[bl.n++] = xcur[2];
     UB("mix(3)", mix(bl.b, bl.n, xcur[3], y->ffn_res_q, 1, mb));
+    { hd_kernel kc_; if (hd_kernel_get(g_code, "k_mixn_cut", &kc_)) DIE("cut");
+      for (int ns = 3; ns <= 7; ns += 4) for (int nq = 1; nq <= 4; nq += 3) for (int cut = 0; cut < 4; cut++) {
+        struct { const float *s[7]; const float *query; float *out; const float *w[3]; float *y[3]; uint32_t ns, nq; } a; memset(&a, 0, sizeof a);
+        for (int i = 0; i < ns; i++) a.s[i] = xcur[1 + i]; a.query = y->msg_q; a.out = msgs; a.ns = (uint32_t)(ns | cut << 8); a.nq = (uint32_t)nq;
+        char nm[32]; snprintf(nm, 32, "mixn %d/%d cut%d", ns, nq, cut);
+        UB(nm, D(&kc_, 1, 1, 256, &a, sizeof a));
+      } }
     UB("mv_f32", { struct { const float *w, *x; float *y; uint32_t n, k; } a = { y->gate_inp, mn, rlog, INK_NE, INK_D }; D(&k_mv_f32, INK_NE / 8, 1, 256, &a, sizeof a); });
     UB("router", { struct { const float *l, *b; uint32_t *sel; float *w; } a = { rlog, y->probs_b, sel, ew }; D(&k_router, 1, 1, 256, &a, sizeof a); });
     UB("conv", conv(ab, y->aconv, NULL, cs[8] + INK_CS_A * 3, ffi, INK_D, 1));
