@@ -1344,6 +1344,15 @@ template <int DG> HD_DEV void fa_body(fab_args a) {
       #pragma unroll
       for (u32 j = 0; j < 2; j++) {
         const i32 i = (i32)(k0 + j * 16 + (l & 15)) - wbase;
+        if constexpr (DG == 2) {   // fast mode: f16 table, the 8 values of a lane in one b128
+          const u32x4 raw = *(const u32x4 *)((const f16 *)a.table + ((u64)bid() * INK_NH + h) * (FA_DW * 16) + (u64)(i < 0 ? 0 : i) * 16 + (l >> 4) * 8);
+          #pragma unroll
+          for (u32 n = 0; n < 4; n++) {
+            tv[j][2 * n] = (f32)__builtin_bit_cast(f16, (u16)(raw[n] & 0xffffu));
+            tv[j][2 * n + 1] = (f32)__builtin_bit_cast(f16, (u16)(raw[n] >> 16));
+          }
+          continue;
+        }
         const f32 *p = dgp + (u64)(i < 0 ? 0 : i) * 16 + (l >> 4) * 8;
         f32x4 lo = {0.5f, 0.25f, 0.125f, 1.0f}, hi = {0.5f, 0.25f, 0.125f, 1.0f};
         if (FA_X & 32) asm("" : "+v"(lo), "+v"(hi)); else { lo = *(const f32x4 *)p; hi = *(const f32x4 *)(p + 4); }
@@ -1444,11 +1453,13 @@ HD_KERNEL HD_BLOCK(96) void k_fa_b(fab_args a) { fa_body<0>(a); }
 HD_KERNEL HD_BLOCK(96) void k_fa_b(fab_args a) { }   // (a variant may need scratch in the gather form, which the loader refuses)
 #endif
 HD_KERNEL HD_BLOCK(96) void k_fa_d(fab_args a) { fa_body<1>(a); }
+// fast mode (INK_FAST=1, not bit-identical): the diagonal table in f16 (k_tab_h), half the bytes written and read
+HD_KERNEL HD_BLOCK(96) void k_fa_h(fab_args a) { fa_body<2>(a); }
 // the diagonal table of a query tile x head: grid (tiles, NH). A thread owns one query (t % 16 = (l >> 4) * 8 + v) and
 // walks the key slots; per value the chain of k_prep_b (mul, 15 fma in ascending feature order, minus the sink).
 HD_DEV f32 nf(f32 x) { asm("" : "+v"(x)); return x; }   // value barrier: no contraction / re-association across it
 struct tabd_args { const f32 *rr, *sink, *relbias; f32 *D; u32 pos0, T, lds; };
-HD_KERNEL HD_BLOCK(256) void k_tab_d(tabd_args a) {
+template <int H> HD_DEV void tabd_body(tabd_args a) {
   const u32 t = tid(), h = bidy(), q0 = bid() * 16, hv = t % 16, q = q0 + 2 * (hv % 8) + hv / 8;
   if (q >= a.T) return;
   f32 r[INK_NREL];
@@ -1471,9 +1482,11 @@ HD_KERNEL HD_BLOCK(256) void k_tab_d(tabd_args a) {
       #pragma unroll
       for (u32 i = 1; i < INK_NREL; i++) v = nf(__builtin_fmaf(b[i], r[i], v));
     }
-    dg[x] = nf(v - sk);
+    if constexpr (H) ((f16 *)a.D)[((u64)bid() * INK_NH + h) * (FA_DW * 16) + x] = (f16)nf(v - sk); else dg[x] = nf(v - sk);
   }
 }
+HD_KERNEL HD_BLOCK(256) void k_tab_d(tabd_args a) { tabd_body<0>(a); }
+HD_KERNEL HD_BLOCK(256) void k_tab_h(tabd_args a) { tabd_body<1>(a); }
 
 // ======================================================================== lm_head screening (decode)
 // The head is 926 MB of BF16 per token. Screen it with an int8 copy (half the bytes) and a rigorous per-row error
