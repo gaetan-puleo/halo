@@ -711,7 +711,7 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
   }
   const uint32_t na = T * INK_TOPK;
   static int thr = -1; if (thr < 0) thr = getenv("INK_MOE_THR") ? atoi(getenv("INK_MOE_THR")) : 16;   // remainder above thr rows -> one more 64-row tile
-  { struct { const uint32_t *c; uint32_t *tl, *ntl, *tl16, *ntl16; uint32_t thr; uint32_t *tl128, *ntl128; uint32_t amin; } a = { P_cnt, P_tl, P_ntl, P_tl16, P_ntl16, (uint32_t)thr, NULL, NULL, 128 };
+  { struct { const uint32_t *c; uint32_t *tl, *ntl, *tl16, *ntl16; uint32_t thr; uint32_t *tl128, *ntl128; uint32_t amin, cap; const uint32_t *off; const float *gus, *dns; } a = { P_cnt, P_tl, P_ntl, P_tl16, P_ntl16, (uint32_t)thr, NULL, NULL, 128, 0, NULL, NULL, NULL };
     D(&k_moe_tiles, 1, 1, 128, &a, sizeof a); }
   const uint32_t mt = na / 64 + INK_NE, mt16 = na / 16 < 4 * INK_NE ? na / 16 + INK_NE : 4 * INK_NE;   // tile-count upper bounds
   if (getenv("INK_TILESTAT")) {   // rows per tile class for this layer visit
@@ -764,13 +764,13 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
       const uint32_t nt128 = amin < 128 ? na / 128 + INK_NE : na / 128;   // tile-count upper bound
       if (das < 0) { das = getenv("INK_MOE_AS") ? (atoi(getenv("INK_MOE_AS")) == 16 ? 16 : 1) : 0;   // 1: 8 waves x 128 columns, 16: 16 waves x 256 columns
         if (das) { P_tlB = dalloc((PT * INK_TOPK / 64 + INK_NE) * 4); P_ntlB = dalloc(64); P_tl16B = dalloc((5 * INK_NE) * 4); P_ntl16B = dalloc(64);
-                   P_tl128 = dalloc((PT * INK_TOPK / 128 + INK_NE + 1) * 4); P_ntl128 = dalloc(64); P_xh2 = dalloc((size_t)PT * INK_TOPK * INK_FF * 2 + 64); P_xh = dalloc((size_t)PT * INK_D * 2 + 64); } }
+                   P_tl128 = dalloc((PT * INK_TOPK / 128 + INK_NE + 1) * 16); P_ntl128 = dalloc(64); P_xh2 = dalloc((size_t)PT * INK_TOPK * INK_FF * 2 + 64); P_xh = dalloc((size_t)PT * INK_D * 2 + 64); } }
       if (getenv("INK_GU_OLD")) {
         MOE_MM(&k_moe_mm_nv, &k_moe_mm_nv16, y->gu, y->gu_s, P_xq, P_xd, P_gu, 2 * INK_FF, INK_D, 1);
         { struct { const float *gu; float *act; } a = { P_gu, P_act }; D(&k_situ_b, 5, na, 256, &a, sizeof a); }
         { struct { const float *x; int8_t *q; float *d; uint32_t n; } a = { P_act, P_xq2, P_xd2, na * INK_FF }; D(&k_q8, na * INK_FF / 256, 1, 256, &a, sizeof a); }
       } else if (das && na >= (uint32_t)amin) {   // full 128-row tiles in assembly (k_moe_gu_as / k_moe_dn_as), the rest as before, on a second tiling
-        { struct { const uint32_t *c; uint32_t *tl, *ntl, *tl16, *ntl16; uint32_t thr; uint32_t *tl128, *ntl128; uint32_t amin; } a = { P_cnt, P_tlB, P_ntlB, P_tl16B, P_ntl16B, (uint32_t)thr, P_tl128, P_ntl128, (uint32_t)amin };
+        { struct { const uint32_t *c; uint32_t *tl, *ntl, *tl16, *ntl16; uint32_t thr; uint32_t *tl128, *ntl128; uint32_t amin, cap; const uint32_t *off; const float *gus, *dns; } a = { P_cnt, P_tlB, P_ntlB, P_tl16B, P_ntl16B, (uint32_t)thr, P_tl128, P_ntl128, (uint32_t)amin, nt128, P_off, y->gu_s, y->dn_s };
           GB(); D(&k_moe_tiles, 1, 1, 128, &a, sizeof a);
           struct { const int8_t *q; uint16_t *h; uint32_t n; } c = { P_xq, P_xh, T * INK_D }; D(&k_q2h, T * INK_D / 256, 1, 256, &c, sizeof c); GE(); }
         mma a_ = { y->gu, y->gu_s, P_off, P_lst, P_tlB, P_ntlB, P_xq, P_xd, NULL, 2 * INK_FF, INK_D, 1, P_xq2, P_xd2, (uint32_t)sw };

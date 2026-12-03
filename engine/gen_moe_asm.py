@@ -13,7 +13,8 @@ What decides the speed is the number of waves a compute unit runs at once (tools
 barriers and the LDS latencies are idle time. Hence: 181 VGPRs (the decode buffers alias the registers of the compute
 phase), and with WN = 8 one staging of the activations serves 16 waves (61 KB of LDS: 16 waves per CU instead of 8).
 
-args: W, escale, off, lst, tl, xh, xd, out, N, K, ntl      (xh: f16 [assignment][K], xd: f32 [assignment][K / 32])
+args: W, escale, off, lst, tl, xh, xd, out, N, K, ntl      (xh: f16 [assignment][K], xd: f32 [assignment][K / 32];
+      tl: the 16-byte tile records of k_moe_tiles; escale, off, ntl are not read)
 """
 import sys, os
 # Timing experiments (wrong results): MOE_VARS="x1:nowmma,nofmac;x16:nodec" adds the kernels k_moe_gu_x1, k_moe_dn_x1, ...
@@ -61,15 +62,6 @@ class Pending:
         if idx < 0: return
         e("\ts_waitcnt lgkmcnt(%d)" % sum(n for (_, n) in self.q[idx + 1:]))
         self.q = self.q[idx + 1:]
-
-def sload_vec(dst_s, base, idx_s, tmpv):
-    """dst_s = u32 at base[idx_s] (uniform): vector load of one address, first lane"""
-    e(f"\ts_lshl_b32 s46, {idx_s}, 2")
-    e(f"\ts_add_u32 s36, s{base}, s46")
-    e(f"\ts_addc_u32 s37, s{base + 1}, 0")
-    e(f"\tglobal_load_b32 v{tmpv}, v{VZ}, s[36:37]")
-    e("\ts_waitcnt vmcnt(0)")
-    e(f"\tv_readfirstlane_b32 {dst_s}, v{tmpv}")
 
 def lut_entry(x):
     """scale code x (register T(0)) -> byte tables LBlo, LBhi, HBlo, HBhi in T(10..13): the low / high bytes of the f16
@@ -275,34 +267,38 @@ def kernel(GU, sfx="as", exp=""):
         e("\ts_mov_b32 s20, 2304")           # rows per expert in the gate_up tensor (2 FF)
     else:
         e("\ts_load_b128 s[20:23], s[0:1], 0x40")
+    if "x0" in EXP: e("\ts_endpgm")           # knob: the launch of the workgroups alone
     e(f"\tv_and_b32 v{VT}, 0x3ff, v0")
     e(f"\tv_mov_b32 v{VZ}, 0")
     e("\ts_waitcnt lgkmcnt(0)")
-    sload_vec("s26", 22, "0", TMP)            # ntl[0]
-    e("\ts_cmp_ge_u32 s3, s26")
+    # the tile record: (rows - 1) << 23 | e << 16 | m0, first assignment (off[e] + m0; ~0: no tile), gate_up / down scale of e
+    e("\ts_lshl_b32 s46, s3, 4")
+    e("\ts_add_u32 s36, s12, s46")
+    e("\ts_addc_u32 s37, s13, 0")
+    e(f"\tglobal_load_b128 {vr(RA, 4)}, v{VZ}, s[36:37]")
+    # meanwhile: zeros, and the decode table: thread t builds the entry of the scale code t & 255
+    for r in range(ZERO, ZERO + 8): e(f"\tv_mov_b32 v{r}, 0")
+    for r in range(ACC, ACC + 64): e(f"\tv_mov_b32 v{r}, 0")
+    e(f"\tv_mov_b32 v{VC3}, 0x4200")          # 3.0 (f16)
+    e(f"\tv_and_b32 {T(0)}, 0xff, v{VT}")
+    e(f"\tv_lshlrev_b32 v{VS}, 4, {T(0)}")
+    lut_entry(T(0))
+    e(f"\tds_store_b128 v{VS}, {vr(TMP + 10, 4)} offset:{LUTOFF}")
+    e("\ts_waitcnt vmcnt(0)")
+    e(f"\tv_readfirstlane_b32 s27, v{RA + 1}")            # first assignment of the tile in lst
+    e("\ts_cmp_eq_u32 s27, -1")
     e(f"\ts_cbranch_scc1 .Lend_{name}")
-    sload_vec("s25", 12, "s3", TMP)           # tv = tl[tile]
-    e("\ts_and_b32 s26, s25, 0xffff")         # m0
+    e(f"\tv_readfirstlane_b32 s25, v{RA}")
+    e(f"\tv_readfirstlane_b32 s28, v{RA + (2 if GU else 3)}")   # escale[e] (bits)
     e("\ts_lshr_b32 s50, s25, 23")
     e("\ts_add_u32 s50, s50, 1")              # rows of the tile
     for x in EXP:
         if x.startswith("rows="): e(f"\ts_mov_b32 s50, {int(x[5:])}")     # knob: timing of a partial tile
     e("\ts_lshr_b32 s25, s25, 16")
     e("\ts_and_b32 s25, s25, 0x7f")           # e
-    sload_vec("s27", 8, "s25", TMP)           # off[e]
-    e("\ts_add_u32 s27, s27, s26")            # first assignment of the tile in lst
-    sload_vec("s28", 6, "s25", TMP)           # escale[e] (bits)
     e("\ts_lshr_b32 s24, s21, 6")             # nb = K / 64
     e(f"\ts_lshl_b32 s43, s2, {LC2 if GU else LC2 + 1}")   # n0 (gate_up: C / 2 gate columns per tile, and the matching up columns)
     e("\ts_lshl_b32 s44, s20, 2")             # N * 4
-    for r in range(ZERO, ZERO + 8): e(f"\tv_mov_b32 v{r}, 0")
-    for r in range(ACC, ACC + 64): e(f"\tv_mov_b32 v{r}, 0")
-    # decode table: thread t builds the entry of the scale code t & 255
-    e(f"\tv_mov_b32 v{VC3}, 0x4200")          # 3.0 (f16)
-    e(f"\tv_and_b32 {T(0)}, 0xff, v{VT}")
-    e(f"\tv_lshlrev_b32 v{VS}, 4, {T(0)}")
-    lut_entry(T(0))
-    e(f"\tds_store_b128 v{VS}, {vr(TMP + 10, 4)} offset:{LUTOFF}")
     # activation rows: thread t stages piece t % AT of row t / AT; rr = lst[off[e] + m0 + t / AT]
     e(f"\tv_lshrrev_b32 {T(0)}, {LAT}, v{VT}")          # r
     e(f"\tv_and_b32 {T(1)}, {AT - 1}, v{VT}")           # piece
@@ -400,6 +396,7 @@ def kernel(GU, sfx="as", exp=""):
     e(f"\tv_mov_b32 v{PC2}, 0x07030602")
     e("\ts_waitcnt lgkmcnt(0)")
     e("\ts_barrier")                         # the decode table is visible to every wave
+    if "x1" in EXP: e("\ts_waitcnt vmcnt(0)"); e("\ts_endpgm")   # knob: launch + prologue
     e(f".Lloop_{name}:")
     block()
     e("\ts_sub_u32 s42, s42, 1")
