@@ -1563,3 +1563,50 @@ HD_KERNEL HD_BLOCK(256) void k_ctl_o_b(const f32 *cur, const f32 *msg, const bf1
   const f32 c = cur[n], m = msg[n];
   out[n] = __builtin_fmaf(-c, fo, __builtin_fmaf(ga, m, c));
 }
+
+// ======================================================================== prefill: parallel short conv (+ fused combine / residual)
+// The causal conv only depends on the INPUTS of the 3 previous tokens, so tokens are independent: grid
+// (C / 256, ceil(T / 32)), a thread = one channel x 32 tokens, rolling window started 3 tokens before its tile
+// (from the conv state for the first tile). Tile 0 also writes the new state (it is the only reader of the old one).
+// x(t) = cur[t * ldc + c], or, when dn != null, the MoE combine of token t (same expression as k_combine_b).
+// out[t * C + c] = conv(x) (same expression as k_conv_b), + res[t * C + c] when res != null (same as k_add).
+struct convp_args { const f32 *cur, *w, *dyn; f32 *st, *out; const f32 *dn, *ew, *res; u32 C, nh, T, ldc, ldd; };
+HD_DEV f32 convp_x(const convp_args &a, u32 c, i32 t) {
+  if (t < 0) return a.st[c * 3 + (u32)(t + 3)];
+  if (a.dn) {
+    const f32 *d = a.dn + (u64)t * INK_TOPK * INK_D, *ww = a.ew + (u32)t * INK_TOPK;
+    f32 o = d[c] * ww[0];
+    for (u32 e = 1; e < INK_TOPK; e++) o = o + d[e * INK_D + c] * ww[e];
+    return o;
+  }
+  return a.cur[(u64)t * a.ldc + c];
+}
+HD_KERNEL HD_BLOCK(256) void k_conv_p(convp_args a) {
+  constexpr u32 TT = 32;
+  const u32 c = bid() * 256 + tid();
+  if (c >= a.C) return;
+  const i32 t0 = (i32)(bidy() * TT), t1 = t0 + (i32)TT < (i32)a.T ? t0 + (i32)TT : (i32)a.T;
+  const f32 w0 = a.w[c * 4 + 0], w1 = a.w[c * 4 + 1], w2 = a.w[c * 4 + 2], w3 = a.w[c * 4 + 3];
+  const u32 h = a.dyn ? c / (a.C / a.nh) : 0;
+  f32 x0 = convp_x(a, c, t0 - 3), x1 = convp_x(a, c, t0 - 2), x2 = convp_x(a, c, t0 - 1);
+  for (i32 t = t0; t < t1; t++) {
+    const f32 x3 = convp_x(a, c, t);
+    f32 o = 0;
+    o += x0 * w0; o += x1 * w1; o += x2 * w2; o += x3 * w3;
+    f32 n = 5.0f;
+    if (a.dyn) {
+      const f32 *dd = a.dyn + (u64)t * a.ldd + h * 4;
+      o += x3 * dd[0]; o += x2 * dd[1]; o += x1 * dd[2]; o += x0 * dd[3];
+      n = 9.0f;
+    }
+    f32 r = (x3 + o) * (1.0f / __builtin_sqrtf(n));
+    if (a.res) { const f32 rv = a.res[(u64)t * a.C + c]; asm("" : "+v"(r)); r = rv + r; }
+    a.out[(u64)t * a.C + c] = r;
+    x0 = x1; x1 = x2; x2 = x3;
+  }
+  if (bidy() == 0) {   // new state = inputs of the last 3 tokens (old state entries when T < 3)
+    const i32 T = (i32)a.T;
+    const f32 n0 = convp_x(a, c, T - 3), n1 = convp_x(a, c, T - 2), n2 = convp_x(a, c, T - 1);
+    a.st[c * 3 + 0] = n0; a.st[c * 3 + 1] = n1; a.st[c * 3 + 2] = n2;
+  }
+}
