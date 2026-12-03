@@ -40,6 +40,7 @@ NPU_CU=1 NPU_SHARE=1 NPU_ADD=0 ./build/npu1 ~/npu/lb/b16777216/lb.pdi ~/npu/lb/b
 | Fixed cost of a run (submit to completion) | 60-100 us (a GPU dispatch + barrier: 0.43 us) |
 | One stream, DRAM -> shim -> mem tile -> shim -> DRAM | 16 MiB in 1.4 ms: ~12 GB/s (checked with new data at every run) |
 | One core, int8 x int8 -> int32 (`aie::mmul<8,8,8>`, operands in registers) | **0.93 T MAC/s**: one 512-MAC product per 1.8 GHz cycle. 32 cores: 29.7 T MAC/s, the announced 58 TOPS, and as much as the GPU's WMMA peak (28.7) |
+| One core, real GEMM tiles fed by a stream (`npu/designs/gm.cc`, `build/npu2`: C[32][64] = A[32][256] x B[256][64] per call, operands re-sent for every tile) | 256 tiles in 1.12 ms, all results correct: 0.119 T MAC/s, input 5.6 GB/s. Feed-bound (13 % of the core's peak): 21 MACs per streamed byte. The 1-tile design returns zeros (not understood) |
 | CPU caches | **not seen by the NPU's DMA** |
 
 The cache trap: a line the CPU still holds in its caches is not read by the device (it reads the old DRAM content) and
@@ -82,5 +83,17 @@ address high (low 16 bits), ...
   scales applied per 16-wide step). It changes every hash of the engine, costs VALU work on the GPU, and the gain is
   bounded by the experts' share (45 % of the prefill) minus the 5-9 % of the IOMMU. Not started: a decision for the
   owner of the "bit-identical" rule.
+
+## Fast mode (`INK_FAST=1`, results close instead of bit-identical; acceptance `./ink-fast`)
+
+It removes the exactness block. What remains to make the NPU pay, in order:
+1. MACs per streamed byte: keep the activation rows in the cores and stream each expert's weights once, to several
+   cores at a time (128 MACs per byte and per core at 64 rows; 0.7 T MAC/s per core at 5.6 GB/s on paper).
+2. The scales: one per 32 activations and one per 16 weights, so integer accumulation over K is not the same sum.
+   Either bf16 operands on the NPU (weights exact in bf16, activations rounded to 8 bits: to be accepted by
+   `./ink-fast` first, simulated on the GPU), or int16 weights. Rate of the bf16 product on a core: not measured.
+3. Outputs back to the GPU, and the split of the expert tiles between the two devices.
+GPU-only bound of the fast mode on the experts (timing knobs, assembly path): no per-block scale +5 % on pp2048,
+no decode at all +15 % (needs operands 2-4x larger in memory: not reachable).
 
 Designs: `npu/designs/` (`lb_gen.py` loopback, `mb.cc` + `mb_gen.py` MAC bench, run with `NPU_N=<iterations>`).
