@@ -123,3 +123,13 @@ HD_KERNEL HD_BLOCK(256) void k_mega2(u32 *go, u32 *fin, u32 ncy, u32 G, u32 sl, 
   if (a == 1.2345f) *go = 0;
 }
 HD_KERNEL HD_BLOCK(256) void k_nop(u32 *go, u32 nw) { f32 a = (f32)tid(); for (u32 i = 0; i < nw; i++) a = __builtin_fmaf(a, 1.0001f, 0.5f); if (a == 1.2345f) *go = 0; }
+
+// streaming read: workgroup b reads vectors [b * per, (b + 1) * per) of p (16 bytes each), thread t the vectors t + 256 j
+HD_KERNEL HD_BLOCK(256) void k_rd(const u32x4 *p, u32 *out, u32 per) {
+  const u32x4 *q = p + (u64)bid() * per;
+  u32x4 s = {0, 0, 0, 0};
+  for (u32 j = tid(); j < per; j += 1024) { s ^= q[j]; s ^= q[j + 256]; s ^= q[j + 512]; s ^= q[j + 768]; }   // per % 1024 == 0: every vector once
+  out[bid() * 256 + tid()] = s.x ^ s.y ^ s.z ^ s.w;
+}
+// CPU round trip: writes 2304 floats (in + 1)
+HD_KERNEL HD_BLOCK(256) void k_rt(const f32 *in, f32 *out) { for (u32 i = tid(); i < 2304; i += 256) out[i] = in[i] + 1.0f; }

@@ -88,3 +88,6 @@ $(B)/wbench3: tools/wbench3.c $(B)/libhalo.a
 
 $(B)/wbench4: tools/wbench4.c $(B)/libhalo.a
 	$(CC) $(CFLAGS) $< -L$(B) -lhalo -lm -o $@
+
+$(B)/wbench5: tools/wbench5.c $(B)/libhalo.a
+	$(CC) $(CFLAGS) -mavx512f $< -L$(B) -lhalo -lm -lpthread -o $@
