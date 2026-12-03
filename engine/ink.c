@@ -171,6 +171,7 @@ static hd_kernel k_embed, k_rmsnorm, k_mix, k_control, k_mv_bf16, k_mv_f32, k_co
                  k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax, k_ctl_h, k_ctl_o, k_head_q, k_head_s1, k_head_t1, k_head_s2, k_head_t, k_head_x, k_mv_p12, k_mv_p12x, k_xperm,
                  k_embed_b, k_rmsnorm_b, k_mix_b, k_control_b, k_gemm_bf16, k_mv_f32_b, k_conv_b, k_prep_b, k_attn_b, k_gate_b,
                  k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as, k_conv_p, k_router_mm, k_sort_count, k_sort_scan, k_sort_scatter, k_ctl_o_t, k_moe_gu_nv, k_moe_gu_nv16, k_rmsnorm_bb, k_prep_m, k_attn_m, k_attn_mg, k_argmax_m, k_cand_m, k_gemm_sk16, k_gemm_sk32, k_gemm_sk64, k_gemm_skp16, k_gemm_skp32, k_gemm_skp64, k_situ_q8, k_comb_conv, k_attn_m3s, k_attn_m3f, k_fa_d, k_tab_d, k_q2h, k_moe_dn_as, k_moe_gu_as;
+static hd_kernel k_moex[8][2]; static int n_moex;
 // INK_PROF: per-kernel GPU time (timestamp after every dispatch)
 static uint64_t *prof_ts; static const char *prof_nm[65536]; static int prof_n = -1;
 // GB()..GE(): the dispatches in between are independent (no barrier between them, they overlap on the GPU)
@@ -772,6 +773,10 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
         mma a_ = { y->gu, y->gu_s, P_off, P_lst, P_tlB, P_ntlB, P_xq, P_xd, NULL, 2 * INK_FF, INK_D, 1, P_xq2, P_xd2, (uint32_t)sw };
         struct { const void *w; const float *s; const uint32_t *off, *lst, *tl; const uint16_t *xh; const float *xd; int8_t *oq; float *od; uint16_t *oh; uint32_t k, pad; const uint32_t *ntl; } b =
           { y->gu, y->gu_s, P_off, P_lst, P_tl128, P_xh, P_xd, P_xq2, P_xd2, P_xh2, INK_D, 0, P_ntl128 };
+        if (n_moex) { static int8_t *xq; static float *xd; static uint16_t *xh;
+          if (!xq) { xq = dalloc((size_t)PT * INK_TOPK * INK_FF); xd = dalloc((size_t)PT * INK_TOPK * (INK_FF / 32) * 4); xh = dalloc((size_t)PT * INK_TOPK * INK_FF * 2 + 64); }
+          __typeof__(b) c = b; c.oq = xq; c.od = xd; c.oh = xh;
+          for (int i = 0; i < n_moex; i++) D(&k_moex[i][0], INK_FF / 64, na / 128, 256, &c, sizeof c); }
         GB(); D(&k_moe_gu_as, INK_FF / 64, na / 128, 256, &b, sizeof b);
         DT(&k_moe_gu_nv, mt, INK_FF / 64, &a_);
         a_.tl = P_tl16B; a_.ntl = P_ntl16B; DT(&k_moe_gu_nv16, mt16, INK_FF / 128, &a_); GE();
@@ -785,6 +790,9 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
         mma a_ = { y->dn, y->dn_s, P_off, P_lst, P_tlB, P_ntlB, P_xq2, P_xd2, P_dn, INK_D, INK_FF, 0, NULL, NULL, (uint32_t)sw };
         struct { const void *w; const float *s; const uint32_t *off, *lst, *tl; const uint16_t *xh; const float *xd; float *out; uint32_t n, k; const uint32_t *ntl; } b =
           { y->dn, y->dn_s, P_off, P_lst, P_tl128, P_xh2, P_xd2, P_dn, INK_D, INK_FF, P_ntl128 };
+        if (n_moex) { static float *xo; if (!xo) xo = dalloc((size_t)PT * INK_TOPK * INK_D * 4);
+          __typeof__(b) c = b; c.out = xo;
+          for (int i = 0; i < n_moex; i++) D(&k_moex[i][1], INK_D / 128, na / 128, 256, &c, sizeof c); }
         GB(); D(&k_moe_dn_as, INK_D / 128, na / 128, 256, &b, sizeof b);
         DT(kxp, mt, INK_D / 128, &a_);
         a_.tl = P_tl16B; a_.ntl = P_ntl16B; DT(&k_moe_mm_nv16, mt16, INK_D / 256, &a_); GE();
@@ -1175,6 +1183,12 @@ int main(int argc, char **argv) {
     hd_code *ac = hd_load(dev, ap);
     if (hd_kernel_get(ac, "k_gemm_as", &k_gemm_as)) DIE("kernel k_gemm_as missing in %s", ap);
     if (hd_kernel_get(ac, "k_moe_dn_as", &k_moe_dn_as) || hd_kernel_get(ac, "k_moe_gu_as", &k_moe_gu_as)) DIE("kernel k_moe_*_as missing in %s", ap);
+    if (getenv("INK_MOE_X")) {   // timing variants of the assembly expert GEMM (MOE_VARS of gen_moe_asm.py), run on scratch outputs
+      char b[256]; snprintf(b, sizeof b, "%s", getenv("INK_MOE_X"));
+      for (char *t = strtok(b, ","); t && n_moex < 8; t = strtok(NULL, ","), n_moex++) {
+        char nm[64]; snprintf(nm, 64, "k_moe_gu_%s", t); if (hd_kernel_get(ac, nm, &k_moex[n_moex][0])) DIE("kernel %s missing", nm);
+        snprintf(nm, 64, "k_moe_dn_%s", t); if (hd_kernel_get(ac, nm, &k_moex[n_moex][1])) DIE("kernel %s missing", nm); }
+    }
   }
   if (!getenv("INK_HEAD_FULL")) {   // int8 screening copy of the lm_head
     struct { const void *w; uint8_t *h, *l; float *sc, *bd1, *bd2; float ql; } a = { lm_head, head_h, head_l, head_sc, head_bd1, head_bd, 127.0f };

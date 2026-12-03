@@ -12,7 +12,10 @@ needs scratch for it), no zeroing of the partial accumulators (the first WMMA of
 args: W, escale, off, lst, tl, xh, xd, out, N, K, ntl      (xh: f16 [assignment][K], xd: f32 [assignment][K / 32])
 """
 import sys, os
-EXP = set(os.environ.get("MOE_EXP", "").split(","))   # timing experiments (wrong results): nowmma, nodec, nofmac, nobar, nopre, nostore, nofrag
+# Timing experiments (wrong results): MOE_VARS="x1:nowmma,nofmac;x2:nodec" adds the kernels k_moe_gu_x1, k_moe_dn_x1, ...
+# built with those knobs; INK_MOE_X=x1,x2 runs them before the real kernels on scratch outputs (the routing is unchanged:
+# knobs applied to the real kernels change the results, hence the routing of the next layers and the number of full tiles).
+EXP = set()
 
 BK = 64
 ROWB = (BK + 8) * 2          # 144 bytes per LDS row
@@ -20,7 +23,8 @@ BOFF = 128 * ROWB            # B tile
 XOFF = 2 * BOFF              # xd of the block: [half][slot] f32, slot(r) = (r & ~15) + (r & 1) * 8 + ((r & 15) >> 1)
 ROFF = XOFF + 1024           # output row of each tile row, same slot order
 ROFF2 = ROFF + 512           # the same in plain row order (gate_up epilogue)
-LDS = ROFF2 + 512
+LUTOFF = ROFF2 + 512         # decode tables of the 256 scale codes: 4 dwords each (see lut_entry)
+LDS = LUTOFF + 4096
 LE = 129                     # row stride (f32) of the epilogue tile, as moe_mm's Ep
 NVB = 36
 
@@ -55,78 +59,93 @@ def sload_vec(dst_s, base, idx_s, tmpv):
     e(f"\tv_readfirstlane_b32 {dst_s}, v{tmpv}")
 
 def prefetch_a(sa, sx):
+    va = VZ if "noprea" in EXP else VGA    # noprea / nopreb: every thread loads the same bytes (finite values, no traffic)
+    if "noprea" in EXP: sa = 14
     for c in range(4):
-        e(f"\tglobal_load_b128 {vr(RA + c * 4, 4)}, v{VGA}, s[{sa}:{sa + 1}] offset:{c * 16}")
+        e(f"\tglobal_load_b128 {vr(RA + c * 4, 4)}, v{va}, s[{sa}:{sa + 1}] offset:{c * 16}")
     e(f"\tglobal_load_b32 v{RX}, v{VXD}, s[{sx}:{sx + 1}]")
 
 def prefetch_b(st, sb):
     rq, rs = (RQ, RS) if st == 0 else (RQ2, RS2)
-    e(f"\tglobal_load_b128 {vr(rq, 4)}, v{VGB}, s[{sb}:{sb + 1}] offset:4")
-    e(f"\tglobal_load_u16 v{rs}, v{VRR}, s[{sb}:{sb + 1}]")   # VRR = scale offset after the prologue
+    vb, vs = (VZ, VZ) if "nopreb" in EXP else (VGB, VRR)
+    if "nopreb" in EXP or "preb0" in EXP: sb = 4       # preb0: every block reads the weights of block 0 of its own rows
+    if "nosc" in EXP: vs = VZ                       # the scale load of every thread at one address
+    if "noq" in EXP: vb = VZ                        # the nibble load of every thread at one address
+    e(f"\tglobal_load_b128 {vr(rq, 4)}, v{vb}, s[{sb}:{sb + 1}] offset:{0 if 'balign' in EXP else 4}")
+    e(f"\tglobal_load_u16 v{rs}, v{vs}, s[{sb}:{sb + 1}]")   # VRR = scale offset after the prologue
+
+PC1, PC2 = 255, TMP + 14     # byte selectors of the f16 pairs (constants of the loop)
+
+def lut_entry(x):
+    """scale code x (register T(0)) -> byte tables LBlo, LBhi, HBlo, HBhi in T(10..13): the low / high bytes of the f16
+    values {0, s, 2s, 3s, 4s, 6s, 8s, 12s} indexed by the magnitude code (s or 3s with an exponent bump)"""
+    x, e4, m3, s16, t16, nz, sl, sh, tl, th, LBlo, LBhi, HBlo, HBhi, tmp = [T(k) for k in range(15)]
+    e(f"\tv_bfe_u32 {e4}, {x}, 3, 4")
+    e(f"\tv_and_b32 {m3}, 7, {x}")
+    # normal: ((e4 + 7) << 10) | (m3 << 7); e4 == 0: m3 * 2^-10 as f16 (high byte from a table); 0x7f: 0
+    e(f"\tv_add_nc_u32 {s16}, 7, {e4}")
+    e(f"\tv_lshlrev_b32 {s16}, 10, {s16}")
+    e(f"\tv_lshlrev_b32 {tmp}, 7, {m3}")
+    e(f"\tv_or_b32 {s16}, {s16}, {tmp}")
+    e(f"\tv_mov_b32 {tmp}, 0x1a181400")
+    e(f"\tv_mov_b32 {t16}, 0x1f1e1d1c")
+    e(f"\tv_perm_b32 {tmp}, {t16}, {tmp}, {m3}")
+    e(f"\tv_and_b32 {tmp}, 0xff, {tmp}")
+    e(f"\tv_lshlrev_b32 {tmp}, 8, {tmp}")
+    e(f"\tv_cmp_eq_u32 vcc_lo, 0, {e4}")
+    e(f"\tv_cndmask_b32 {s16}, {s16}, {tmp}, vcc_lo")
+    e(f"\tv_cmp_eq_u32 vcc_lo, 0x7f, {x}")
+    e(f"\tv_cndmask_b32 {s16}, {s16}, v{VZ}, vcc_lo")
+    e(f"\tv_mul_f16 {t16}, {s16}, v{VC3}")            # 3 s, exact
+    e(f"\tv_and_b32 {t16}, 0xffff, {t16}")
+    e(f"\tv_cmp_eq_u32 vcc_lo, 0, {s16}")
+    e(f"\tv_cndmask_b32 {nz}, -1, v{VZ}, vcc_lo")
+    e(f"\tv_and_b32 {sl}, 0xff, {s16}")
+    e(f"\tv_lshrrev_b32 {sh}, 8, {s16}")
+    e(f"\tv_and_b32 {tl}, 0xff, {t16}")
+    e(f"\tv_lshrrev_b32 {th}, 8, {t16}")
+    for (lo, hi, a_, b_, addlo, addhi) in ((LBlo, LBhi, sl, tl, None, None), (HBlo, HBhi, sh, th, 0x00040000, 0x080C0408)):
+        e(f"\tv_lshlrev_b32 {tmp}, 8, {a_}")
+        e(f"\tv_lshl_or_b32 {lo}, {a_}, 16, {tmp}")
+        e(f"\tv_lshl_or_b32 {lo}, {b_}, 24, {lo}")
+        e(f"\tv_lshl_or_b32 {hi}, {a_}, 16, {a_}")
+        e(f"\tv_lshlrev_b32 {tmp}, 8, {b_}")
+        e(f"\tv_or_b32 {hi}, {hi}, {tmp}")
+        e(f"\tv_lshl_or_b32 {hi}, {b_}, 24, {hi}")
+        if addlo is not None:
+            e(f"\tv_add_nc_u32 {lo}, {addlo:#x}, {lo}")
+            e(f"\tv_add_nc_u32 {hi}, {addhi:#x}, {hi}")
+            e(f"\tv_and_b32 {lo}, {lo}, {nz}")
+            e(f"\tv_and_b32 {hi}, {hi}, {nz}")
 
 def decode(st):
+    """weight set st (two sub-blocks: 4 dwords of nibbles, 2 scale bytes) -> BP: 16 dwords of f16 pairs.
+    The byte tables of a sub-block come from the LDS table of its scale code (built once per workgroup)."""
     if "nodec" in EXP: return
-    """weight set st (two sub-blocks: 4 dwords of nibbles, 2 scale bytes) -> BP: 16 dwords of f16 pairs"""
     RQ_, RS_ = (RQ, RS) if st == 0 else (RQ2, RS2)
-    x, e4, m3, s16, t16, nz, sl, sh, tl, th, LBlo, LBhi, HBlo, HBhi, tmp = [T(k) for k in range(15)]
-    src, mag, sg, lob, hib = x, e4, m3, s16, t16     # (dead once the byte tables are built)
+    t, mag, sg, lob, hib, ad = [T(k) for k in range(8, 14)]
     for sb in range(2):
-        q0, q1 = f"v{RQ_ + 2 * sb}", f"v{RQ_ + 2 * sb + 1}"
-        e(f"\tv_bfe_u32 {x}, v{RS_}, {8 * sb}, 8")
-        e(f"\tv_bfe_u32 {e4}, {x}, 3, 4")
-        e(f"\tv_and_b32 {m3}, 7, {x}")
-        # normal: ((e4 + 7) << 10) | (m3 << 7); e4 == 0: m3 * 2^-10 as f16 (high byte from a table); 0x7f: 0
-        e(f"\tv_add_nc_u32 {s16}, 7, {e4}")
-        e(f"\tv_lshlrev_b32 {s16}, 10, {s16}")
-        e(f"\tv_lshlrev_b32 {tmp}, 7, {m3}")
-        e(f"\tv_or_b32 {s16}, {s16}, {tmp}")
-        e(f"\tv_mov_b32 {tmp}, 0x1a181400")
-        e(f"\tv_mov_b32 {t16}, 0x1f1e1d1c")
-        e(f"\tv_perm_b32 {tmp}, {t16}, {tmp}, {m3}")
-        e(f"\tv_and_b32 {tmp}, 0xff, {tmp}")
-        e(f"\tv_lshlrev_b32 {tmp}, 8, {tmp}")
-        e(f"\tv_cmp_eq_u32 vcc_lo, 0, {e4}")
-        e(f"\tv_cndmask_b32 {s16}, {s16}, {tmp}, vcc_lo")
-        e(f"\tv_cmp_eq_u32 vcc_lo, 0x7f, {x}")
-        e(f"\tv_cndmask_b32 {s16}, {s16}, v{VZ}, vcc_lo")
-        e(f"\tv_mul_f16 {t16}, {s16}, v{VC3}")            # 3 s, exact
-        e(f"\tv_and_b32 {t16}, 0xffff, {t16}")
-        e(f"\tv_cmp_eq_u32 vcc_lo, 0, {s16}")
-        e(f"\tv_cndmask_b32 {nz}, -1, v{VZ}, vcc_lo")
-        e(f"\tv_and_b32 {sl}, 0xff, {s16}")
-        e(f"\tv_lshrrev_b32 {sh}, 8, {s16}")
-        e(f"\tv_and_b32 {tl}, 0xff, {t16}")
-        e(f"\tv_lshrrev_b32 {th}, 8, {t16}")
-        # byte tables indexed by the magnitude code: {0, s, 2s, 3s, 4s, 6s, 8s, 12s} = s or 3s with an exponent bump
-        for (lo, hi, a_, b_, addlo, addhi) in ((LBlo, LBhi, sl, tl, None, None), (HBlo, HBhi, sh, th, 0x00040000, 0x080C0408)):
-            e(f"\tv_lshlrev_b32 {tmp}, 8, {a_}")
-            e(f"\tv_lshl_or_b32 {lo}, {a_}, 16, {tmp}")
-            e(f"\tv_lshl_or_b32 {lo}, {b_}, 24, {lo}")
-            e(f"\tv_lshl_or_b32 {hi}, {a_}, 16, {a_}")
-            e(f"\tv_lshlrev_b32 {tmp}, 8, {b_}")
-            e(f"\tv_or_b32 {hi}, {hi}, {tmp}")
-            e(f"\tv_lshl_or_b32 {hi}, {b_}, 24, {hi}")
-            if addlo is not None:
-                e(f"\tv_add_nc_u32 {lo}, {addlo:#x}, {lo}")
-                e(f"\tv_add_nc_u32 {hi}, {addhi:#x}, {hi}")
-                e(f"\tv_and_b32 {lo}, {lo}, {nz}")
-                e(f"\tv_and_b32 {hi}, {hi}, {nz}")
+        e(f"\tv_bfe_u32 {ad}, v{RS_}, {8 * sb}, 8")
+        e(f"\tv_lshlrev_b32 {ad}, 4, {ad}")
+        e(f"\tds_load_b128 {vr(TMP + 4 * sb, 4)}, {ad} offset:{LUTOFF}")
+    e("\ts_waitcnt lgkmcnt(0)")
+    for sb in range(2):
+        LBlo, LBhi, HBlo, HBhi = [T(4 * sb + k) for k in range(4)]
         for c in range(4):
-            q = q0 if c % 2 == 0 else q1
-            if c < 2: e(f"\tv_and_b32 {src}, 0x0f0f0f0f, {q}")
+            q = f"v{RQ_ + 2 * sb + c % 2}"
+            if c < 2:
+                e(f"\tv_and_b32 {mag}, 0x07070707, {q}")
+                e(f"\tv_lshlrev_b32 {t}, 4, {q}")
+                e(f"\tv_and_b32 {sg}, 0x80808080, {t}")
             else:
-                e(f"\tv_lshrrev_b32 {src}, 4, {q}")
-                e(f"\tv_and_b32 {src}, 0x0f0f0f0f, {src}")
-            e(f"\tv_and_b32 {mag}, 0x07070707, {src}")
-            e(f"\tv_and_b32 {sg}, 0x08080808, {src}")
-            e(f"\tv_lshlrev_b32 {sg}, 4, {sg}")
+                e(f"\tv_lshrrev_b32 {t}, 4, {q}")
+                e(f"\tv_and_b32 {mag}, 0x07070707, {t}")
+                e(f"\tv_and_b32 {sg}, 0x80808080, {q}")
             e(f"\tv_perm_b32 {lob}, {LBhi}, {LBlo}, {mag}")
             e(f"\tv_perm_b32 {hib}, {HBhi}, {HBlo}, {mag}")
             e(f"\tv_or_b32 {hib}, {hib}, {sg}")
-            e(f"\tv_mov_b32 {tmp}, 0x05010400")
-            e(f"\tv_perm_b32 v{BP + sb * 8 + c * 2}, {hib}, {lob}, {tmp}")
-            e(f"\tv_mov_b32 {tmp}, 0x07030602")
-            e(f"\tv_perm_b32 v{BP + sb * 8 + c * 2 + 1}, {hib}, {lob}, {tmp}")
+            e(f"\tv_perm_b32 v{BP + sb * 8 + c * 2}, {hib}, {lob}, v{PC1}")
+            e(f"\tv_perm_b32 v{BP + sb * 8 + c * 2 + 1}, {hib}, {lob}, v{PC2}")
 
 def load_a(st, p, kk):
     if "nofrag" in EXP: return
@@ -200,8 +219,10 @@ def block(st):
                     for v in range(8):
                         if "nofmac" not in EXP: e(f"\tv_fmac_f32 v{acc(2 * p + q, j) + v}, v{part(q, j) + v}, v{XS + q * 8 + v}")
 
-def kernel(GU):
-  name = "k_moe_gu_as" if GU else "k_moe_dn_as"
+def kernel(GU, sfx="as", exp=""):
+  global EXP
+  EXP = set(exp.split(","))
+  name = ("k_moe_gu_" if GU else "k_moe_dn_") + sfx
   KA = 96 if GU else 80
   if 1:
     e("\t.text")
@@ -235,6 +256,11 @@ def kernel(GU):
     e(f"\tv_mov_b32 v{VC3}, 0x4200")          # 3.0 (f16)
     for r in range(ZERO, ZERO + 8): e(f"\tv_mov_b32 v{r}, 0")
     for r in range(ACC, ACC + 64): e(f"\tv_mov_b32 v{r}, 0")
+    # decode table: thread t builds the entry of the scale code t
+    e(f"\tv_mov_b32 {T(0)}, v{VT}")
+    lut_entry(T(0))
+    e(f"\tv_lshlrev_b32 {T(14)}, 4, v{VT}")
+    e(f"\tds_store_b128 {T(14)}, {vr(TMP + 10, 4)} offset:{LUTOFF}")
     # rows: rr = lst[off[e] + m0 + t / 2]
     e(f"\tv_lshrrev_b32 {T(0)}, 1, v{VT}")              # r = t / 2
     e(f"\tv_and_b32 {T(1)}, 1, v{VT}")                  # t % 2
@@ -285,6 +311,9 @@ def kernel(GU):
     # scale address = VGB + 16 - 16 - (t % 2) * 14 -> precompute VGS = VGB - (t % 2) * 14 and load with offset 0
     e(f"\tv_mul_u32_u24 {T(5)}, 14, {T(1)}")
     e(f"\tv_sub_nc_u32 v{VRR}, v{VGB}, {T(5)}")          # VRR reused as the scale offset (rows are in LDS now)
+    if "balign" in EXP:                              # timing: both weight loads at 64-byte aligned addresses of the same lines
+        e(f"\tv_and_b32 v{VGB}, 0xffffffc0, v{VGB}")
+        e(f"\tv_and_b32 v{VRR}, 0xffffffc0, v{VRR}")
     # B base = W + (e * N + n0) * bytes per row
     e("\ts_mul_i32 s47, s25, s20")
     e("\ts_add_u32 s47, s47, s43")
@@ -320,6 +349,10 @@ def kernel(GU):
     e("\ts_addc_u32 s35, s17, 0")
     e("\ts_mov_b32 s29, 1")
     e("\ts_lshr_b32 s42, s24, 1")             # two blocks per iteration (K / 64 is even)
+    e(f"\tv_mov_b32 v{PC1}, 0x05010400")
+    e(f"\tv_mov_b32 v{PC2}, 0x07030602")
+    e("\ts_waitcnt lgkmcnt(0)")
+    e("\ts_barrier")                         # the decode table is visible to every wave
     e(f".Lloop_{name}:")
     block(0)
     block(1)
@@ -476,7 +509,7 @@ def kernel(GU):
     e("\t.rodata")
     e("\t.p2align 6")
     e(f"\t.amdhsa_kernel {name}")
-    for k, v in [("group_segment_fixed_size", LDS), ("private_segment_fixed_size", 0), ("kernarg_size", KA),
+    for k, v in [("group_segment_fixed_size", lds_of(EXP)), ("private_segment_fixed_size", 0), ("kernarg_size", KA),
                  ("user_sgpr_count", 2), ("user_sgpr_kernarg_segment_ptr", 1), ("wavefront_size32", 1),
                  ("system_sgpr_workgroup_id_x", 1), ("system_sgpr_workgroup_id_y", 1), ("system_vgpr_workitem_id", 0),
                  ("next_free_vgpr", NVGPR), ("next_free_sgpr", NSGPR), ("reserve_vcc", 1),
@@ -488,14 +521,19 @@ def kernel(GU):
 
     return name
 
-def meta(name, ka, sizes):
+def lds_of(exp):   # knob lds=N: declared LDS size (timing: out-of-range LDS accesses are dropped)
+    for x in exp:
+        if x.startswith("lds="): return int(x[4:])
+    return LDS
+
+def meta(name, ka, sizes, exp=()):
     m = "  - .args:\n"
     off = 0
     for sz in sizes:
         if sz == 8: m += f"      - .address_space: global\n        .offset: {off}\n        .size: 8\n        .value_kind: global_buffer\n"
         else: m += f"      - .offset: {off}\n        .size: 4\n        .value_kind: by_value\n"
         off += sz
-    return m + f"""    .group_segment_fixed_size: {LDS}
+    return m + f"""    .group_segment_fixed_size: {lds_of(exp)}
     .kernarg_segment_align: 8
     .kernarg_segment_size: {ka}
     .max_flat_workgroup_size: 256
@@ -510,9 +548,11 @@ def meta(name, ka, sizes):
 
 kernel(0)
 kernel(1)
+VARS = [v.split(":") for v in os.environ.get("MOE_VARS", "").split(";") if v]
+for (n_, x_) in VARS: kernel(0, n_, x_); kernel(1, n_, x_)
 # the scale bytes: the placeholder load uses the scale offset register (VRR after the prologue)
 text = "\n".join(out) + "\n"
-META = meta("k_moe_dn_as", 80, [8] * 8 + [4, 4, 8]) + meta("k_moe_gu_as", 96, [8] * 10 + [4, 4, 8])
+META = "".join(meta("k_moe_dn_" + n_, 80, [8] * 8 + [4, 4, 8], x_.split(",")) + meta("k_moe_gu_" + n_, 96, [8] * 10 + [4, 4, 8], x_.split(",")) for (n_, x_) in [["as", ""]] + VARS)
 if __name__ == "__main__":
     open(sys.argv[1], "w").write(text)
     open(sys.argv[2], "w").write(META)
