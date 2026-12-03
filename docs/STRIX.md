@@ -19,6 +19,10 @@ Facts measured by halo on strix-002 (gfx1151, 128 GB). Tools: `build/wbench4`, `
 | One workgroup reading cold memory | 18 GB/s with 8 loads in flight per thread, 36-40 with 32 (16+ workgroups: 190); hot: 75-180 GB/s (`INK_BW=1 INK_UB=1`) |
 | Kernel code after a weight-streaming matvec | cold: a 19 KB one-workgroup kernel loses ~1.6 us per dispatch (fetched at the one-workgroup rate) |
 | Reading a vector another dispatch just wrote | no penalty (hot costs add up: conv 0.8 + mix 2.5 = 3.3 us) |
+| LDS per compute unit | 64 KB: floor(65536 / LDS bytes of the kernel) workgroups run at once on a compute unit (35.8 KB: 1, <= 32768: 2, <= 21845: 3) |
+| LDS access | lanes of one access whose addresses are equal modulo 256 bytes are served one after the other, ~6.4 SIMD cycles each (reads and stores); an access not aligned to its size costs as much as a full conflict |
+| WMMA fragment from LDS | 32-byte read + WMMA: 38-46 cycles when aligned and conflict-free (WMMA alone: 32), 204 when the 16 rows are 256 bytes apart |
+| A pass of workgroups | takes about the same time whatever its size up to the capacity (k_fa_d: 3.8 ms for 32 workgroups, 4.9 for 80); one workgroup more than the capacity costs almost a second pass |
 
 ## What works
 
@@ -30,6 +34,11 @@ Facts measured by halo on strix-002 (gfx1151, 128 GB). Tools: `build/wbench4`, `
   instead of 8 gathers: attention + prep 266 -> 178 ms per 2048 tokens, pp2048 1583 -> 1701 tok/s (IOMMU on).
 - Profile with a barrier after every dispatch (`INK_PROF=2`). Without it, grouped dispatches are misattributed, and
   dropping a kernel (`INK_SKIPK`) changes the routing downstream: both misled the search for a while.
+
+- Prefill attention (`k_fa_d`), 125 -> 54 ms per 2048 tokens: LDS brought from 35.8 to 31.8 KB (blocks of 32 bytes split by
+  row parity instead of padded rows) so two workgroups run per compute unit, batches of exactly 160 rows = 80 workgroups =
+  one full pass, K / V prefetch issued after the barrier (the compiler waits for pending loads at a barrier), scores
+  without masks for the key blocks every query sees. Tools: `build/lbench` (LDS), `./fax.sh` (timing variants `FA_X`).
 
 ## Decode: the small kernels (3.3 -> 2.0 ms of a 22.3 ms token)
 
@@ -97,6 +106,11 @@ GPU's f16 matrix instruction is not exact, so no other device reproduces the eng
 (`INK_FAST=1`) allows it; the work left is listed in `docs/NPU.md`. Until then the NPU is a net cost of 5-9 %.
 
 ## Dead ends
+
+- Flash attention: cheaper V^T staging (the u16 transposition stores are free: lanes at consecutive addresses do not
+  conflict), fragment loads for 16 lanes only, table loads issued before the WMMAs, a 4-wide `k_tab_d`, an f16 table.
+- Timing a kernel by dropping one of its parts: without the reads of an LDS array the compiler also deletes its stores
+  and the loads that fed them. Variants must keep every part alive (`FA_X`).
 
 - Megakernel (in-dispatch sync 20x a CP barrier).
 - Lower-precision activations in the expert products (x block scale rounded to f16 or bf16): tokens diverge from the

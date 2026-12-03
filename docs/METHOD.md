@@ -60,6 +60,9 @@ Every GPU run goes through `flock ~/gpu.lock`. `/tmp` is a tmpfs: the reference 
 
 - **A one-workgroup kernel is slow for its own reasons**: loads interleaved with stores are serialized (aliasing), its
   code is fetched cold after a weight-streaming kernel, and it reads cold memory at 18-40 GB/s.
+- **Count what runs at once before tuning what runs.** The attention kernel was limited by LDS size (one workgroup
+  per compute unit above 32 KB) and by batches larger or smaller than one full pass, not by any of its parts.
+- **A variant that drops a part lets the compiler delete what fed it** (LDS stores, global loads). Keep every part alive.
 - **A premise in a brief is a hypothesis.** Three of the five sub-agent briefs named a cause that measurement refuted
   (activation re-reads, dispatch latency, output round trip). Ask for the decomposition first.
 
@@ -69,7 +72,8 @@ One problem per agent, each in its own git worktree (`halo-wt/<name>`, branch `<
 (`~/dev/halo_<name>`), all GPU runs through `flock ~/gpu.lock`. The brief gives: files, measured facts, the identity
 checks to pass, the numbers to report. The lead re-runs the checks on a clean export of the branch
 (`git archive <branch> | ssh strix-002 'tar x -C ~/dev/halo_v_<name>'`), merges, and re-runs them on the merge.
-Result on 2026-12-03: 3 of 5 merged (prefill +11 %, decode +6 %, +0.6 %), 1 dead end documented, 1 still running.
+Result on 2026-12-03: 4 of 5 merged (expert GEMMs: prefill +11 %; attention: +8 % more; decode +6 %; tiles +0.6 %),
+1 dead end documented. Non-exact variants go behind `INK_FAST=1` only.
 
 ## Recipes that worked
 

@@ -105,3 +105,4 @@ NVFP4 expert GEMMs of the prefill in assembly (`engine/gen_moe_asm.py`, default;
 512 / 2048 tokens 1669 / 1913 tok/s, 11k prompt 1625 tok/s (1525 / 1716 / 1490 without). `INK_MOE_AMIN=n`: smallest
 remainder sent to them (default 1), `INK_MOE_AS=16`: 16-wave shape, `MOE_VARS=... make` + `INK_MOE_X=...`: timing variants
 on scratch outputs, `build/wbench6` (`MOE_OCC=1 make build/ink_asm.hsaco build/wbench6`): waves per CU against VGPRs / LDS.
+`./fax.sh "0 4 8 ..."` (timing-only variants of the prefill attention, `FA_X` in `engine/ink.hip`), `INK_ABLK=n` (attention batch rows).
