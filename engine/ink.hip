@@ -2296,19 +2296,125 @@ HD_KERNEL HD_BLOCK(256) void k_mixn_cut(mixn_args a) {
 // k_touch: pulls up to 16 ranges into the cache (one 4-byte load per 64-byte line, 4 lines per thread). Dispatched in the
 // group of an unrelated kernel, ahead of a one-workgroup kernel: a single workgroup reads cold memory at ~20-40 GB/s,
 // the whole GPU at ~200. No effect on any value.
-struct touch_args { const u8 *p[16]; u32 end[16]; u32 *sink; u32 nt; };
+struct touch_args { const u8 *p[16]; u32 end[16]; u32 *sink; u32 nt, nj; };   // nj: lines per thread (multiple of 4)
 HD_KERNEL HD_BLOCK(256) void k_touch(touch_args a) {
   const u32 g = bid() * 256 + tid();
-  u32 acc = 0, v[4];
-  for (u32 j = 0; j < 4; j++) {
-    const u32 line = g + j * a.nt;
-    const u8 *base = a.p[0]; u32 off = line;
-    for (u32 r = 1; r < 16; r++) if (line >= a.end[r - 1]) { base = a.p[r]; off = line - a.end[r - 1]; }
-    v[j] = 0;
-    if (line < a.end[15]) v[j] = *(const u32 *)(base + (u64)off * 64);
+  u32 acc = 0;
+  for (u32 j0 = 0; j0 < a.nj; j0 += 4) {
+    u32 v[4];
+    for (u32 j = 0; j < 4; j++) {
+      const u32 line = g + (j0 + j) * a.nt;
+      const u8 *base = a.p[0]; u32 off = line;
+      for (u32 r = 1; r < 16; r++) if (line >= a.end[r - 1]) { base = a.p[r]; off = line - a.end[r - 1]; }
+      v[j] = 0;
+      if (line < a.end[15]) v[j] = *(const u32 *)(base + (u64)off * 64);
+    }
+    for (u32 j = 0; j < 4; j++) acc += v[j];
   }
-  for (u32 j = 0; j < 4; j++) acc += v[j];
   if (acc == 0x9e3779b9u) a.sink[0] = acc;   // keeps the loads alive
+}
+
+// k_prep2 = the K and V short convs (k_conv, kv heads) + k_prep in one dispatch: grid 24 (q heads), 128 threads. Every
+// global load is issued up front, the four norms share one pair of barriers. Each value is computed by the operations
+// k_conv / k_prep compile to, in the same order (explicit fma chains, v_rcp / v_rsq / v_sqrt, value barriers).
+typedef f32x4 f32x4u __attribute__((aligned(4)));
+HD_DEV f32 wave_sumsq(f32 x) {   // wave_sum(x * x) as compiled: lane l starts from fma(x_l, x_l, round(x_{l^16}^2))
+  f32 m = x * x; asm("" : "+v"(m));
+  f32 s = __builtin_fmaf(x, x, shfl_xor(m, 16));
+  for (u32 o = 8; o; o >>= 1) s += shfl_xor(s, o);
+  return s;
+}
+HD_DEV f32 sum4f(const f32 *r) {
+#pragma clang fp reassociate(off)
+  return ((r[0] + r[1]) + r[2]) + r[3];
+}
+HD_DEV f32 conv_val(f32 x0, f32 x1, f32 x2, f32 x3, f32x4 w, bool dyn, f32x4 dw) {
+  f32 o = x3 * w.w;
+  o = __builtin_fmaf(x1, w.y, o); o = __builtin_fmaf(x2, w.z, o); o = __builtin_fmaf(x0, w.x, o);
+  if (dyn) { o = __builtin_fmaf(dw.w, x0, o); o = __builtin_fmaf(dw.y, x2, o); o = __builtin_fmaf(dw.z, x1, o); o = __builtin_fmaf(dw.x, x3, o); }
+  asm("" : "+v"(o));
+  f32 sq = dyn ? 3.0f : 2.2360679774997896f;   // sqrt(9), sqrt(5) rounded, then a runtime rcp
+  asm("" : "+v"(sq));
+  f32 sm = o + x3; asm("" : "+v"(sm));
+  return sm * __builtin_amdgcn_rcpf(sq);
+}
+HD_DEV u32 mul_f16(f32 x, f32 y) {   // (f16)(x * y) by the instruction the reference build uses
+  u32 r; asm("v_fma_mixlo_f16 %0, %1, %2, neg(0)" : "=v"(r) : "v"(x), "v"(y)); return r;
+}
+struct prep2_args {
+  const f32 *Q, *Kp, *Vp, *R, *sink, *qclip, *relclip, *relbias, *kconv, *vconv, *dynk, *dynv;
+  f32 *stk, *stv, *qo, *table; f16 *kc, *vc; u32 pos, full, msk;
+};
+HD_KERNEL HD_BLOCK(128) void k_prep2(prep2_args a) {
+  HD_SHARED f32 red[4][4];
+  HD_SHARED f32 r[INK_NREL];
+  const u32 h = bid(), d = tid(), w = d / 32, l = lane(), c = h * INK_HD + d;
+  const bool kv = h < INK_NKV, rl = d < INK_NREL;
+  f32 tau = 1.0f;
+  if (a.full) {
+    f32 tt = (f32)a.pos * 1.0f + 1.0f;
+    tt = tt * (1.0f / INK_LOGSF);
+    tt = __builtin_fmaxf(tt, 1.0f);
+    tau = __builtin_logf(tt) * INK_LOGA + 1.0f;
+  }
+  // ---- loads
+  const f32 Qv = a.Q[c], qc = a.qclip[c], sk = a.sink[h];
+  f32 kx[4] = { 0, 0, 0, 0 }, vx[4] = { 0, 0, 0, 0 };
+  f32x4 kw = { 0, 0, 0, 0 }, vw = kw, kd = kw, vd = kw;
+  if (kv) {
+    for (u32 i = 0; i < 3; i++) { kx[i] = a.stk[c * 3 + i]; vx[i] = a.stv[c * 3 + i]; }
+    kx[3] = a.Kp[c]; vx[3] = a.Vp[c];
+    kw = *(const f32x4u *)(a.kconv + c * 4); vw = *(const f32x4u *)(a.vconv + c * 4);
+    if (a.dynk) { kd = *(const f32x4u *)(a.dynk + h * 4); vd = *(const f32x4u *)(a.dynv + h * 4); }
+  }
+  f32 Rv = 0, rcl = 0;
+  if (rl) { Rv = a.R[h * INK_NREL + d]; rcl = a.relclip[h * INK_NREL + d]; }
+  f32x4 rb[8][4];
+  for (u32 k = 0; k < 8; k++) for (u32 i = 0; i < 4; i++) rb[k][i] = *(const f32x4u *)(a.relbias + (u64)(d + k * 128) * INK_NREL + i * 4);
+  // ---- values and their sums of squares
+  f32 qv = qc * Qv; asm("" : "+v"(qv));
+  f32 k = 0, v = 0;
+  if (kv) { k = conv_val(kx[0], kx[1], kx[2], kx[3], kw, a.dynk != nullptr, kd); v = conv_val(vx[0], vx[1], vx[2], vx[3], vw, a.dynk != nullptr, vd); }
+  asm("" : "+v"(k)); asm("" : "+v"(v));
+  f32 rv = rl ? rcl * Rv : 0.0f; asm("" : "+v"(rv));
+  const f32 s0 = wave_sumsq(qv), s1 = wave_sumsq(k), s2 = wave_sumsq(v), s3 = wave_sumsq(rv);
+  if (l == 0) { red[0][w] = s0; red[1][w] = s1; red[2][w] = s2; red[3][w] = s3; }
+  sync();
+  {
+    f32 t1 = qv * INK_QK_CLIP; asm("" : "+v"(t1));
+    f32 t2 = tau * t1; asm("" : "+v"(t2));
+    const f32 n = __builtin_amdgcn_sqrtf(sum4f(red[0]));
+    a.qo[c] = t2 * __builtin_amdgcn_rcpf(__builtin_fmaxf(n, INK_QK_CLIP));
+  }
+  if (kv) {
+    const u64 row = (u64)(a.pos & a.msk) * INK_KVD + c;
+    f32 t1 = k * INK_QK_CLIP; asm("" : "+v"(t1));
+    const f32 n = __builtin_amdgcn_sqrtf(sum4f(red[1]));
+    f32 rc = __builtin_amdgcn_rcpf(__builtin_fmaxf(n, INK_QK_CLIP)); asm("" : "+v"(rc));
+    *(u16 *)(a.kc + row) = (u16)mul_f16(rc, t1);
+    f32 rs = __builtin_amdgcn_rsqf(__builtin_fmaf(sum4f(red[2]), 1.0f / INK_HD, INK_EPS)); asm("" : "+v"(rs));
+    *(u16 *)(a.vc + row) = (u16)mul_f16(v, rs);
+    a.stk[c * 3 + 0] = kx[1]; a.stk[c * 3 + 1] = kx[2]; a.stk[c * 3 + 2] = kx[3];
+    a.stv[c * 3 + 0] = vx[1]; a.stv[c * 3 + 1] = vx[2]; a.stv[c * 3 + 2] = vx[3];
+  }
+  if (rl) {
+    f32 t1 = rv * INK_REL_CLIP; asm("" : "+v"(t1));
+    f32 t2 = tau * t1; asm("" : "+v"(t2));
+    const f32 n = __builtin_amdgcn_sqrtf(sum4f(red[3]));
+    r[d] = t2 * __builtin_amdgcn_rcpf(__builtin_fmaxf(n, INK_REL_CLIP));
+  }
+  sync();
+  f32 rr[INK_NREL];
+  for (u32 i = 0; i < INK_NREL; i++) rr[i] = r[i];
+  for (u32 kk = 0; kk < 8; kk++) {
+    f32 b[16];
+    for (u32 i = 0; i < 4; i++) { b[i * 4] = rb[kk][i].x; b[i * 4 + 1] = rb[kk][i].y; b[i * 4 + 2] = rb[kk][i].z; b[i * 4 + 3] = rb[kk][i].w; }
+    f32 x = rr[0] * b[0];
+    for (u32 i = 1; i < INK_NREL; i++) x = __builtin_fmaf(rr[i], b[i], x);
+    asm("" : "+v"(x));
+    a.table[h * (INK_EXT + 1) + d + kk * 128] = x - sk;
+  }
+  if (d == 0) { f32 z = 0.0f; asm("" : "+v"(z)); a.table[h * (INK_EXT + 1) + INK_EXT] = z - sk; }
 }
 
 // ---- bench: cold read bandwidth of G workgroups (each thread: nl b128 loads, F in flight), result xor-ed into out

@@ -170,13 +170,13 @@ static void load_model(void) {
 static hd_kernel k_embed, k_rmsnorm, k_mix, k_control, k_mv_bf16, k_mv_f32, k_conv, k_prep, k_attn, k_gate, k_add,
                  k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax, k_ctl_h, k_ctl_o, k_head_q, k_head_s1, k_head_t1, k_head_s2, k_head_t, k_head_x, k_mv_p12, k_mv_p12x, k_xperm,
                  k_embed_b, k_rmsnorm_b, k_mix_b, k_control_b, k_gemm_bf16, k_mv_f32_b, k_conv_b, k_prep_b, k_attn_b, k_gate_b,
-                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as, k_conv_p, k_router_mm, k_sort_count, k_sort_scan, k_sort_scatter, k_ctl_o_t, k_moe_gu_nv, k_moe_gu_nv16, k_rmsnorm_bb, k_prep_m, k_attn_m, k_attn_mg, k_argmax_m, k_cand_m, k_gemm_sk16, k_gemm_sk32, k_gemm_sk64, k_gemm_skp16, k_gemm_skp32, k_gemm_skp64, k_situ_q8, k_comb_conv, k_attn_m3s, k_attn_m3f, k_fa_d, k_tab_d, k_q2h, k_moe_dn_as, k_moe_gu_as, k_mixn, k_touch;
+                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as, k_conv_p, k_router_mm, k_sort_count, k_sort_scan, k_sort_scatter, k_ctl_o_t, k_moe_gu_nv, k_moe_gu_nv16, k_rmsnorm_bb, k_prep_m, k_attn_m, k_attn_mg, k_argmax_m, k_cand_m, k_gemm_sk16, k_gemm_sk32, k_gemm_sk64, k_gemm_skp16, k_gemm_skp32, k_gemm_skp64, k_situ_q8, k_comb_conv, k_attn_m3s, k_attn_m3f, k_fa_d, k_tab_d, k_q2h, k_moe_dn_as, k_moe_gu_as, k_mixn, k_touch, k_prep2;
 // INK_PROF: per-kernel GPU time (timestamp after every dispatch)
-static uint64_t *prof_ts; static const char *prof_nm[65536]; static int prof_n = -1;
+static uint64_t *prof_ts; static const char *prof_nm[65536]; static int prof_n = -1; static uint8_t prof_end[65536];   // prof_end: a barrier follows
 // GB()..GE(): the dispatches in between are independent (no barrier between them, they overlap on the GPU)
 static int grp;
 static void GB(void) { grp = 1; }
-static void GE(void) { grp = 0; hd_barrier(q); }
+static void GE(void) { grp = 0; hd_barrier(q); if (prof_n > 0) { prof_end[prof_n - 1] = 1; hd_timestamp(q, &prof_ts[prof_n]); } }   // re-stamped after the barrier: the group's own time
 static int d_only;   // timing experiments (INK_ONLY): 1 = only the weight-streaming matvecs, 2 = everything else, 3 = neither + no head
 static void D(hd_kernel *k, uint32_t gx, uint32_t gy, uint32_t blk, const void *a, uint32_t n) {
   if (d_only) {
@@ -186,9 +186,26 @@ static void D(hd_kernel *k, uint32_t gx, uint32_t gy, uint32_t blk, const void *
   static int strict = -1; if (strict < 0) strict = getenv("INK_PROF") && atoi(getenv("INK_PROF")) == 2;   // INK_PROF=2: a barrier after every dispatch (exact attribution, no overlap)
   hd_dispatch(q, k, a, n, gx, gy, 1, blk, 1, 1);
   if (!grp || strict) hd_barrier(q);
-  if (prof_n >= 0 && prof_n < 65535) { prof_nm[prof_n] = k->name; hd_timestamp(q, &prof_ts[++prof_n]); }
+  if (prof_n >= 0 && prof_n < 65535) { prof_nm[prof_n] = k->name; prof_end[prof_n] = !grp || strict; hd_timestamp(q, &prof_ts[++prof_n]); }
 }
 static void prof_report(void) {
+  if (getenv("INK_PROFG")) {   // per group of dispatches (between two barriers): the real time of each step of the chain
+    static char gn[256][160]; double gt[256]; int gc[256], ng = 0; char cur[160] = ""; double t0 = 0, all = 0;
+    for (int i = 0; i < prof_n; i++) {
+      const double us = (prof_ts[i + 1] - prof_ts[i]) / hd_gpu_ticks_per_us(); t0 += us; all += us;
+      if (!strstr(cur, prof_nm[i]) && strlen(cur) + strlen(prof_nm[i]) + 2 < sizeof cur) { if (*cur) strcat(cur, "+"); strcat(cur, prof_nm[i]); }
+      if (!prof_end[i] && i + 1 < prof_n) continue;
+      int j; for (j = 0; j < ng; j++) if (!strcmp(gn[j], cur)) break;
+      if (j == ng && ng < 256) { strcpy(gn[ng], cur); gt[ng] = 0; gc[ng] = 0; ng++; }
+      if (j < 256) { gt[j] += t0; gc[j]++; }
+      cur[0] = 0; t0 = 0;
+    }
+    for (int a = 0; a < ng; a++) { int b = a; for (int c = a + 1; c < ng; c++) if (gt[c] > gt[b]) b = c;
+      char tn[160]; strcpy(tn, gn[a]); strcpy(gn[a], gn[b]); strcpy(gn[b], tn); double x = gt[a]; gt[a] = gt[b]; gt[b] = x; int c2 = gc[a]; gc[a] = gc[b]; gc[b] = c2;
+      fprintf(stderr, "  x%-4d %9.1f us (%5.2f each) %s\n", gc[a], gt[a], gt[a] / gc[a], gn[a]); }
+    fprintf(stderr, "  total %.1f ms\n", all / 1000);
+    return;
+  }
   const char *nm[64]; double tt[64]; int cnt[64], nn = 0; double tot = 0;
   for (int i = 0; i < prof_n; i++) {
     const double us = (prof_ts[i + 1] - prof_ts[i]) / hd_gpu_ticks_per_us();
@@ -280,7 +297,7 @@ static void mix(float *const *blocks, int nb_, const float *cur, const float *qu
 }
 // cache warm-up of ranges a later one-workgroup kernel reads (see k_touch); queued with tq(), dispatched by tflush() inside
 // the current group. INK_NOTOUCH disables it.
-static struct { const uint8_t *p[16]; uint32_t end[16]; uint32_t *sink; uint32_t nt; } tqa; static uint32_t tqn;
+static struct { const uint8_t *p[16]; uint32_t end[16]; uint32_t *sink; uint32_t nt, nj; } tqa; static uint32_t tqn;
 static uint32_t *tokb;
 static void tq(const void *p, size_t bytes) {
   if (!p || tqn == 16) return;
@@ -292,7 +309,7 @@ static void tflush(void) {
   if (tqn && !off) {
     const uint32_t tot = tqa.end[tqn - 1]; uint32_t g = (tot + 1023) / 1024; if (g > 32) g = 32;
     for (uint32_t r = tqn; r < 16; r++) { tqa.p[r] = tqa.p[0]; tqa.end[r] = tot; }
-    tqa.sink = tokb + 48; tqa.nt = g * 256;
+    tqa.sink = tokb + 48; tqa.nt = g * 256; tqa.nj = ((tot + tqa.nt - 1) / tqa.nt + 3) & ~3u;
     D(&k_touch, g, 1, 256, &tqa, sizeof tqa);
   }
   tqn = 0;
@@ -406,14 +423,30 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
   mv(y->wsink, in[0], Sb, INK_NH, INK_D);
   mvp(&y->pgate, y->wgate, in[0], Gb, INK_QD, INK_D);
   if (!swa) { mv(y->kconvp, in[1], dynk, INK_NCONV * INK_NKV, INK_D); mv(y->vconvp, in[2], dynv, INK_NCONV * INK_NKV, INK_D); }
-  GE(); GB();
-  conv(Kp, y->kconv, swa ? NULL : dynk, cs[slot] + INK_CS_K * 3, Kb, INK_KVD, INK_NKV);
-  conv(Vp, y->vconv, swa ? NULL : dynv, cs[slot] + INK_CS_V * 3, Vb, INK_KVD, INK_NKV);
   GE();
-  {
+  if (nofuse & 4) {
+    GB();
+    conv(Kp, y->kconv, swa ? NULL : dynk, cs[slot] + INK_CS_K * 3, Kb, INK_KVD, INK_NKV);
+    conv(Vp, y->vconv, swa ? NULL : dynv, cs[slot] + INK_CS_V * 3, Vb, INK_KVD, INK_NKV);
+    GE();
     struct { const float *Q, *K, *V, *R, *sink, *qclip, *relclip, *relbias; float *qo, *table; _Float16 *kc, *vc; uint32_t pos, full, msk; } a =
       { Qb, Kb, Vb, Rb, Sb, y->qclip, y->relclip, y->relbias, qo, table, kc[slot], vc[slot], pos, (uint32_t)!swa, swa ? swr - 1 : 0xffffffffu };
     D(&k_prep, INK_NH, 1, 128, &a, sizeof a);
+  } else {   // K / V convs + prep in one kernel; meanwhile the K / V rows the attention reads are pulled into the cache
+    struct { const float *Q, *Kp, *Vp, *R, *sink, *qclip, *relclip, *relbias, *kconv, *vconv, *dynk, *dynv; float *stk, *stv, *qo, *table; _Float16 *kc, *vc; uint32_t pos, full, msk; } a =
+      { Qb, Kp, Vp, Rb, Sb, y->qclip, y->relclip, y->relbias, y->kconv, y->vconv, swa ? NULL : dynk, swa ? NULL : dynv, cs[slot] + INK_CS_K * 3, cs[slot] + INK_CS_V * 3,
+        qo, table, kc[slot], vc[slot], pos, (uint32_t)!swa, swa ? swr - 1 : 0xffffffffu };
+    static int tkv = -1; if (tkv < 0) tkv = getenv("INK_TKV") ? atoi(getenv("INK_TKV")) : 512;   // rows warmed at most
+    GB();
+    D(&k_prep2, INK_NH, 1, 128, &a, sizeof a);
+    if (tkv && pos) {
+      const uint32_t lo = swa && pos >= INK_SWA ? pos - (INK_SWA - 1) : 0; uint32_t n = pos - lo; if (n > (uint32_t)tkv) n = (uint32_t)tkv;
+      const uint32_t r0 = swa ? lo & (swr - 1) : lo, n1 = swa && r0 + n > swr ? swr - r0 : n;
+      tq(kc[slot] + (size_t)r0 * INK_KVD, (size_t)n1 * INK_KVD * 2); tq(vc[slot] + (size_t)r0 * INK_KVD, (size_t)n1 * INK_KVD * 2);
+      if (n1 < n) { tq(kc[slot], (size_t)(n - n1) * INK_KVD * 2); tq(vc[slot], (size_t)(n - n1) * INK_KVD * 2); }
+      tflush();
+    }
+    GE();
   }
   dsum("Qcur", slot, qo, INK_QD); dsum16("Kcur", slot, kc[slot] + (size_t)(pos & (swa ? swr - 1 : 0xffffffffu)) * INK_KVD, INK_KVD);
   dsum16("Vcur", slot, vc[slot] + (size_t)(pos & (swa ? swr - 1 : 0xffffffffu)) * INK_KVD, INK_KVD);
@@ -1229,7 +1262,7 @@ int main(int argc, char **argv) {
     { &k_embed_b, "k_embed_b" }, { &k_rmsnorm_b, "k_rmsnorm_b" }, { &k_mix_b, "k_mix_b" }, { &k_control_b, "k_control_b" },
     { &k_gemm_bf16, "k_gemm_bf16" }, { &k_mv_f32_b, "k_mv_f32_b" }, { &k_conv_b, "k_conv_b" }, { &k_prep_b, "k_prep_b" },
     { &k_attn_b, "k_attn_b" }, { &k_gate_b, "k_gate_b" }, { &k_router_b, "k_router_b" }, { &k_moe_sort, "k_moe_sort" },
-    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" }, { &k_moe_mm_nv16, "k_moe_mm_nv16" }, { &k_moe_mm_bf16, "k_moe_mm_bf16" },  { &k_f2bf_b, "k_f2bf_b" }, { &k_gemm_bb, "k_gemm_bb" }, { &k_ctl_h_b, "k_ctl_h_b" }, { &k_ctl_o_b, "k_ctl_o_b" }, { &k_attn_g, "k_attn_g" }, { &k_conv_p, "k_conv_p" }, { &k_router_mm, "k_router_mm" }, { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_ctl_o_t, "k_ctl_o_t" }, { &k_moe_gu_nv, "k_moe_gu_nv" }, { &k_moe_gu_nv16, "k_moe_gu_nv16" }, { &k_rmsnorm_bb, "k_rmsnorm_bb" }, { &k_prep_m, "k_prep_m" }, { &k_attn_m, "k_attn_m" }, { &k_attn_mg, "k_attn_mg" }, { &k_argmax_m, "k_argmax_m" }, { &k_cand_m, "k_cand_m" }, { &k_gemm_sk16, "k_gemm_sk16" }, { &k_gemm_sk32, "k_gemm_sk32" }, { &k_gemm_sk64, "k_gemm_sk64" }, { &k_gemm_skp16, "k_gemm_skp16" }, { &k_gemm_skp32, "k_gemm_skp32" }, { &k_gemm_skp64, "k_gemm_skp64" }, { &k_situ_q8, "k_situ_q8" }, { &k_comb_conv, "k_comb_conv" }, { &k_attn_m3s, "k_attn_m3s" }, { &k_attn_m3f, "k_attn_m3f" }, { &k_fa_d, "k_fa_d" }, { &k_tab_d, "k_tab_d" }, { &k_q2h, "k_q2h" }, { &k_mixn, "k_mixn" }, { &k_touch, "k_touch" } };
+    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" }, { &k_moe_mm_nv16, "k_moe_mm_nv16" }, { &k_moe_mm_bf16, "k_moe_mm_bf16" },  { &k_f2bf_b, "k_f2bf_b" }, { &k_gemm_bb, "k_gemm_bb" }, { &k_ctl_h_b, "k_ctl_h_b" }, { &k_ctl_o_b, "k_ctl_o_b" }, { &k_attn_g, "k_attn_g" }, { &k_conv_p, "k_conv_p" }, { &k_router_mm, "k_router_mm" }, { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_ctl_o_t, "k_ctl_o_t" }, { &k_moe_gu_nv, "k_moe_gu_nv" }, { &k_moe_gu_nv16, "k_moe_gu_nv16" }, { &k_rmsnorm_bb, "k_rmsnorm_bb" }, { &k_prep_m, "k_prep_m" }, { &k_attn_m, "k_attn_m" }, { &k_attn_mg, "k_attn_mg" }, { &k_argmax_m, "k_argmax_m" }, { &k_cand_m, "k_cand_m" }, { &k_gemm_sk16, "k_gemm_sk16" }, { &k_gemm_sk32, "k_gemm_sk32" }, { &k_gemm_sk64, "k_gemm_sk64" }, { &k_gemm_skp16, "k_gemm_skp16" }, { &k_gemm_skp32, "k_gemm_skp32" }, { &k_gemm_skp64, "k_gemm_skp64" }, { &k_situ_q8, "k_situ_q8" }, { &k_comb_conv, "k_comb_conv" }, { &k_attn_m3s, "k_attn_m3s" }, { &k_attn_m3f, "k_attn_m3f" }, { &k_fa_d, "k_fa_d" }, { &k_tab_d, "k_tab_d" }, { &k_q2h, "k_q2h" }, { &k_mixn, "k_mixn" }, { &k_touch, "k_touch" }, { &k_prep2, "k_prep2" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
   {   // hand-written assembly kernels: <dir>/ink_asm.hsaco next to ink.hsaco
     char ap[4096]; snprintf(ap, sizeof ap, "%s", argv[2]);
