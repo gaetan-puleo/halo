@@ -319,7 +319,7 @@ static hd_kernel k_q81, k_embed, k_hcnorm, k_hcmix, k_mvq8, k_mvq8_8, k_mvq8_4, 
                  k_gconv_b, k_gl2_b, k_gscan, k_gnorm_b, k_aprep_b, k_adec_b, k_route_b, k_sort_count, k_sort_scan, k_sort_scatter,
                  k_moe_tiles, k_moe_act_b, k_moe_comb_b, k_ple_b1, k_ple_b2, k_ple_hist, k_touch, k_gemm_f32, k_gl2_t, k_g2q8, k_g2q51, k_g2q4k, k_g2q5k, k_attn_b, k_gscan2, k_attn_b_x1, k_attn_b_x3, k_hcnorm_inj, k_g2hcmix, k_g2hcmix_x,
                  k_gconv_m, k_grec_m, k_aprep_m, k_adec_m, k_ple_m, k_argmax_m, k_gq_reduce, k_mvf_m, k_cand_m,
-                 k_idx_prep, k_idx_pool, k_idx_score, k_idx_topk, k_adec_sel, k_asel_b, k_hcup_mix, k_asel2_b, k_gconv_v, k_gconv_vstate, k_gscan_v, k_ple_b2_v, k_ple_hist_v, k_mvbf;
+                 k_idx_prep, k_idx_pool, k_idx_score, k_idx_topk, k_adec_sel, k_asel_b, k_hcup_mix, k_asel2_b, k_gconv_v, k_gconv_vstate, k_gscan_v, k_ple_b2_v, k_ple_hist_v, k_mvbf, k_gscan3;
 static int g1, old_att, old_scan;   // Q38_G1: first GEMM version (64 + 16-row expert tiles); Q38_OLDATT / Q38_OLDSCAN
 static int grp;
 static uint64_t *prof_ts; static const char *prof_nm[262144]; static int prof_n = -1;
@@ -364,8 +364,9 @@ static void D(hd_kernel *k, uint32_t gx, uint32_t gy, uint32_t blk, const void *
 static void prof_start(void) {
   static hd_buf pb; if (!pb.size && hd_alloc(dev, 262144 * 8, HD_MEM_UNCACHED, &pb)) DIE("prof"); prof_ts = pb.ptr;
   prof_n = 0;
-  prof_cpu = getenv("Q38_PROF") && atoi(getenv("Q38_PROF")) >= 2;
-  prof_nogrp = getenv("Q38_PROF") && atoi(getenv("Q38_PROF")) == 3;
+  const int pm = getenv("Q38_PROF") ? atoi(getenv("Q38_PROF")) : 0;   // 1 GPU timestamps, 2 CPU, 3 CPU + no groups, 4 GPU + no groups
+  prof_cpu = pm == 2 || pm == 3;
+  prof_nogrp = pm == 3 || pm == 4;
   if (prof_cpu) { hd_finish(q); prof_t0 = now(); prof_ts[0] = 0; } else hd_timestamp(q, &prof_ts[0]);
 }
 static void prof_report(void) {
@@ -644,7 +645,8 @@ static void gdn_b(uint32_t il, uint32_t T) {
   { struct { const float *x, *w; float *st, *cv; uint32_t t; } a = { P_qkv, y->conv1d, gC[il], P_cv, T }; D(&k_gconv_b, Q38_GQKV / 256, (T + 31) / 32, 256, &a, sizeof a); }
   if (!getenv("Q38_X_NOL2")) { float *cv = P_cv; D(&k_gl2_t, T, 1, 256, &cv, sizeof cv); }
   { struct { const float *cv, *al, *be, *dt, *A; float *S, *o; uint32_t t; } a = { P_cv, P_al, P_be, y->dt, y->A, gS[il], P_o, T };
-    D(old_scan ? &k_gscan : &k_gscan2, Q38_GVH, 1, 256, &a, sizeof a); }
+    if (getenv("Q38_SCAN3")) D(&k_gscan3, Q38_GVH, 4, 256, &a, sizeof a);   // column-split variant: 7 % faster, other sum order
+    else D(old_scan ? &k_gscan : &k_gscan2, Q38_GVH, 1, 256, &a, sizeof a); }
   { struct { const float *o, *z, *nw; int8_t *q; float *d, *s, *u; } a = { P_o, P_z, y->ssm_norm, P_yq.q, P_yq.d, P_yq.s, P_yq.u };
     D(&k_gnorm_b, Q38_GVH, T, 128, &a, sizeof a); }
   gq8(&y->ssm_out, P_yq, NULL, 0, P_res, P_inj_a, T, Q38_D, Q38_GZ, GE_RES);
@@ -1196,7 +1198,7 @@ int main(int argc, char **argv) {
     { &k_idx_prep, "k_idx_prep" }, { &k_idx_pool, "k_idx_pool" }, { &k_idx_score, "k_idx_score" }, { &k_idx_topk, "k_idx_topk" },
     { &k_adec_sel, "k_adec_sel" }, { &k_asel_b, "k_asel_b" }, { &k_hcup_mix, "k_hcup_mix" }, { &k_asel2_b, "k_asel2_b" },
     { &k_gconv_v, "k_gconv_v" }, { &k_gconv_vstate, "k_gconv_vstate" }, { &k_gscan_v, "k_gscan_v" }, { &k_ple_b2_v, "k_ple_b2_v" },
-    { &k_ple_hist_v, "k_ple_hist_v" }, { &k_mvbf, "k_mvbf" } };
+    { &k_ple_hist_v, "k_ple_hist_v" }, { &k_mvbf, "k_mvbf" }, { &k_gscan3, "k_gscan3" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
   { const hd_buf b[5] = { wbuf, arena, hostbuf, phostbuf, *hd_code_mem(code) }; hd_probe(q, &k_touch, b, 5); }
 

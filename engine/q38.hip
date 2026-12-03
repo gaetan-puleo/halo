@@ -2171,3 +2171,67 @@ HD_KERNEL HD_BLOCK(256) void k_mvbf(mvbf_args a) {
   acc = wave_sum(acc);
   if (l == 0) epilogue(a.mode, acc, n, a.y, nullptr, nullptr, a.N);
 }
+
+// delta rule v3 (prefill): a workgroup = 32 v columns of one head (grid (48, 4)), 8 threads per column holding 16 state
+// rows each (reductions over the 8 lanes with DPP8). q / k / v / gate / beta of 16 tokens staged in LDS per step (q and
+// k segments padded to 20 floats: conflict-free b128 reads). The state of column col is S[h][col][0..128).
+HD_KERNEL HD_BLOCK(256) void k_gscan3(gscan_args a) {
+  HD_SHARED f32 qs[16][160], ks[16][160], vs[16][32], gl[16], bl[16];
+  const u32 h = bid(), cg = bidy(), t = tid(), kh = h % Q38_GKH, c = t / 8, part = t % 8, col = cg * 32 + c;
+  f32 *sp = a.S + ((u64)h * 128 + col) * 128 + part * 16;
+  f32 s[16];
+  #pragma unroll
+  for (u32 i = 0; i < 16; i += 4) { const f32x4 v = *(const f32x4 *)(sp + i); s[i] = v.x; s[i + 1] = v.y; s[i + 2] = v.z; s[i + 3] = v.w; }
+  const f32 dt = a.dt[h], A = a.A[h];
+  // loader: q | k of 16 tokens = 16 x 256 floats: thread t -> token t / 16, 16 floats at (t % 16) * 16; v: 16 x 32 floats:
+  // threads 0..127 -> token t / 8, 4 floats at (t % 8) * 4
+  const u32 lt = t / 16, lq = (t % 16) * 16;
+  f32x4 rq[4], rv; f32 ra = 0, rb = 0;
+  auto fetch = [&](u32 c0) {
+    const u32 tk = c0 + lt;
+    if (tk < a.T) {
+      const f32 *cv = a.cv + (u64)tk * Q38_GQKV;
+      const f32 *src = lq < 128 ? cv + kh * 128 + lq : cv + Q38_GKH * 128 + kh * 128 + (lq - 128);
+      #pragma unroll
+      for (u32 i = 0; i < 4; i++) rq[i] = *(const f32x4 *)(src + 4 * i);
+    }
+    if (t < 128 && c0 + t / 8 < a.T) rv = *(const f32x4 *)(a.cv + (u64)(c0 + t / 8) * Q38_GQKV + 2 * Q38_GKH * 128 + h * 128 + cg * 32 + (t % 8) * 4);
+    if (t < 16 && c0 + t < a.T) { ra = a.alpha[(u64)(c0 + t) * Q38_GVH + h]; rb = a.beta[(u64)(c0 + t) * Q38_GVH + h]; }
+  };
+  fetch(0);
+  for (u32 c0 = 0; c0 < a.T; c0 += 16) {
+    sync();
+    {   // 128 q (or k) floats = 8 segments of 16 at stride 20
+      const u32 e = lq % 128, seg = e / 16;
+      f32 *dst = (lq < 128 ? &qs[lt][0] : &ks[lt][0]) + seg * 20;
+      #pragma unroll
+      for (u32 i = 0; i < 4; i++) *(f32x4 *)(dst + 4 * i) = rq[i];
+    }
+    if (t < 128) *(f32x4 *)&vs[t / 8][(t % 8) * 4] = rv;
+    if (t < 16) { bl[t] = sigmoid(rb); gl[t] = exp_(softplus(ra + dt) * A); }
+    sync();
+    if (c0 + 16 < a.T) fetch(c0 + 16);
+    const u32 n = a.T - c0 < 16 ? a.T - c0 : 16;
+    for (u32 j = 0; j < n; j++) {
+      const f32 beta = bl[j], ge = gl[j];
+      f32 kk[16], qq[16];
+      #pragma unroll
+      for (u32 i = 0; i < 16; i += 4) {
+        const f32x4 k4 = *(const f32x4 *)&ks[j][part * 20 + i], q4 = *(const f32x4 *)&qs[j][part * 20 + i];
+        kk[i] = k4.x; kk[i + 1] = k4.y; kk[i + 2] = k4.z; kk[i + 3] = k4.w; qq[i] = q4.x; qq[i + 1] = q4.y; qq[i + 2] = q4.z; qq[i + 3] = q4.w;
+      }
+      f32 kv = 0;
+      #pragma unroll
+      for (u32 i = 0; i < 16; i++) kv += s[i] * kk[i];
+      kv += dpp8<dpp8_xor(1)>(kv); kv += dpp8<dpp8_xor(2)>(kv); kv += dpp8<dpp8_xor(4)>(kv);
+      const f32 delta = (vs[j][c] - ge * kv) * beta;
+      f32 at = 0;
+      #pragma unroll
+      for (u32 i = 0; i < 16; i++) { s[i] = ge * s[i] + kk[i] * delta; at += s[i] * qq[i]; }
+      at += dpp8<dpp8_xor(1)>(at); at += dpp8<dpp8_xor(2)>(at); at += dpp8<dpp8_xor(4)>(at);
+      if (part == 0) a.o[((u64)(c0 + j) * Q38_GVH + h) * 128 + col] = at * 0.08838834764831845f;
+    }
+  }
+  #pragma unroll
+  for (u32 i = 0; i < 16; i += 4) *(f32x4 *)(sp + i) = (f32x4){ s[i], s[i + 1], s[i + 2], s[i + 3] };
+}
