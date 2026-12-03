@@ -46,6 +46,11 @@ void hd_free(hd_dev *d, hd_buf *b);
 // ---- code objects --------------------------------------------------------
 hd_code *hd_load(hd_dev *d, const char *path);
 int      hd_kernel_get(hd_code *c, const char *name, hd_kernel *out);
+void     hd_probe(hd_queue *q, const hd_kernel *touch, const hd_buf *bufs, int n);   // first-touch all pages, re-exec on a fault
+void     hd_reexec(void);
+const hd_buf *hd_code_mem(const hd_code *c);                                  // the GPU memory of a code object                                                       // restart the process (bounded, HALO_REEXEC)
+int      hd_export(hd_dev *d, const hd_buf *b);                       // dma-buf fd of a buffer (share with another process)
+int      hd_import(hd_dev *d, int fd, size_t size, hd_buf *out);      // map a dma-buf exported by another process
 
 // ---- queue / command stream --------------------------------------------
 hd_queue *hd_queue_create(hd_dev *d);

@@ -40,6 +40,17 @@ engine: $(B)/q35 $(B)/q35.hsaco $(B)/q35p.hsaco $(B)/ref
 $(B)/q35: engine/q35.c engine/q35.h $(B)/libhalo.a
 	$(CC) $(CFLAGS) $(Q35DEFS) -Iengine -I$(LLAMA)/include -I$(LLAMA)/ggml/include $< -L$(B) -lhalo -lm -L$(LLAMA)/build/bin -lllama -Wl,-rpath,$(LLAMA)/build/bin -o $@
 
+$(B)/vmid_hog: tools/vmid_hog.c $(B)/libhalo.a
+	$(CC) $(CFLAGS) $< -L$(B) -lhalo -lm -o $@
+
+q38: $(B)/q38 $(B)/q38.hsaco
+
+$(B)/q38: engine/q38.c engine/q38.h $(B)/libhalo.a
+	$(CC) $(CFLAGS) -fopenmp -Iengine $< -L$(B) -lhalo -lm -o $@
+
+$(B)/q38.hsaco: engine/q38.hip engine/q38.h kernels/halo_dev.h | $(B)
+	$(GPUCC) $(GPUFLAGS) $< -o $@
+
 $(B)/q35.hsaco: engine/q35.hip engine/q35.h kernels/halo_dev.h | $(B)
 	$(GPUCC) $(GPUFLAGS) $< -o $@
 

@@ -165,6 +165,26 @@ int hd_register(hd_dev *d, void *ptr, size_t size, hd_buf *out) {
   return -errno;
 }
 
+// Share a buffer with another process: export it as a dma-buf fd (send it with SCM_RIGHTS), import it there.
+int hd_export(hd_dev *d, const hd_buf *b) {
+  struct kfd_ioctl_export_dmabuf_args a = { .handle = b->handle, .flags = O_CLOEXEC };
+  if (kio(d->kfd, AMDKFD_IOC_EXPORT_DMABUF, &a)) return -errno;
+  return (int)a.dmabuf_fd;
+}
+int hd_import(hd_dev *d, int fd, size_t size, hd_buf *out) {
+  size = rup(size, PAGE);
+  void *va = reserve_va(size, size >= HUGE ? HUGE : PAGE);
+  if (!va) return -ENOMEM;
+  struct kfd_ioctl_import_dmabuf_args a = { .va_addr = (uint64_t)(uintptr_t)va, .gpu_id = d->gpu_id, .dmabuf_fd = (uint32_t)fd };
+  if (kio(d->kfd, AMDKFD_IOC_IMPORT_DMABUF, &a)) { int e = -errno; munmap(va, size); return e; }
+  // CPU view through the dma-buf (best effort: GPU-only use works without it)
+  if (mmap(va, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED)
+    mmap(va, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+  map_gpu(d, a.handle);
+  *out = (hd_buf){ .ptr = va, .size = size, .handle = a.handle, .owned = 1 };
+  return 0;
+}
+
 void hd_free(hd_dev *d, hd_buf *b) {
   if (!b->size) return;
   uint32_t ids[1] = { d->gpu_id };
@@ -258,6 +278,7 @@ hd_code *hd_load(hd_dev *d, const char *path) {
   return c;
 }
 
+const hd_buf *hd_code_mem(const hd_code *c) { return &c->mem; }
 int hd_kernel_get(hd_code *c, const char *name, hd_kernel *out) {
   for (int i = 0; i < c->nk; i++) if (!strcmp(c->k[i].name, name)) { *out = c->k[i]; return 0; }
   return -ENOENT;
@@ -275,6 +296,7 @@ struct hd_graph {
 struct hd_queue {
   hd_dev   *d;
   hd_buf    ring, gart, eop, cwsr, karg, sig;
+  int       probe;              // hd_probe in progress: hd_wait returns on a hang instead of dying
   uint32_t *rp;                 // ring dwords
   uint64_t  rmask;              // ring dwords - 1
   volatile uint64_t *rptr, *wptr, *doorbell;
@@ -447,9 +469,11 @@ void hd_wait(hd_queue *q, uint64_t fence) {
   double t0 = now_s();
   for (uint32_t spin = 0; *q->fence_mem < fence; spin++) {
     _mm_pause();
-    if ((spin & 0xfffff) == 0 && now_s() - t0 > 5.0)
+    if ((spin & 0xfffff) == 0 && now_s() - t0 > (q->probe ? 0.5 : 5.0)) {
+      if (q->probe) return;   // hd_probe: the caller decides
       die("GPU hang: fence %lu waiting %lu, rptr %lu put %lu", (unsigned long)*q->fence_mem, (unsigned long)fence,
           (unsigned long)*q->rptr, (unsigned long)q->put);
+    }
   }
 done:
   if (fence >= q->fence && q->put == q->committed) q->koff = 0;  // queue idle -> recycle kernargs
@@ -460,8 +484,12 @@ void hd_finish(hd_queue *q) { hd_wait(q, hd_submit(q)); }
 static hd_queue *queue_create1(hd_dev *d) {
   hd_queue *q = calloc(1, sizeof *q);
   q->d = d;
-  if (hd_alloc(d, RING_BYTES, HD_MEM_UNCACHED, &q->ring)) die("ring alloc");
-  if (hd_alloc(d, PAGE, getenv("HALO_GART_UC") ? HD_MEM_UNCACHED : HD_MEM_CACHED, &q->gart)) die("gart alloc");   // rptr / wptr
+  // rptr / wptr live in an extra page of the ring buffer (a separate 4 KB buffer was the page the CP faulted on at the
+  // first submission after the 2026-12-03 GPU reset); HALO_SEP_GART=1 restores the separate page
+  const int sep = getenv("HALO_EMBED_GART") == NULL;   // KFD wants the wptr in its own one-page buffer
+  if (hd_alloc(d, RING_BYTES + (sep ? 0 : PAGE), HD_MEM_UNCACHED, &q->ring)) die("ring alloc");
+  if (sep) { if (hd_alloc(d, PAGE, HD_MEM_UNCACHED, &q->gart)) die("gart alloc"); }
+  else q->gart = (hd_buf){ .ptr = (uint8_t *)q->ring.ptr + RING_BYTES, .size = 0, .handle = 0, .owned = 0 };   // size 0: not freed separately
   if (hd_alloc(d, PAGE, HD_MEM_CACHED, &q->eop)) die("eop alloc");
   if (hd_alloc(d, rup((size_t)d->cwsr_size + d->debug_mem, PAGE), HD_MEM_CACHED, &q->cwsr)) die("cwsr alloc");
   if (hd_alloc(d, KARG_BYTES, HD_MEM_CACHED, &q->karg)) die("kernarg alloc");
@@ -475,6 +503,7 @@ static hd_queue *queue_create1(hd_dev *d) {
   q->wptr = (volatile uint64_t *)((uint8_t *)q->gart.ptr + 64);
   q->fence_mem = (volatile uint64_t *)q->sig.ptr;
 
+  if (getenv("HALO_QDELAY")) usleep((useconds_t)atoi(getenv("HALO_QDELAY")));   // experiment: let page-table updates land
   struct kfd_ioctl_create_queue_args c = {
     .ring_base_address = (uint64_t)(uintptr_t)q->ring.ptr, .ring_size = RING_BYTES,
     .write_pointer_address = (uint64_t)(uintptr_t)q->wptr, .read_pointer_address = (uint64_t)(uintptr_t)q->rptr,
@@ -508,7 +537,9 @@ static void queue_destroy1(hd_queue *q) {
 // reset: GCVM permission fault from client CPF on VMID 8, dead queue). It is decided per process (every later queue of the
 // process faults too), so probe the queue with a fence and, when it does not come back, re-exec the program: a new
 // process gets a working VM most of the time. HALO_NO_REEXEC=1 disables it.
-static void reexec_self(void) {
+void hd_reexec(void);
+static void reexec_self(void) { hd_reexec(); }
+void hd_reexec(void) {
   const char *c = getenv("HALO_REEXEC");
   const int n = c ? atoi(c) : 0;
   if (n >= 16 || getenv("HALO_NO_REEXEC")) return;
@@ -526,14 +557,34 @@ static void reexec_self(void) {
 }
 hd_queue *hd_queue_create(hd_dev *d) {
   hd_queue *q = queue_create1(d);
+  if (getenv("HALO_QDELAY")) usleep((useconds_t)atoi(getenv("HALO_QDELAY")));
   hd_barrier(q);
   const uint64_t f = hd_submit(q);
   const double t0 = now_s();
   while (*q->fence_mem < f && now_s() - t0 < 0.25) _mm_pause();
-  if (*q->fence_mem < f) { reexec_self(); die("the GPU queue does not answer (CP fault at start; see dmesg)"); }
+  if (*q->fence_mem < f) {
+    if (getenv("HALO_KEEP_DEAD")) { fprintf(stderr, "halo: queue faulted, holding its VMID\n"); for (;;) pause(); }   // tools/vmid_hog
+    reexec_self(); die("the GPU queue does not answer (CP fault at start; see dmesg)");
+  }
   q->koff = 0;
   return q;
 }
+// First GPU touch of every 4 KB page of the buffers (and of the queue's kernarg arena) with the caller's kernel
+// touch(const void *p, uint64_t bytes) (one thread per page). A page fault there re-executes the process (see
+// hd_queue_create): after the 2026-12-03 GPU reset, first accesses to fresh mappings sometimes fault.
+void hd_probe(hd_queue *q, const hd_kernel *touch, const hd_buf *bufs, int n) {
+  for (int i = -1; i < n; i++) {
+    const hd_buf *b = i < 0 ? &q->karg : &bufs[i];
+    if (!b->size) continue;
+    struct { const void *p; uint64_t n; } a = { b->ptr, b->size };
+    const uint64_t pages = (b->size + 4095) / 4096;
+    hd_dispatch(q, touch, &a, sizeof a, (uint32_t)((pages + 255) / 256), 1, 1, 256, 1, 1);
+  }
+  const uint64_t f = hd_submit(q);
+  q->probe = 1; hd_wait(q, f); q->probe = 0;
+  if (*q->fence_mem < f) { hd_reexec(); die("GPU page fault while probing the buffers (see dmesg)"); }
+}
+
 void hd_queue_destroy(hd_queue *q) {
   hd_finish(q);
   struct kfd_ioctl_destroy_queue_args x = { .queue_id = q->queue_id };
