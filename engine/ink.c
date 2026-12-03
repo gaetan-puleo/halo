@@ -167,7 +167,7 @@ static void load_model(void) {
 static hd_kernel k_embed, k_rmsnorm, k_mix, k_control, k_mv_bf16, k_mv_f32, k_conv, k_prep, k_attn, k_gate, k_add,
                  k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax, k_ctl_h, k_ctl_o, k_head_q, k_head_s1, k_head_t1, k_head_s2, k_head_t, k_head_x, k_mv_p12, k_mv_p12x, k_xperm,
                  k_embed_b, k_rmsnorm_b, k_mix_b, k_control_b, k_gemm_bf16, k_mv_f32_b, k_conv_b, k_prep_b, k_attn_b, k_gate_b,
-                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as, k_conv_p, k_router_mm, k_sort_count, k_sort_scan, k_sort_scatter, k_ctl_o_t, k_moe_gu_nv, k_moe_gu_nv16;
+                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as, k_conv_p, k_router_mm, k_sort_count, k_sort_scan, k_sort_scatter, k_ctl_o_t, k_moe_gu_nv, k_moe_gu_nv16, k_rmsnorm_bb;
 // INK_PROF: per-kernel GPU time (timestamp after every dispatch)
 static uint64_t *prof_ts; static const char *prof_nm[65536]; static int prof_n = -1;
 // GB()..GE(): the dispatches in between are independent (no barrier between them, they overlap on the GPU)
@@ -555,16 +555,14 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
     for (int j = 0; j < 3; j++) { in[j] = P_mix + (swa ? 0 : j) * INK_D; ldi[j] = nq * INK_D; }
   }
   if (msg) for (int j = 0; j < 3; j++) { control_b(in[j], ldi[j], msg + j * INK_D, 4 * INK_D, y, j, P_in[j], T); in[j] = P_in[j]; ldi[j] = INK_D; }
-  if (swa && msg) { for (int j = 0; j < 3; j++) { rms_b(in[j], ldi[j], y->attn_norm, P_n[j], T); in[j] = P_n[j]; } }
-  else if (swa) { rms_b(in[0], ldi[0], y->attn_norm, P_n[0], T); in[0] = in[1] = in[2] = P_n[0]; }
-  else { rms_b(in[0], ldi[0], y->q_norm, P_n[0], T); rms_b(in[1], ldi[1], y->k_norm, P_n[1], T); rms_b(in[2], ldi[2], y->v_norm, P_n[2], T);
-         in[0] = P_n[0]; in[1] = P_n[1]; in[2] = P_n[2]; }
+  // norms write the bf16 copies the projections read (k_rmsnorm_bb = k_rmsnorm_b + k_f2bf_b)
   const uint16_t *ib[3];
+#define RMS_BB(X, LD, W, J) do { struct { const float *x, *w; uint16_t *y; uint32_t ldx; } a_ = { X, W, P_b[J], LD }; D(&k_rmsnorm_bb, T, 1, 256, &a_, sizeof a_); ib[J] = P_b[J]; } while (0)
   GB();
-  for (int j = 0; j < 3; j++) {
-    int k = 0; while (k < j && in[k] != in[j]) k++;
-    if (k < j) ib[j] = ib[k]; else { f2bf_b(in[j], INK_D, P_b[j], T, INK_D); ib[j] = P_b[j]; }
-  }
+  if (swa && msg) { for (int j = 0; j < 3; j++) RMS_BB(in[j], ldi[j], y->attn_norm, j); }
+  else if (swa) { RMS_BB(in[0], ldi[0], y->attn_norm, 0); ib[1] = ib[2] = ib[0]; }
+  else { RMS_BB(in[0], ldi[0], y->q_norm, 0); RMS_BB(in[1], ldi[1], y->k_norm, 1); RMS_BB(in[2], ldi[2], y->v_norm, 2); }
+#undef RMS_BB
   GE(); GB();
   gemm(ib[0], y->wq, P_Q, INK_QD, T, INK_QD, INK_D);
   gemm(ib[1], y->wk, P_Kp, INK_KVD, T, INK_KVD, INK_D);
@@ -587,11 +585,11 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
     struct { const float *q, *table; const _Float16 *kc, *vc; float *out; uint32_t pos0, swa; } a = { P_qo, P_tab, kc[slot], vc[slot], P_o, pos0, (uint32_t)swa };
     D(&k_attn_b, INK_NH, T, 256, &a, sizeof a);
   } else {
-    struct { const float *q, *table; const _Float16 *kc, *vc; float *out; uint32_t pos0, t, swa; } a = { P_qo, P_tab, kc[slot], vc[slot], P_o, pos0, T, (uint32_t)swa };
+    struct { const float *q, *table; const _Float16 *kc, *vc; float *out; uint32_t pos0, t, swa; const float *g; uint16_t *ob; } a =
+      { P_qo, P_tab, kc[slot], vc[slot], P_o, pos0, T, (uint32_t)swa, P_G, P_ob };   // output gate + bf16 fused
     D(&k_fa_b, (T + 15) / 16, INK_NKV, 96, &a, sizeof a);
   }
-  { struct { float *o; const float *g; uint32_t ldg; } a = { P_o, P_G, INK_QD }; D(&k_gate_b, INK_QD / 256, T, 256, &a, sizeof a); }
-  f2bf_b(P_o, INK_QD, P_ob, T, INK_QD);
+
   gemm(P_ob, y->wo, P_a, INK_D, T, INK_D, INK_QD);
 
   float *ffn_inp;
@@ -921,7 +919,7 @@ int main(int argc, char **argv) {
     { &k_embed_b, "k_embed_b" }, { &k_rmsnorm_b, "k_rmsnorm_b" }, { &k_mix_b, "k_mix_b" }, { &k_control_b, "k_control_b" },
     { &k_gemm_bf16, "k_gemm_bf16" }, { &k_mv_f32_b, "k_mv_f32_b" }, { &k_conv_b, "k_conv_b" }, { &k_prep_b, "k_prep_b" },
     { &k_attn_b, "k_attn_b" }, { &k_gate_b, "k_gate_b" }, { &k_router_b, "k_router_b" }, { &k_moe_sort, "k_moe_sort" },
-    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" }, { &k_moe_mm_nv16, "k_moe_mm_nv16" }, { &k_moe_mm_bf16, "k_moe_mm_bf16" },  { &k_f2bf_b, "k_f2bf_b" }, { &k_gemm_bb, "k_gemm_bb" }, { &k_ctl_h_b, "k_ctl_h_b" }, { &k_ctl_o_b, "k_ctl_o_b" }, { &k_attn_g, "k_attn_g" }, { &k_conv_p, "k_conv_p" }, { &k_router_mm, "k_router_mm" }, { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_ctl_o_t, "k_ctl_o_t" }, { &k_moe_gu_nv, "k_moe_gu_nv" }, { &k_moe_gu_nv16, "k_moe_gu_nv16" } };
+    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" }, { &k_moe_mm_nv16, "k_moe_mm_nv16" }, { &k_moe_mm_bf16, "k_moe_mm_bf16" },  { &k_f2bf_b, "k_f2bf_b" }, { &k_gemm_bb, "k_gemm_bb" }, { &k_ctl_h_b, "k_ctl_h_b" }, { &k_ctl_o_b, "k_ctl_o_b" }, { &k_attn_g, "k_attn_g" }, { &k_conv_p, "k_conv_p" }, { &k_router_mm, "k_router_mm" }, { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_ctl_o_t, "k_ctl_o_t" }, { &k_moe_gu_nv, "k_moe_gu_nv" }, { &k_moe_gu_nv16, "k_moe_gu_nv16" }, { &k_rmsnorm_bb, "k_rmsnorm_bb" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
   {   // hand-written assembly kernels: <dir>/ink_asm.hsaco next to ink.hsaco
     char ap[4096]; snprintf(ap, sizeof ap, "%s", argv[2]);

@@ -1170,7 +1170,7 @@ HD_KERNEL HD_BLOCK(256) void k_moe_gu_nv16(moemm_args a) { moe_mm<1, 16, 256, 25
 // grid (ceil(T/16), 8 kv groups), 96 threads = 3 waves = the 3 query heads of the group, 16 queries each.
 // score = scale*q.k + table[q][h][min(dist, EXT)] (table holds -sink), causal, SWA window; the zero sink logit is the
 // initial state of the online softmax (m = 0, l = 1).
-struct fab_args { const f32 *q, *table; const f16 *kc, *vc; f32 *out; u32 pos0, T, swa; };
+struct fab_args { const f32 *q, *table; const f16 *kc, *vc; f32 *out; u32 pos0, T, swa; const f32 *G; bf16 *ob; };
 HD_KERNEL HD_BLOCK(96) void k_fa_b(fab_args a) {
   constexpr u32 BQ = 16, BK = 32, D = INK_HD, LDQ = D + 8, LDK = D + 8, LDV = BK + 8, LDP = BK + 8;
   HD_SHARED u16 Qs[3][BQ * LDQ];
@@ -1250,7 +1250,15 @@ HD_KERNEL HD_BLOCK(96) void k_fa_b(fab_args a) {
     const u32 r = 2 * v + (l >> 4), qi = q0 + r;
     if (qi >= a.T) continue;
     const f32 il = 1.0f / ls[v];
-    for (u32 dt = 0; dt < 8; dt++) a.out[(u64)qi * INK_QD + h * D + dt * 16 + (l & 15)] = o[dt][v] * il;
+    if (a.ob) {   // fused output gate (as k_gate_b) and bf16 conversion for the output projection (as k_f2bf_b)
+      for (u32 dt = 0; dt < 8; dt++) {
+        const u64 ix = (u64)qi * INK_QD + h * D + dt * 16 + (l & 15);
+        f32 ov = o[dt][v] * il;
+        asm("" : "+v"(ov));
+        a.ob[ix] = (bf16)f2bf(ov * sigmoid(a.G[ix]));
+      }
+    } else
+      for (u32 dt = 0; dt < 8; dt++) a.out[(u64)qi * INK_QD + h * D + dt * 16 + (l & 15)] = o[dt][v] * il;
   }
 }
 
@@ -1736,4 +1744,16 @@ HD_KERNEL HD_BLOCK(256) void k_ctl_o_t(const f32 *cur, const f32 *msg, const bf1
     const f32 c = cur[(u64)tk * ldc + n], m = msg[(u64)tk * ldm + n];
     out[(u64)tk * INK_D + n] = __builtin_fmaf(-c, fo, __builtin_fmaf(ga, m, c));
   }
+}
+
+// k_rmsnorm_b writing the bf16 copy the GEMMs read (same ops, then the f2bf rounding of k_f2bf_b)
+HD_KERNEL HD_BLOCK(256) void k_rmsnorm_bb(const f32 *x, const f32 *w, bf16 *y, u32 ldx) {
+  HD_SHARED f32 red[8];
+  const u32 t = tid(), r = bid();
+  x += (u64)r * ldx; y += (u64)r * INK_D;
+  f32 v[9], ss = 0;
+  for (u32 i = 0; i < 9; i++) { v[i] = x[t + i * 256]; ss += v[i] * v[i]; }
+  const f32 s = block_sum256(ss, red);
+  const f32 sc = 1.0f / __builtin_sqrtf(s / INK_D + INK_EPS);
+  for (u32 i = 0; i < 9; i++) { f32 o = (v[i] * sc) * w[t + i * 256]; asm("" : "+v"(o)); y[t + i * 256] = (bf16)f2bf(o); }
 }
