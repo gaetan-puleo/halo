@@ -2142,3 +2142,95 @@ template <u32 NMAX> HD_DEV void attn_m3(const attnm_args &m) {
 }
 HD_KERNEL HD_BLOCK(256) void k_attn_m3s(attnm_args m) { attn_m3<1024>(m); }
 HD_KERNEL HD_BLOCK(256) void k_attn_m3f(attnm_args m) { attn_m3<4096>(m); }
+
+// ======================================================================== decode chains in one workgroup
+// The one-workgroup kernels of the decode chain are bound by load latency (cold data, one round of loads per step), so
+// every global load of a fused kernel is issued up front and the intermediate vectors stay in registers.
+// k_mixn = k_mix (same operations in the same order) + per output q an optional k_rmsnorm (w[q] != null -> y[q]).
+// out (the mix outputs, [nq][D]) is optional.
+struct mixn_args { const f32 *s[7]; const f32 *query; f32 *out; const f32 *w[3]; f32 *y[3]; u32 ns, nq; };
+HD_KERNEL HD_BLOCK(256) void k_mixn(mixn_args a) {
+  HD_SHARED f32 red[28][8];
+  HD_SHARED f32 p[4][7];
+  HD_SHARED f32 rn[3][8];
+  const u32 t = tid(), w = t / 32, l = lane();
+  f32 v[7][9], qv[4][9], wv[3][9];
+  for (u32 s = 0; s < 7; s++) for (u32 i = 0; i < 9; i++) v[s][i] = 0;
+  for (u32 q = 0; q < 4; q++) for (u32 i = 0; i < 9; i++) qv[q][i] = 0;
+  for (u32 q = 0; q < 3; q++) for (u32 i = 0; i < 9; i++) wv[q][i] = 0;
+  for (u32 s = 0; s < 7; s++) if (s < a.ns) for (u32 i = 0; i < 9; i++) v[s][i] = a.s[s][t + i * 256];
+  for (u32 q = 0; q < 4; q++) if (q < a.nq) for (u32 i = 0; i < 9; i++) qv[q][i] = a.query[q * INK_D + t + i * 256];
+  for (u32 q = 0; q < 3; q++) if (a.w[q]) for (u32 i = 0; i < 9; i++) wv[q][i] = a.w[q][t + i * 256];
+  for (u32 s = 0; s < 7; s++) if (s < a.ns) {
+    f32 ss = v[s][0] * v[s][0];
+    for (u32 i = 1; i < 9; i++) ss = __builtin_fmaf(v[s][i], v[s][i], ss);
+    ss = wave_sum(ss);
+    if (l == 0) red[s][w] = ss;
+  }
+  sync();
+  f32 sc[7];
+  for (u32 s = 0; s < 7; s++) {
+    const f32 tot = sum8r(red[s]);
+    sc[s] = 1.0f / __builtin_sqrtf(tot / INK_D + INK_EPS);
+  }
+  sync();
+  for (u32 q = 0; q < 4; q++) if (q < a.nq)
+    for (u32 s = 0; s < 7; s++) if (s < a.ns) {
+      f32 d = (v[s][0] * sc[s]) * qv[q][0];
+      for (u32 i = 1; i < 9; i++) d = __builtin_fmaf(v[s][i] * sc[s], qv[q][i], d);
+      d = wave_sum(d);
+      if (l == 0) red[q * 7 + s][w] = d;
+    }
+  sync();
+  if (t < a.nq) {
+    const f32 scale = 1.0f / __builtin_sqrtf((f32)INK_D);
+    f32 pv[7];
+    f32 m = -3.0e38f;
+    for (u32 s = 0; s < 7; s++) if (s < a.ns) {
+      const f32 tot = sum8r(red[t * 7 + s]);
+      pv[s] = tot;
+      m = __builtin_fmaxf(m, tot * scale);
+    }
+    f32 sum = 0;
+    for (u32 s = 0; s < 7; s++) if (s < a.ns) { const f32 e = exp_(pv[s] * scale - m); pv[s] = e; sum += e; }
+    const f32 inv = 1.0f / sum;
+    for (u32 s = 0; s < 7; s++) if (s < a.ns) p[t][s] = pv[s] * inv;
+  }
+  sync();
+  for (u32 q = 0; q < 4; q++) if (q < a.nq) {
+    f32 c[7], o[9];
+    for (u32 s = 0; s < 7; s++) c[s] = s < a.ns ? sc[s] * p[q][s] : 0.0f;
+    for (u32 i = 0; i < 9; i++) {
+      f32 x = c[0] * v[0][i];
+      for (u32 s = 1; s < 7; s++) if (s < a.ns) x = __builtin_fmaf(c[s], v[s][i], x);
+      asm("" : "+v"(x));
+      o[i] = x;
+    }
+    if (a.out) for (u32 i = 0; i < 9; i++) a.out[q * INK_D + t + i * 256] = o[i];
+    if (q < 3 && a.w[q]) {   // k_rmsnorm as compiled: fma chain, waves summed low to high, v_rsq, (w * v) * sc
+      f32 ss = o[0] * o[0];
+      for (u32 i = 1; i < 9; i++) ss = __builtin_fmaf(o[i], o[i], ss);
+      ss = wave_sum(ss);
+      if (l == 0) rn[q][w] = ss;
+      sync();
+      const f32 r = __builtin_amdgcn_rsqf(__builtin_fmaf(sum8f(rn[q]), 1.0f / INK_D, INK_EPS));
+      for (u32 i = 0; i < 9; i++) { f32 m = wv[q][i] * o[i]; asm("" : "+v"(m)); a.y[q][t + i * 256] = m * r; }
+    }
+  }
+}
+
+// ---- bench: cold read bandwidth of G workgroups (each thread: nl b128 loads, F in flight), result xor-ed into out
+template <int F, int ST> HD_DEV void bw_body(const u32x4 *src, u32 *out, u32 nl) {
+  const u32 t = tid(), b = bid();
+  u32 acc = 0;
+  const u32x4 *p = src + (u64)b * nl * 256 * ST + t * ST;
+  for (u32 i = 0; i < nl; i += F) {
+    u32x4 v[F];
+    for (u32 j = 0; j < F; j++) v[j] = p[(u64)(i + j) * 256 * ST];
+    for (u32 j = 0; j < F; j++) acc ^= v[j].x ^ v[j].w;
+  }
+  if (acc == 0x12345678u) out[0] = acc;
+}
+HD_KERNEL HD_BLOCK(256) void k_bw(const u32x4 *src, u32 *out, u32 nl) { bw_body<8, 1>(src, out, nl); }
+HD_KERNEL HD_BLOCK(256) void k_bw32(const u32x4 *src, u32 *out, u32 nl) { bw_body<32, 1>(src, out, nl); }
+HD_KERNEL HD_BLOCK(256) void k_bw4(const u32x4 *src, u32 *out, u32 nl) { bw_body<8, 4>(src, out, nl); }   // one b128 per 64-byte line

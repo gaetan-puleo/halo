@@ -170,7 +170,7 @@ static void load_model(void) {
 static hd_kernel k_embed, k_rmsnorm, k_mix, k_control, k_mv_bf16, k_mv_f32, k_conv, k_prep, k_attn, k_gate, k_add,
                  k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax, k_ctl_h, k_ctl_o, k_head_q, k_head_s1, k_head_t1, k_head_s2, k_head_t, k_head_x, k_mv_p12, k_mv_p12x, k_xperm,
                  k_embed_b, k_rmsnorm_b, k_mix_b, k_control_b, k_gemm_bf16, k_mv_f32_b, k_conv_b, k_prep_b, k_attn_b, k_gate_b,
-                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as, k_conv_p, k_router_mm, k_sort_count, k_sort_scan, k_sort_scatter, k_ctl_o_t, k_moe_gu_nv, k_moe_gu_nv16, k_rmsnorm_bb, k_prep_m, k_attn_m, k_attn_mg, k_argmax_m, k_cand_m, k_gemm_sk16, k_gemm_sk32, k_gemm_sk64, k_gemm_skp16, k_gemm_skp32, k_gemm_skp64, k_situ_q8, k_comb_conv, k_attn_m3s, k_attn_m3f, k_fa_d, k_tab_d, k_q2h, k_moe_dn_as, k_moe_gu_as;
+                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as, k_conv_p, k_router_mm, k_sort_count, k_sort_scan, k_sort_scatter, k_ctl_o_t, k_moe_gu_nv, k_moe_gu_nv16, k_rmsnorm_bb, k_prep_m, k_attn_m, k_attn_mg, k_argmax_m, k_cand_m, k_gemm_sk16, k_gemm_sk32, k_gemm_sk64, k_gemm_skp16, k_gemm_skp32, k_gemm_skp64, k_situ_q8, k_comb_conv, k_attn_m3s, k_attn_m3f, k_fa_d, k_tab_d, k_q2h, k_moe_dn_as, k_moe_gu_as, k_mixn;
 // INK_PROF: per-kernel GPU time (timestamp after every dispatch)
 static uint64_t *prof_ts; static const char *prof_nm[65536]; static int prof_n = -1;
 // GB()..GE(): the dispatches in between are independent (no barrier between them, they overlap on the GPU)
@@ -278,6 +278,24 @@ static void mix(float *const *blocks, int nb_, const float *cur, const float *qu
   a.s[nb_] = cur; a.query = query; a.out = out; a.ns = (uint32_t)nb_ + 1; a.nq = nq;
   D(&k_mix, 1, 1, 256, &a, sizeof a);
 }
+// mix + optional rms norm of each output (wn[q] -> yn[q]) in one kernel; out (the raw mix) optional. INK_NOFUSE: separate kernels
+static void rms(const float *x, const float *w, float *y);
+static int nofuse = -1;
+static void mixn(float *const *blocks, int nb_, const float *cur, const float *query, uint32_t nq, float *out, const float *const *wn, float *const *yn) {
+  if (nofuse < 0) nofuse = getenv("INK_NOFUSE") ? atoi(getenv("INK_NOFUSE")) : 0;
+  if (nofuse & 1) {
+    mix(blocks, nb_, cur, query, nq, out);
+    if (wn) { const int g0 = grp; if (!g0) GB(); for (uint32_t j = 0; j < nq; j++) rms(out + j * INK_D, wn[j], yn[j]); if (!g0) GE(); }
+    return;
+  }
+  struct { const float *s[7]; const float *query; float *out; const float *w[3]; float *y[3]; uint32_t ns, nq; } a;
+  memset(&a, 0, sizeof a);
+  if (nb_ + 1 > 7) DIE("too many blocks");
+  for (int i = 0; i < nb_; i++) a.s[i] = blocks[nb_ - 1 - i];
+  a.s[nb_] = cur; a.query = query; a.out = out; a.ns = (uint32_t)nb_ + 1; a.nq = nq;
+  if (wn) for (uint32_t j = 0; j < nq; j++) { a.w[j] = wn[j]; a.y[j] = yn[j]; }
+  D(&k_mixn, 1, 1, 256, &a, sizeof a);
+}
 static float *ctlh;
 // n controllers (q/k/v or ffn) at once: h stage (grid 8) then output stage (grid 9)
 static void control(const float *const *cur, const float *msg, const layer *y, int c0, int n, float *const *out) {
@@ -327,17 +345,27 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
   const int swa = ink_is_swa(il);
   float *inpSA = cur;
   const float *in[3] = { cur, cur, cur };
+  int normed = 0;
   if (y->attn_res_q) {
-    mix(bl->b, bl->n, cur, y->attn_res_q, swa ? 1 : 3, mixb);
-    for (int j = 0; j < 3; j++) in[j] = mixb + (swa ? 0 : j) * INK_D;
+    if (!msg) {   // mix + norms in one kernel
+      const float *wn[3] = { swa ? y->attn_norm : y->q_norm, y->k_norm, y->v_norm };
+      mixn(bl->b, bl->n, cur, y->attn_res_q, swa ? 1 : 3, dump_on || (nofuse & 1) ? mixb : NULL, wn, nb);
+      for (int j = 0; j < 3; j++) in[j] = nb[swa ? 0 : j];
+      normed = 1;
+    } else {
+      mixn(bl->b, bl->n, cur, y->attn_res_q, swa ? 1 : 3, mixb, NULL, NULL);
+      for (int j = 0; j < 3; j++) in[j] = mixb + (swa ? 0 : j) * INK_D;
+    }
   }
   GE();   // closes the group opened by forward() around the loop message mix
   if (msg) { dsum("msg", slot, msg, 4 * INK_D); control(in, msg, y, 0, 3, inb); for (int j = 0; j < 3; j++) { in[j] = inb[j]; dsum("ctl", slot, inb[j], INK_D); } }
-  GB();
-  if (swa && msg) { for (int j = 0; j < 3; j++) { rms(in[j], y->attn_norm, nb[j]); in[j] = nb[j]; } }
-  else if (swa) { rms(in[0], y->attn_norm, nb[0]); in[0] = in[1] = in[2] = nb[0]; }
-  else { rms(in[0], y->q_norm, nb[0]); rms(in[1], y->k_norm, nb[1]); rms(in[2], y->v_norm, nb[2]); in[0] = nb[0]; in[1] = nb[1]; in[2] = nb[2]; }
-  GE();
+  if (!normed) {
+    GB();
+    if (swa && msg) { for (int j = 0; j < 3; j++) { rms(in[j], y->attn_norm, nb[j]); in[j] = nb[j]; } }
+    else if (swa) { rms(in[0], y->attn_norm, nb[0]); in[0] = in[1] = in[2] = nb[0]; }
+    else { rms(in[0], y->q_norm, nb[0]); rms(in[1], y->k_norm, nb[1]); rms(in[2], y->v_norm, nb[2]); in[0] = nb[0]; in[1] = nb[1]; in[2] = nb[2]; }
+    GE();
+  }
 
   dsum("norm", slot, in[0], INK_D);
   GB();
@@ -384,10 +412,11 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
   if (ip % INK_BLK == 0) { conv(ab, y->aconv, NULL, cs[slot] + INK_CS_A * 3, ab, INK_D, 1); bl->b[bl->n++] = inpSA; ffn_inp = ab; }
   else { conv_r(ab, y->aconv, NULL, cs[slot] + INK_CS_A * 3, ffi, INK_D, 1, inpSA); ffn_inp = ffi; }
 
-  mix(bl->b, bl->n, ffn_inp, y->ffn_res_q, 1, mb);
-  const float *m = mb;
-  if (msg) { const float *ci[1] = { mb }; control(ci, msg, y, 3, 1, inb); m = inb[0]; }
-  rms(m, y->ffn_norm, mn);
+  if (msg) {
+    mixn(bl->b, bl->n, ffn_inp, y->ffn_res_q, 1, mb, NULL, NULL);
+    const float *ci[1] = { mb }; control(ci, msg, y, 3, 1, inb);
+    rms(inb[0], y->ffn_norm, mn);
+  } else { const float *wn[1] = { y->ffn_norm }; float *yn[1] = { mn }; mixn(bl->b, bl->n, ffn_inp, y->ffn_res_q, 1, (nofuse & 1) ? mb : NULL, wn, yn); }
   dsum("ffn_inp", slot, ffn_inp, INK_D); dsum("ffn_norm", slot, mn, INK_D);
 
   // MoE
@@ -492,13 +521,12 @@ static void forward(uint32_t tok, uint32_t pos) {
       const uint32_t slot = pass == 0 ? ip : INK_NPHYS + (pass - 1) * INK_NCORE + (ip - INK_LS);
       if (pass == 0) { cur = visit(ip, slot, ip, cur, &bl, NULL, xcur[v], pos); v++; continue; }
       GB();
-      mix(bank.b, bank.n, bank_out, L[ip].msg_q, 4, msgs);
+      mixn(bank.b, bank.n, bank_out, L[ip].msg_q, 4, msgs, NULL, NULL);
       cur = visit(ip, slot, ip, cur, &bl, msgs, xcur[v], pos); v++;
     }
   }
   for (uint32_t il = INK_LE; il < INK_NPHYS; il++) { cur = visit(il, il, il, cur, &bl, NULL, xcur[v], pos); v++; }
-  mix(bl.b, bl.n, cur, out_res_q, 1, mb);
-  rms(mb, out_norm, mn);
+  { const float *wn[1] = { out_norm }; float *yn[1] = { mn }; mixn(bl.b, bl.n, cur, out_res_q, 1, (nofuse & 1) ? mb : NULL, wn, yn); }
   head();
 }
 
@@ -1167,7 +1195,7 @@ int main(int argc, char **argv) {
     { &k_embed_b, "k_embed_b" }, { &k_rmsnorm_b, "k_rmsnorm_b" }, { &k_mix_b, "k_mix_b" }, { &k_control_b, "k_control_b" },
     { &k_gemm_bf16, "k_gemm_bf16" }, { &k_mv_f32_b, "k_mv_f32_b" }, { &k_conv_b, "k_conv_b" }, { &k_prep_b, "k_prep_b" },
     { &k_attn_b, "k_attn_b" }, { &k_gate_b, "k_gate_b" }, { &k_router_b, "k_router_b" }, { &k_moe_sort, "k_moe_sort" },
-    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" }, { &k_moe_mm_nv16, "k_moe_mm_nv16" }, { &k_moe_mm_bf16, "k_moe_mm_bf16" },  { &k_f2bf_b, "k_f2bf_b" }, { &k_gemm_bb, "k_gemm_bb" }, { &k_ctl_h_b, "k_ctl_h_b" }, { &k_ctl_o_b, "k_ctl_o_b" }, { &k_attn_g, "k_attn_g" }, { &k_conv_p, "k_conv_p" }, { &k_router_mm, "k_router_mm" }, { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_ctl_o_t, "k_ctl_o_t" }, { &k_moe_gu_nv, "k_moe_gu_nv" }, { &k_moe_gu_nv16, "k_moe_gu_nv16" }, { &k_rmsnorm_bb, "k_rmsnorm_bb" }, { &k_prep_m, "k_prep_m" }, { &k_attn_m, "k_attn_m" }, { &k_attn_mg, "k_attn_mg" }, { &k_argmax_m, "k_argmax_m" }, { &k_cand_m, "k_cand_m" }, { &k_gemm_sk16, "k_gemm_sk16" }, { &k_gemm_sk32, "k_gemm_sk32" }, { &k_gemm_sk64, "k_gemm_sk64" }, { &k_gemm_skp16, "k_gemm_skp16" }, { &k_gemm_skp32, "k_gemm_skp32" }, { &k_gemm_skp64, "k_gemm_skp64" }, { &k_situ_q8, "k_situ_q8" }, { &k_comb_conv, "k_comb_conv" }, { &k_attn_m3s, "k_attn_m3s" }, { &k_attn_m3f, "k_attn_m3f" }, { &k_fa_d, "k_fa_d" }, { &k_tab_d, "k_tab_d" }, { &k_q2h, "k_q2h" } };
+    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" }, { &k_moe_mm_nv16, "k_moe_mm_nv16" }, { &k_moe_mm_bf16, "k_moe_mm_bf16" },  { &k_f2bf_b, "k_f2bf_b" }, { &k_gemm_bb, "k_gemm_bb" }, { &k_ctl_h_b, "k_ctl_h_b" }, { &k_ctl_o_b, "k_ctl_o_b" }, { &k_attn_g, "k_attn_g" }, { &k_conv_p, "k_conv_p" }, { &k_router_mm, "k_router_mm" }, { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_ctl_o_t, "k_ctl_o_t" }, { &k_moe_gu_nv, "k_moe_gu_nv" }, { &k_moe_gu_nv16, "k_moe_gu_nv16" }, { &k_rmsnorm_bb, "k_rmsnorm_bb" }, { &k_prep_m, "k_prep_m" }, { &k_attn_m, "k_attn_m" }, { &k_attn_mg, "k_attn_mg" }, { &k_argmax_m, "k_argmax_m" }, { &k_cand_m, "k_cand_m" }, { &k_gemm_sk16, "k_gemm_sk16" }, { &k_gemm_sk32, "k_gemm_sk32" }, { &k_gemm_sk64, "k_gemm_sk64" }, { &k_gemm_skp16, "k_gemm_skp16" }, { &k_gemm_skp32, "k_gemm_skp32" }, { &k_gemm_skp64, "k_gemm_skp64" }, { &k_situ_q8, "k_situ_q8" }, { &k_comb_conv, "k_comb_conv" }, { &k_attn_m3s, "k_attn_m3s" }, { &k_attn_m3f, "k_attn_m3f" }, { &k_fa_d, "k_fa_d" }, { &k_tab_d, "k_tab_d" }, { &k_q2h, "k_q2h" }, { &k_mixn, "k_mixn" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
   {   // hand-written assembly kernels: <dir>/ink_asm.hsaco next to ink.hsaco
     char ap[4096]; snprintf(ap, sizeof ap, "%s", argv[2]);
@@ -1274,6 +1302,22 @@ int main(int argc, char **argv) {
       prof_n = 0; hd_timestamp(q, &prof_ts[0]); forward(3000, 60); hd_finish(q); prof_report(); prof_n = -1;
     }
     d_only = 0;
+    if (getenv("INK_BW")) {   // read bandwidth against the number of workgroups (cold: a new region each time)
+      static const char *kn[3] = { "k_bw", "k_bw32", "k_bw4" };
+      for (int v = 0; v < 3; v++) for (int hot = 0; hot < 2; hot++) {
+        hd_kernel k_bw; if (hd_kernel_get(g_code, kn[v], &k_bw)) DIE("k_bw");
+        const uint32_t st = v == 2 ? 4 : 1;
+        for (uint32_t kb = 128; kb <= 512; kb *= 4) for (uint32_t g = 1; g <= 8; g *= 8) {
+          const uint32_t nl = kb * 1024 / g / 4096 / st / 32 * 32; size_t off = 0; const int n = 2000;
+          if (!nl) continue;
+          hd_finish(q); double t0 = now();
+          for (int i = 0; i < n; i++) { struct { const void *s; uint32_t *o; uint32_t nl; } a = { wbase + (1u << 30) + off, tokb + 32, nl }; D(&k_bw, g, 1, 256, &a, sizeof a); if (!hot) off += (size_t)3 << 20; }
+          hd_finish(q); const double us = (now() - t0) / n * 1e6;
+          fprintf(stderr, "bw %-6s %s %4u KB grid %2u: %.2f us (%.0f GB/s)\n", kn[v], hot ? "hot " : "cold", nl * g * 4 * st, g, us, nl * g * 4096.0 * st / us / 1e3);
+        }
+      }
+      return 0;
+    }
     const int N = 4000; const layer *y = &L[8]; double t0;
 #define UB(NAME, ...) do { hd_finish(q); t0 = now(); for (int i_ = 0; i_ < N; i_++) { __VA_ARGS__; } hd_finish(q); fprintf(stderr, "%-12s %.2f us\n", NAME, (now() - t0) / N * 1e6); } while (0)
     { struct { uint32_t *go; uint32_t nw; } n = { tokb + 64, 0 }; (void)n; }
