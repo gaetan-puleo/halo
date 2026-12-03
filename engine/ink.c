@@ -305,6 +305,10 @@ static void add(const float *x, const float *y, float *o, uint32_t n) {
 }
 
 // ---- debug: INK_DUMP=1 prints buffer sums like llama-eval-callback (first token only)
+// Fast mode (INK_FAST=1): results need not be bit-identical to the exact engine. Kernels may reorder sums, change the
+// rounding of intermediates or run on another device (NPU). Accepted when ./ink-fast passes: same tokens as the
+// references, same top-1 and close logits on the long prompts. The default (exact) mode never takes these paths.
+static int ink_fast;
 static int dump_on;
 static void dsum(const char *name, uint32_t il, const float *p, uint32_t n) {
   if (!dump_on) return;
@@ -1244,6 +1248,7 @@ int main(int argc, char **argv) {
     }
     return 0;
   }
+  ink_fast = getenv("INK_FAST") != NULL; (void)ink_fast;
   if (getenv("INK_PP")) {   // prefill benchmark: INK_PP=n tokens (+ INK_PROF for per-kernel time)
     const uint32_t n = (uint32_t)atoi(getenv("INK_PP"));
     static uint32_t tk[INK_MAXCTX]; for (uint32_t i = 0; i < n; i++) tk[i] = 1000 + (i * 7919) % 150000;
@@ -1338,6 +1343,12 @@ int main(int argc, char **argv) {
     dump_on = getenv("INK_DUMPLAST") != NULL;   // dump the last prompt token after a batched prefill
     forward(P[np - 1], pos++); hd_finish(q);
     dump_on = 0;
+  }
+  if (getenv("INK_LOGOUT")) {   // every logit of the first step, for the fast-mode comparison (tools/ink_fastcmp.py)
+    const uint32_t keep = outtok[0];
+    head_full(); hd_finish(q);
+    FILE *f = fopen(getenv("INK_LOGOUT"), "wb"); if (f) { fwrite(logits, 4, INK_VU, f); fclose(f); }
+    outtok[0] = keep;
   }
   const double t_prompt = now() - tp;
   printf("tokens:");

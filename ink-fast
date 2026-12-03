@@ -1,0 +1,19 @@
+#!/bin/sh
+# Acceptance of the fast mode (INK_FAST=1): tokens of the references, then logits against the exact engine on the long prompts
+cd "$(dirname "$(readlink -f "$0")")"
+M=${HALO_INK_MODEL:-$HOME/models/inkling-2-mini/Inkling-2-Mini-UD-Q8_K_XL.gguf}
+make ink 2>&1 | grep -E "error|warning: unused" | head
+ok=1
+for r in ${REFS-iref1 iref3 iref2}; do
+  P=$(grep ^prompt: /tmp/$r.txt | cut -d: -f2); N=$(grep ^tokens: /tmp/$r.txt | wc -w)
+  INK_FAST=1 flock ~/gpu.lock timeout 900 ./build/ink $M build/ink.hsaco $((N-1)) $P > /tmp/ifast_$r.txt 2>/tmp/ink_e.txt
+  if cmp -s /tmp/ifast_$r.txt /tmp/ibase_$r.txt; then echo "$r SAME TOKENS"; else
+    n=$(python3 -c "a=open('/tmp/ifast_$r.txt').read().split(); b=open('/tmp/ibase_$r.txt').read().split(); print(next((i for i,(x,y) in enumerate(zip(a,b)) if x!=y), min(len(a),len(b)))-1, '/', len(b)-1)")
+    echo "$r TOKENS DIVERGE after $n"; ok=0; fi
+done
+for p in p2241 p11k; do
+  [ -f ~/halo_tmp/logits_$p.bin ] || INK_LOGOUT=$HOME/halo_tmp/logits_$p.bin flock ~/gpu.lock ./build/ink $M build/ink.hsaco 1 $(cat /tmp/$p.txt) >/dev/null 2>&1
+  INK_FAST=1 INK_LOGOUT=/tmp/logits_fast_$p.bin flock ~/gpu.lock ./build/ink $M build/ink.hsaco 1 $(cat /tmp/$p.txt) 2>&1 >/dev/null | grep -o "prompt.*tok/s)" | sed "s/ |.*//"
+  printf "%s: " $p; $HOME/npu/venv/bin/python tools/ink_fastcmp.py ~/halo_tmp/logits_$p.bin /tmp/logits_fast_$p.bin || ok=0
+done
+[ $ok = 1 ] && echo "FAST MODE ACCEPTED" || echo "FAST MODE REJECTED"
