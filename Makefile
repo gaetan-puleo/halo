@@ -102,3 +102,10 @@ $(B)/lbench: tools/lbench.c $(B)/libhalo.a kernels/lbench.hip kernels/halo_dev.h
 
 $(B)/wbench5: tools/wbench5.c $(B)/libhalo.a
 	$(CC) $(CFLAGS) -mavx512f $< -L$(B) -lhalo -lm -lpthread -o $@
+
+# NPU tools (need the amdxdna driver headers and the IOMMU; see docs/NPU.md)
+npu: $(B)/npu0 $(B)/npu1 $(B)/npu2
+$(B)/npu0: npu/npu0.c | $(B)
+	$(CC) -O2 -Wall $< -o $@
+$(B)/npu%: npu/npu%.c npu/npu.h | $(B)
+	$(CC) -O2 -Wall $< -o $@

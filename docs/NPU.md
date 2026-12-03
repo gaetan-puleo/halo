@@ -16,7 +16,7 @@ aiecc.py --no-xchesscc --no-xbridge --peano=$P --aie-generate-pdi --pdi-name=x.p
 ```
 Example in `~/npu/pt` (one core, out = in + 1, 4096 bytes). The repo examples of mlir-aie HEAD need a newer wheel.
 
-## Run it (`npu/npu1.c`)
+## Run it (`npu/npu.h`: `npu_open`, `npu_buf`, `npu_run`; `npu/npu1.c`, `npu/npu2.c`)
 
 1. `CREATE_BO` type `DEV_HEAP`, 64 MiB; `GET_BO_INFO` gives the mmap offset. Map it at an address aligned on 64 MiB.
 2. `CREATE_HWCTX`: qos pointer, `max_opc` 2048, `num_tiles` 32 (8 columns x 4 core rows).
@@ -30,8 +30,9 @@ Example in `~/npu/pt` (one core, out = in + 1, 4096 bytes). The repo examples of
    Poll the state in the header: 4 completed, 5 error, 8 timeout.
 
 ```sh
-NPU_CU=1 NPU_SHARE=1 ./build/npu1 ~/npu/pt/pt.pdi ~/npu/pt/pt_insts.bin            # out = in + 1 on a core, 4096 B
-NPU_CU=1 NPU_SHARE=1 NPU_ADD=0 ./build/npu1 ~/npu/lb/b16777216/lb.pdi ~/npu/lb/b16777216/lb_insts.bin 16777216   # loopback
+make npu
+./build/npu1 ~/npu/pt/pt.pdi ~/npu/pt/pt_insts.bin                                # out = in + 1 on a core, 4096 B
+NPU_ADD=0 ./build/npu1 ~/npu/lb/b16777216/lb.pdi ~/npu/lb/b16777216/lb_insts.bin 16777216   # loopback
 ```
 
 ## Facts measured
@@ -85,17 +86,17 @@ address high (low 16 bits), ...
   bounded by the experts' share (about 40 % of the prefill after the assembly kernels) minus the 5-9 % of the IOMMU.
   Not planned: the fast mode below is the chosen way.
 
-## Fast mode (`INK_FAST=1`, results close instead of bit-identical; acceptance `./ink-fast`)
+## Fast mode (`INK_FAST=1`, results close instead of bit-identical; acceptance `scripts/ink-fast`)
 
 It removes the exactness block. What remains to make the NPU pay, in order:
 1. MACs per streamed byte: keep the activation rows in the cores and stream each expert's weights once, to several
    cores at a time (128 MACs per byte and per core at 64 rows; 0.7 T MAC/s per core at 5.6 GB/s on paper).
 2. The scales: one per 32 activations and one per 16 weights, so integer accumulation over K is not the same sum.
    Either bf16 operands on the NPU (weights exact in bf16, activations rounded to 8 bits: to be accepted by
-   `./ink-fast` first, simulated on the GPU), or int16 weights. Rate of the bf16 product on a core: not measured.
+   `scripts/ink-fast` first, simulated on the GPU), or int16 weights. Rate of the bf16 product on a core: not measured.
 3. Outputs back to the GPU, and the split of the expert tiles between the two devices.
 
-Simulation on the GPU (`INK_FAST=1 INK_FAST_BF=1|2 ./ink-fast`, on the build before the merges): activation x block
+Simulation on the GPU (`INK_FAST=1 INK_FAST_BF=1|2 scripts/ink-fast`, on the build before the merges): activation x block
 scale rounded to bf16 (8 bits) or f16 (11 bits) keeps the top-1 of the long prompts (KL 0.006-0.008 on the 2241-token
 one, logits moved by 2-4) but the reference tokens diverge after 26-64 tokens: the model amplifies a 2e-4 relative
 error, while it tolerates the 1-ulp noise of the WMMA. Decision of the owner: such divergence is allowed in the fast

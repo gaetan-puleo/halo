@@ -1,6 +1,6 @@
 #!/bin/sh
 # bit-level check against the reference tree (~/dev/halo_base): first-token dump, and the last token after a long prompt
-cd "$(dirname "$(readlink -f "$0")")"
+cd "$(dirname "$(readlink -f "$0")")/.."
 M=${HALO_INK_MODEL:-$HOME/models/inkling-2-mini/Inkling-2-Mini-UD-Q8_K_XL.gguf}
 make ink 2>&1 | grep -E "error" | head
 P=$(grep ^prompt: /tmp/iref3.txt | cut -d: -f2)

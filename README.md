@@ -7,6 +7,7 @@ It talks to the GPU directly, generates part of its kernels as assembly, and ref
 |---|---|---|
 | `ink` | Inkling-2-Mini (`Inkling-2-Mini-UD-Q8_K_XL.gguf`) | [docs/INKLING.md](docs/INKLING.md) |
 | `q38` | Qwen3.8-Flash-Next (`UD-Q4_K_XL`) | [docs/Q38.md](docs/Q38.md) |
+| `q35` | Qwen3.5-0.8B (`Q8_0`), the first engine | `./q35-chat` |
 
 Inkling-2-Mini, same machine, same GGUF, single session (2026-12-03, IOMMU off):
 
@@ -24,7 +25,12 @@ llama.cpp on the reference prompts; `INK_FAST=1` trades bit-identity for about 5
 make ink
 ./ink-chat                      # interactive
 ./ink-serve --sessions 16       # OpenAI-compatible server on 127.0.0.1:8080
+scripts/ink-test                # regression against the reference tokens (needs the reference files, see docs/METHOD.md)
 ```
+
+Layout: `src/`, `include/` the runtime (`libhalo`); `kernels/` device header and microbenchmark kernels; `engine/` the
+engines and the assembly generators; `scripts/` regression and benchmark scripts (`ink-test`, `ink-pp`, `ink-dump`,
+`ink-fast`, `q38-test`); `tools/`, `tests/` microbenchmarks and probes; `npu/` direct NPU access.
 
 - [docs/STRIX.md](docs/STRIX.md): the machine as measured (memory bus, caches, WMMA, NPU) and the dead ends.
 - [docs/METHOD.md](docs/METHOD.md): how the engines were optimised, commands, traps.

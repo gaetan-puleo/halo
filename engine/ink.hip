@@ -1284,7 +1284,7 @@ struct fab_args { const f32 *q, *table; const f16 *kc, *vc; f32 *out; u32 pos0, 
 // distance is >= EXT; slot 0 is far for every query). A lane reads its 8 values of a key as two b128 from consecutive
 // memory instead of 8 single floats from 8 table rows (those gathers were 40 % of the kernel).
 #define FA_DW 1104u
-// FA_X: timing-only variants (bit mask, ./fax.sh; every part stays alive and every value finite, the results are wrong):
+// FA_X: timing-only variants (bit mask, scripts/fax.sh; every part stays alive and every value finite, the results are wrong):
 // 1 / 2: Q.K / P.V WMMAs replaced by xors of their operands; 4 / 8: their fragment reads dropped (WMMA on registers);
 // 16: no K / V loads; 32: no table loads; 64 / 128 / 512: V^T / K / P stores for the first key block only;
 // 256: softmax without exp and reductions; 1024: no workgroup barriers
@@ -1514,7 +1514,7 @@ template <int H> HD_DEV void tabd_body(tabd_args a) {
     const i32 kpos = wbase + (i32)(x / 16), e = pq - kpos;
     if (e < 0 || kpos < 0) continue;   // a key after the query, or before position 0 (never read: half of the slots of the first 1055 positions)
     f32 v = nf(0.0f);
-#ifdef TAB_X   // timing only (./fax.sh 0 with FAXD=-DTAB_X=n): 1 = the stores without the chains, 3 = the chains with one store per thread, 4 = every store to the same 1 KB
+#ifdef TAB_X   // timing only (scripts/fax.sh 0 with FAXD=-DTAB_X=n): 1 = the stores without the chains, 3 = the chains with one store per thread, 4 = every store to the same 1 KB
     if (TAB_X == 1) { dg[x] = nf((f32)e - sk); continue; }
 #endif
     if (e < (i32)INK_EXT) {

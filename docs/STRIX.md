@@ -1,6 +1,6 @@
 # Strix Halo, measured
 
-Facts measured by halo on strix-002 (gfx1151, 128 GB). Tools: `build/wbench4`, `build/wbench5`, `ink-test`, `ink-pp`.
+Facts measured by halo on strix-002 (gfx1151, 128 GB). Tools: `build/wbench4`, `build/wbench5`, `scripts/ink-test`, `scripts/ink-pp`.
 
 | Fact | Number |
 |---|---|
@@ -13,7 +13,7 @@ Facts measured by halo on strix-002 (gfx1151, 128 GB). Tools: `build/wbench4`, `
 | Dispatch + barrier | 0.43 us |
 | Sync inside one dispatch | 8.8 us at 40 workgroups; plain cross-workgroup loads are stale |
 | GPU -> CPU -> GPU round trip | 5.6 us |
-| IOMMU on (NPU active) | GPU 5-9 % slower, cause not found |
+| IOMMU on (NPU active) | GPU 4-9 % slower, cause not found (4 % on the last comparison: pp2048 2061 / 2145, decode 44.8 / 46.5) |
 | Waves run at once per CU (`build/wbench6`) | 32 with <= 96 VGPRs and <= 16 KB of LDS per 8-wave workgroup; 16 with <= 192 VGPRs and <= 32 KB; 8 above (256 VGPRs or > 32 KB) |
 | Workgroup launch | 0.4 ms for 180 000 workgroups that exit at once |
 | One workgroup reading cold memory | 18 GB/s with 8 loads in flight per thread, 36-40 with 32 (16+ workgroups: 190); hot: 75-180 GB/s (`INK_BW=1 INK_UB=1`) |
@@ -38,7 +38,7 @@ Facts measured by halo on strix-002 (gfx1151, 128 GB). Tools: `build/wbench4`, `
 - Prefill attention (`k_fa_d`), 125 -> 54 ms per 2048 tokens: LDS brought from 35.8 to 31.8 KB (blocks of 32 bytes split by
   row parity instead of padded rows) so two workgroups run per compute unit, batches of exactly 160 rows = 80 workgroups =
   one full pass, K / V prefetch issued after the barrier (the compiler waits for pending loads at a barrier), scores
-  without masks for the key blocks every query sees. Tools: `build/lbench` (LDS), `./fax.sh` (timing variants `FA_X`).
+  without masks for the key blocks every query sees. Tools: `build/lbench` (LDS), `scripts/fax.sh` (timing variants `FA_X`).
 
 ## Decode: the small kernels (3.3 -> 2.0 ms of a 22.3 ms token)
 
@@ -103,7 +103,8 @@ No XRT: DRM ioctls of `amdxdna` on `/dev/accel/accel0` (`npu/npu0.c`, `npu/npu1.
 
 Status: programs run and return correct data (`docs/NPU.md`). Nothing offloaded. In exact mode nothing can be: the
 GPU's f16 matrix instruction is not exact, so no other device reproduces the engine's results. The fast mode
-(`INK_FAST=1`) allows it; the work left is listed in `docs/NPU.md`. Until then the NPU is a net cost of 5-9 %.
+(`INK_FAST=1`) allows it; the work left is listed in `docs/NPU.md`. The machine boots with `amd_iommu=off` since
+2026-12-03: the NPU is off and the GPU gets its 4 % back.
 
 ## Dead ends
 

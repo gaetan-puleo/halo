@@ -1,6 +1,6 @@
 # How the engines were optimised (method, tools, traps)
 
-Everything here was learned on strix-002 on 2026-12-03. Read `docs/STRIX.md` for the machine facts.
+Everything here was learned on the test machine (`strix-002`, reached by ssh from a workstation) on 2026-12-03. Read `docs/STRIX.md` for the machine facts.
 
 ## The loop
 
@@ -14,9 +14,10 @@ measure the two or three numbers that decide it (rate, feed, exactness) with thr
 | Purpose | Command (on strix-002, in the repo copy) |
 |---|---|
 | Sync from the workstation | `tar c --exclude=build --exclude=.git . \| ssh strix-002 'tar x -C ~/dev/halo'` |
+| NPU on / off | boot without / with `amd_iommu=off` (grubby, `/etc/default/grub`, `/etc/kernel/cmdline`), then `cp -p ~/halo_tmp/* /tmp/` |
 | Build | `make ink` (after a change of `engine/gen_*.py`: `rm -f build/ink_asm.hsaco` first) |
-| Prefill identity + bench | `LONG=1 PP="512 2048" ./ink-pp` (hashes f072baba / 84a47138; prints `SCRATCH` for kernels the loader will refuse) |
-| References | `./ink-test` (`REFS="iref1 iref3 iref2"`, `NOTG=1` skips the decode profile) |
+| Prefill identity + bench | `LONG=1 PP="512 2048" scripts/ink-pp` (hashes f072baba / 84a47138; prints `SCRATCH` for kernels the loader will refuse) |
+| References | `scripts/ink-test` (`REFS="iref1 iref3 iref2"`, `NOTG=1` skips the decode profile) |
 | Exact profile | `INK_PP=2048 INK_PROF=2 flock ~/gpu.lock ./build/ink $M build/ink.hsaco 1 1` |
 | Decode split | `INK_UB=1 ...` (all / all but head / streaming only / small kernels only, hot per-kernel times) |
 | Real prompt | `flock ~/gpu.lock ./build/ink $M build/ink.hsaco 1 $(cat /tmp/p11k.txt)` |
@@ -27,8 +28,8 @@ measure the two or three numbers that decide it (rate, feed, exactness) with thr
 | Timing variants of the expert GEMM | `MOE_VARS="x1:nowmma,nofmac;x2:nodec" make` then `INK_MOE_X=x1,x2` with `INK_PROF=2` (scratch outputs, routing untouched) |
 | Profile on a real prompt | `INK_PPFILE=/tmp/p11k.txt INK_PP=11010 INK_PROF=2 ...` |
 | Time per group of dispatches | `INK_PROFG=1` (no extra barriers) |
-| Layer dumps | `./ink-dump` (short and long context, against `~/dev/halo_base`) |
-| Fast mode acceptance | `./ink-fast` (`INK_FAST=1`: top-1 and KL of the logits against the exact engine; `KL=0.02`) |
+| Layer dumps | `scripts/ink-dump` (short and long context, against `~/dev/halo_base`) |
+| Fast mode acceptance | `scripts/ink-fast` (`INK_FAST=1`: top-1 and KL of the logits against the exact engine; `KL=0.02`) |
 | WMMA rounding | `build/wmma_round` (`WR_MAP=1`, `WR_DIAG=1`) |
 | Waves per CU | `MOE_OCC=1 make build/ink_asm.hsaco build/wbench6` |
 | NPU | `build/npu1` (run a design, loopback, `NPU_N` MAC bench), `build/npu2` (GEMM tiles); designs in `npu/designs/` |

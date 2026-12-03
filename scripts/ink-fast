@@ -1,7 +1,7 @@
 #!/bin/sh
 # Acceptance of the fast mode (INK_FAST=1). Tokens may diverge from the references (reported); the logits of the long
 # prompts must keep the exact engine's top-1 and stay within KL <= ${KL:-0.02}.
-cd "$(dirname "$(readlink -f "$0")")"
+cd "$(dirname "$(readlink -f "$0")")/.."
 M=${HALO_INK_MODEL:-$HOME/models/inkling-2-mini/Inkling-2-Mini-UD-Q8_K_XL.gguf}
 make ink 2>&1 | grep -E "error|warning: unused" | head
 ok=1

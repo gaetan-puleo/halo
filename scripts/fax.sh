@@ -1,7 +1,7 @@
 #!/bin/sh
-# timing-only variants of k_fa_d: ./fax.sh "0 1 2 ..." (FA_X bit mask, engine/ink.hip), FAXD="-D..." -> pp tok/s and the
+# timing-only variants of k_fa_d: scripts/fax.sh "0 1 2 ..." (FA_X bit mask, engine/ink.hip), FAXD="-D..." -> pp tok/s and the
 # k_fa_d / k_tab_d / k_prep_b ms of the INK_PROF=2 profile at N (2048) tokens
-cd "$(dirname "$(readlink -f "$0")")"
+cd "$(dirname "$(readlink -f "$0")")/.."
 M=${HALO_INK_MODEL:-$HOME/models/inkling-2-mini/Inkling-2-Mini-UD-Q8_K_XL.gguf}
 CMD=$(make -n -B build/ink.hsaco | grep ink.hip)
 for x in $1; do

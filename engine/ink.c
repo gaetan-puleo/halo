@@ -387,7 +387,7 @@ static void add(const float *x, const float *y, float *o, uint32_t n) {
 
 // ---- debug: INK_DUMP=1 prints buffer sums like llama-eval-callback (first token only)
 // Fast mode (INK_FAST=1): results need not be bit-identical to the exact engine. Kernels may reorder sums, change the
-// rounding of intermediates or run on another device (NPU). Accepted when ./ink-fast passes: same tokens as the
+// rounding of intermediates or run on another device (NPU). Accepted when scripts/ink-fast passes: same tokens as the
 // references, same top-1 and close logits on the long prompts. The default (exact) mode never takes these paths.
 static int ink_fast, fast_as, fast_tab; static hd_kernel k_q2hs, k_tab_h, k_fa_h;
 static int dump_on;

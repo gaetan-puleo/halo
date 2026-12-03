@@ -1,6 +1,6 @@
 #!/bin/sh
 # prefill check: K/V cache + last-token dump hash after a 2241-token prompt (must stay b706ec8b...), then prefill benches
-cd "$(dirname "$(readlink -f "$0")")"
+cd "$(dirname "$(readlink -f "$0")")/.."
 M=${HALO_INK_MODEL:-$HOME/models/inkling-2-mini/Inkling-2-Mini-UD-Q8_K_XL.gguf}
 make ink 2>&1 | grep -E "error|warning: unused" | head
 /opt/rocm/llvm/bin/clang -x hip --cuda-device-only --offload-arch=gfx1151 -nogpulib -nogpuinc --no-gpu-bundle-output -O3 -std=c++20 -ffast-math -Xclang -target-feature -Xclang -real-true16 -S engine/ink.hip -o /tmp/ink.s 2>&1 | grep error

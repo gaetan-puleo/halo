@@ -1,6 +1,6 @@
 #!/bin/sh
 # q38 regression against the llama.cpp references (one q38 process for all of them): first differing token, margins there
-cd ~/dev/halo
+cd "$(dirname "$(readlink -f "$0")")/.."
 M=$(ls ~/models/qwen3.8-flash-next-UD-Q4_K_XL/*00001-of*.gguf)
 J=/tmp/q38_jobs.txt; : > $J
 for r in ${REFS-qref1 qref2 qref5 qref3}; do
