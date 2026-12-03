@@ -507,7 +507,9 @@ static void rope_row(uint32_t pos, float *cs) {   // cos[32] | sin[32] of a posi
   for (uint32_t i = 0; i < Q38_AROT / 2; i++) { const float th = (float)pos * powf(ts, (float)i); cs[i] = cosf(th); cs[32 + i] = sinf(th); }
 }
 // ============================================================ batched prefill (chunks of PT tokens of one sequence)
-#define PT 2048u
+#ifndef PT
+#define PT 2048u   // prefill chunk (rows); 4096 is not faster (the expert GEMMs are compute-bound at 2048 rows)
+#endif
 typedef struct { int8_t *q; float *d, *s, *u; } q8u;   // q8_1 + integer block sums
 static q8u q8u_alloc(size_t n) { return (q8u){ dalloc(n), dalloc(n / 32 * 4), dalloc(n / 32 * 4), dalloc(n / 32 * 4) }; }
 static float *P_res, *P_xn, *P_lo, *P_gate, *P_mixed, *P_inj_a, *P_inj_f, *P_qkv, *P_z, *P_al, *P_be, *P_cv, *P_o, *P_qf, *P_k, *P_v, *P_qr;
@@ -1202,6 +1204,7 @@ int main(int argc, char **argv) {
     { &k_ple_hist_v, "k_ple_hist_v" }, { &k_mvbf, "k_mvbf" }, { &k_gscan3, "k_gscan3" }, { &k_gemm_f32b, "k_gemm_f32b" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
   { const hd_buf b[5] = { wbuf, arena, hostbuf, phostbuf, *hd_code_mem(code) }; hd_probe(q, &k_touch, b, 5); }
+  if (getenv("HALO_DEBUG")) fprintf(stderr, "arena: %.2f of %.2f GiB used\n", arena_off / 1073741824.0, arena.size / 1073741824.0);
 
   g1 = getenv("Q38_G1") != NULL; old_att = getenv("Q38_OLDATT") != NULL; old_scan = getenv("Q38_OLDSCAN") != NULL;
   if (serving) {
