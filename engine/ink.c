@@ -93,7 +93,7 @@ typedef struct {
   const float *attn_norm, *q_norm, *k_norm, *v_norm, *ffn_norm, *attn_res_q, *ffn_res_q;
   const uint16_t *wq, *wk, *wv, *wo, *wgate, *wrel, *wsink, *kconvp, *vconvp;
   const float *qclip, *relclip, *relbias, *kconv, *vconv, *aconv, *fconv;
-  const float *gate_inp, *probs_b, *gu_s, *dn_s;
+  const float *gate_inp, *probs_b, *gu_s, *dn_s; const uint16_t *gate16;   // gate16: bf16 copy of gate_inp when exact
   const void *gu, *dn; int exp_bf16;
   const float *msg_q; const uint16_t *cdown[4], *cgain[4], *cforget[4];   // loop core only
 } layer;
@@ -170,7 +170,7 @@ static void load_model(void) {
 static hd_kernel k_embed, k_rmsnorm, k_mix, k_control, k_mv_bf16, k_mv_f32, k_conv, k_prep, k_attn, k_gate, k_add,
                  k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax, k_ctl_h, k_ctl_o, k_head_q, k_head_s1, k_head_t1, k_head_s2, k_head_t, k_head_x, k_mv_p12, k_mv_p12x, k_xperm,
                  k_embed_b, k_rmsnorm_b, k_mix_b, k_control_b, k_gemm_bf16, k_mv_f32_b, k_conv_b, k_prep_b, k_attn_b, k_gate_b,
-                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as, k_conv_p, k_router_mm, k_sort_count, k_sort_scan, k_sort_scatter, k_ctl_o_t, k_moe_gu_nv, k_moe_gu_nv16, k_rmsnorm_bb, k_prep_m, k_attn_m, k_attn_mg, k_argmax_m, k_cand_m, k_gemm_sk16, k_gemm_sk32, k_gemm_sk64, k_gemm_skp16, k_gemm_skp32, k_gemm_skp64, k_situ_q8, k_comb_conv, k_attn_m3s, k_attn_m3f, k_fa_d, k_tab_d, k_q2h, k_moe_dn_as, k_moe_gu_as, k_mixn, k_touch, k_prep2;
+                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as, k_conv_p, k_router_mm, k_sort_count, k_sort_scan, k_sort_scatter, k_ctl_o_t, k_moe_gu_nv, k_moe_gu_nv16, k_rmsnorm_bb, k_prep_m, k_attn_m, k_attn_mg, k_argmax_m, k_cand_m, k_gemm_sk16, k_gemm_sk32, k_gemm_sk64, k_gemm_skp16, k_gemm_skp32, k_gemm_skp64, k_situ_q8, k_comb_conv, k_attn_m3s, k_attn_m3f, k_fa_d, k_tab_d, k_q2h, k_moe_dn_as, k_moe_gu_as, k_mixn, k_touch, k_prep2, k_mv_h16;
 // INK_PROF: per-kernel GPU time (timestamp after every dispatch)
 static uint64_t *prof_ts; static const char *prof_nm[65536]; static int prof_n = -1; static uint8_t prof_end[65536];   // prof_end: a barrier follows
 // GB()..GE(): the dispatches in between are independent (no barrier between them, they overlap on the GPU)
@@ -523,7 +523,8 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
 
   // MoE
   GB();
-  { struct { const float *w, *x; float *y; uint32_t n, k; } a = { y->gate_inp, mn, rlog, INK_NE, INK_D }; D(&k_mv_f32, INK_NE / 8, 1, 256, &a, sizeof a); }
+  { struct { const void *w; const float *x; float *y; uint32_t n, k; } a = { y->gate16 ? (const void *)y->gate16 : (const void *)y->gate_inp, mn, rlog, INK_NE, INK_D };
+    D(y->gate16 ? &k_mv_h16 : &k_mv_f32, INK_NE / 8, 1, 256, &a, sizeof a); }
   if (!y->exp_bf16) { struct { const float *x; int8_t *q; float *d; uint32_t n; } a = { mn, xq, xd, INK_D }; D(&k_q8, INK_D / 256, 1, 256, &a, sizeof a); }
   GE();
   { struct { const float *l, *b; uint32_t *sel; float *w; } a = { rlog, y->probs_b, sel, ew }; D(&k_router, 1, 1, 256, &a, sizeof a); }
@@ -1258,6 +1259,13 @@ int main(int argc, char **argv) {
     }
     fprintf(stderr, "pack12: %.1f s (%.2f GiB)\n", now() - tpk, (arena_off - a0) / 1073741824.0);
   }
+  if (!getenv("INK_NO_G16")) for (uint32_t l = 0; l < INK_NPHYS; l++) {   // router weights: f32 holding bf16 values -> a bf16 copy for decode
+    const uint32_t *u = (const uint32_t *)L[l].gate_inp; const size_t n = (size_t)INK_NE * INK_D; size_t nz = 0;
+    for (size_t i = 0; i < n; i++) nz += (u[i] & 0xffff) != 0;
+    if (nz) continue;
+    uint16_t *g = dalloc(n * 2); for (size_t i = 0; i < n; i++) g[i] = (uint16_t)(u[i] >> 16);
+    L[l].gate16 = g;
+  }
   if (getenv("INK_EXPSTAT")) {
     for (int l = 0; l < 24; l += 11) {
       char nm[32];
@@ -1305,7 +1313,7 @@ int main(int argc, char **argv) {
     { &k_embed_b, "k_embed_b" }, { &k_rmsnorm_b, "k_rmsnorm_b" }, { &k_mix_b, "k_mix_b" }, { &k_control_b, "k_control_b" },
     { &k_gemm_bf16, "k_gemm_bf16" }, { &k_mv_f32_b, "k_mv_f32_b" }, { &k_conv_b, "k_conv_b" }, { &k_prep_b, "k_prep_b" },
     { &k_attn_b, "k_attn_b" }, { &k_gate_b, "k_gate_b" }, { &k_router_b, "k_router_b" }, { &k_moe_sort, "k_moe_sort" },
-    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" }, { &k_moe_mm_nv16, "k_moe_mm_nv16" }, { &k_moe_mm_bf16, "k_moe_mm_bf16" },  { &k_f2bf_b, "k_f2bf_b" }, { &k_gemm_bb, "k_gemm_bb" }, { &k_ctl_h_b, "k_ctl_h_b" }, { &k_ctl_o_b, "k_ctl_o_b" }, { &k_attn_g, "k_attn_g" }, { &k_conv_p, "k_conv_p" }, { &k_router_mm, "k_router_mm" }, { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_ctl_o_t, "k_ctl_o_t" }, { &k_moe_gu_nv, "k_moe_gu_nv" }, { &k_moe_gu_nv16, "k_moe_gu_nv16" }, { &k_rmsnorm_bb, "k_rmsnorm_bb" }, { &k_prep_m, "k_prep_m" }, { &k_attn_m, "k_attn_m" }, { &k_attn_mg, "k_attn_mg" }, { &k_argmax_m, "k_argmax_m" }, { &k_cand_m, "k_cand_m" }, { &k_gemm_sk16, "k_gemm_sk16" }, { &k_gemm_sk32, "k_gemm_sk32" }, { &k_gemm_sk64, "k_gemm_sk64" }, { &k_gemm_skp16, "k_gemm_skp16" }, { &k_gemm_skp32, "k_gemm_skp32" }, { &k_gemm_skp64, "k_gemm_skp64" }, { &k_situ_q8, "k_situ_q8" }, { &k_comb_conv, "k_comb_conv" }, { &k_attn_m3s, "k_attn_m3s" }, { &k_attn_m3f, "k_attn_m3f" }, { &k_fa_d, "k_fa_d" }, { &k_tab_d, "k_tab_d" }, { &k_q2h, "k_q2h" }, { &k_mixn, "k_mixn" }, { &k_touch, "k_touch" }, { &k_prep2, "k_prep2" } };
+    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" }, { &k_moe_mm_nv16, "k_moe_mm_nv16" }, { &k_moe_mm_bf16, "k_moe_mm_bf16" },  { &k_f2bf_b, "k_f2bf_b" }, { &k_gemm_bb, "k_gemm_bb" }, { &k_ctl_h_b, "k_ctl_h_b" }, { &k_ctl_o_b, "k_ctl_o_b" }, { &k_attn_g, "k_attn_g" }, { &k_conv_p, "k_conv_p" }, { &k_router_mm, "k_router_mm" }, { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_ctl_o_t, "k_ctl_o_t" }, { &k_moe_gu_nv, "k_moe_gu_nv" }, { &k_moe_gu_nv16, "k_moe_gu_nv16" }, { &k_rmsnorm_bb, "k_rmsnorm_bb" }, { &k_prep_m, "k_prep_m" }, { &k_attn_m, "k_attn_m" }, { &k_attn_mg, "k_attn_mg" }, { &k_argmax_m, "k_argmax_m" }, { &k_cand_m, "k_cand_m" }, { &k_gemm_sk16, "k_gemm_sk16" }, { &k_gemm_sk32, "k_gemm_sk32" }, { &k_gemm_sk64, "k_gemm_sk64" }, { &k_gemm_skp16, "k_gemm_skp16" }, { &k_gemm_skp32, "k_gemm_skp32" }, { &k_gemm_skp64, "k_gemm_skp64" }, { &k_situ_q8, "k_situ_q8" }, { &k_comb_conv, "k_comb_conv" }, { &k_attn_m3s, "k_attn_m3s" }, { &k_attn_m3f, "k_attn_m3f" }, { &k_fa_d, "k_fa_d" }, { &k_tab_d, "k_tab_d" }, { &k_q2h, "k_q2h" }, { &k_mixn, "k_mixn" }, { &k_touch, "k_touch" }, { &k_prep2, "k_prep2" }, { &k_mv_h16, "k_mv_h16" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) { if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n); kpgm[nkpgm++] = ks[i].k->pgm; }
   { static const char *more[] = { "k_mixn_cut", "k_bw", "k_bw32", "k_bw4", "k_mmx1", "k_mmx2", "k_mmx4", "k_mmx5", "k_mmx8", "k_mmx14", "k_mmxd", "k_mmxd2" };
     for (size_t i = 0; i < sizeof more / sizeof *more; i++) { hd_kernel t; if (!hd_kernel_get(code, more[i], &t)) kpgm[nkpgm++] = t.pgm; }
@@ -1398,6 +1406,11 @@ int main(int argc, char **argv) {
       fprintf(stderr, "prefill %u tok: %.1f ms -> %.1f tok/s\n", n, (t2 - t1) * 1e3, n / (t2 - t1));
       if (prof) { prof_report(); prof_n = -1; }
     }
+    return 0;
+  }
+  if (getenv("INK_F32STAT")) {   // are the f32 router weights exactly bf16 values ?
+    for (uint32_t l = 0; l < INK_NPHYS; l += 5) { const uint32_t *u = (const uint32_t *)L[l].gate_inp; size_t nz = 0; for (size_t i = 0; i < (size_t)INK_NE * INK_D; i++) nz += (u[i] & 0xffff) != 0;
+      fprintf(stderr, "L%u gate_inp: %zu of %u values need more than 16 bits\n", l, nz, INK_NE * INK_D); }
     return 0;
   }
   if (getenv("INK_UB")) {   // microbench of the small decode kernels: N back-to-back dispatches each (hot data)

@@ -2293,6 +2293,20 @@ HD_KERNEL HD_BLOCK(256) void k_mixn_cut(mixn_args a) {
   }
 }
 
+// Router logits from a bf16 copy of the f32 weights (they are exact bf16 values: checked at load, else k_mv_f32):
+// the same ascending fma chain per lane as k_mv_f32, half the bytes read.
+HD_KERNEL HD_BLOCK(256) void k_mv_h16(const bf16 *W, const f32 *x, f32 *y, u32 N, u32 K) {
+  const u32 n = bid() * 8 + tid() / 32, l = lane();
+  if (n >= N) return;
+  const bf16 *row = W + (u64)n * K;
+  u16 wv[INK_D / 32]; f32 xv[INK_D / 32];
+  for (u32 i = 0; i < INK_D / 32; i++) { wv[i] = row[l + i * 32]; xv[i] = x[l + i * 32]; }
+  f32 acc = 0;
+  for (u32 i = 0; i < INK_D / 32; i++) acc = __builtin_fmaf(xv[i], bf(wv[i]), acc);
+  acc = wave_sum(acc);
+  if (l == 0) y[n] = acc;
+}
+
 // k_touch: pulls up to 16 ranges into the cache (one 4-byte load per 64-byte line, 4 lines per thread). Dispatched in the
 // group of an unrelated kernel, ahead of a one-workgroup kernel: a single workgroup reads cold memory at ~20-40 GB/s,
 // the whole GPU at ~200. No effect on any value.
