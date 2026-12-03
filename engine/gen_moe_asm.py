@@ -10,7 +10,7 @@ f16 (exact copies of the q8 values), per 32-wide block two WMMA f16 steps from a
 
 What decides the speed is the number of waves a compute unit runs at once (tools/wbench6.c): a workgroup of 8 waves runs
 4 at once per CU with <= 96 VGPRs and <= 16 KB of LDS, 2 with <= 192 VGPRs and <= 32 KB, 1 above. With few waves the
-barriers and the LDS latencies are idle time. Hence: ~165 VGPRs (the staging buffers alias the registers of the compute
+barriers and the LDS latencies are idle time. Hence: 181 VGPRs (the decode buffers alias the registers of the compute
 phase), and with WN = 8 one staging of the activations serves 16 waves (61 KB of LDS: 16 waves per CU instead of 8).
 
 args: W, escale, off, lst, tl, xh, xd, out, N, K, ntl      (xh: f16 [assignment][K], xd: f32 [assignment][K / 32])
@@ -33,15 +33,16 @@ NVB = 36
 ACC, PART, FRB, FRA, ZERO, XS = 0, 64, 80, 112, 128, 136
 RQ, RS = 144, 148            # nibbles / scale bytes of the next block
 VT, VS, VSB, VXS, VFA, VFB, VXL, VGA, VGB, VXD, VRR, VZ, VWM, PC1, PC2 = range(149, 164)
-NVGPR = 164
-# outside the compute phase its registers are free: decoded weights, activations in flight, temporaries
-BP, TMP, RA, RX = FRB, FRB + 16, FRA, PART + 15
+RA, RX = 164, 180            # activations / block scale of the next block (loaded under the compute phase)
+NVGPR = 181
+# outside the compute phase its registers are free: decoded weights, temporaries
+BP, TMP = FRB, FRB + 16
 VC3 = TMP + 15
 NSGPR = 56
 # SGPR: s[0:1] kernarg, s2 n-tile, s3 tile
 # s[4:5] W, s[6:7] escale, s[8:9] off, s[10:11] lst, s[12:13] tl, s[14:15] xh, s[16:17] xd, s[18:19] out, s20 N, s21 K, s[22:23] ntl
 # s24 nb, s25 tv / e, s26 m0 / tmp, s27 off[e] + m0, s28 escale bits, s29 next block
-# s[30:31] A base of the block, s[32:33] B base of the next block, s[34:35] xd base, s[36:37] / s[38:39] selected, s42 loop, s43 n0, s44 N * 4
+# s[30:31] / s[32:33] / s[34:35] A, B, xd bases of the next block, s[36:41] selected, s42 loop, s43 n0, s44 N * 4
 
 out = []
 def e(x=""): out.append(x)
@@ -68,10 +69,6 @@ def sload_vec(dst_s, base, idx_s, tmpv):
     e(f"\tglobal_load_b32 v{tmpv}, v{VZ}, s[36:37]")
     e("\ts_waitcnt vmcnt(0)")
     e(f"\tv_readfirstlane_b32 {dst_s}, v{tmpv}")
-
-def prefetch_b(sb):
-    e(f"\tglobal_load_b128 {vr(RQ, 4)}, v{VGB}, s[{sb}:{sb + 1}] offset:4")
-    e(f"\tglobal_load_u16 v{RS}, v{VRR}, s[{sb}:{sb + 1}]")   # VRR = scale offset after the prologue
 
 def lut_entry(x):
     """scale code x (register T(0)) -> byte tables LBlo, LBhi, HBlo, HBhi in T(10..13): the low / high bytes of the f16
@@ -173,22 +170,17 @@ def mma(st, first):
         c = ZERO if first else part(j)
         e(f"\tv_wmma_f32_16x16x16_f16 {vr(part(j), 8)}, {vr(FRA + st * 8, 8)}, {vr(FRB + st * 16 + j * 8, 8)}, {vr(c, 8)}")
 
-def block():
-    # activations / block scales of this block (the weights were prefetched during the previous block)
+def prefetch(sa, sb, sx):
+    """activations, block scale and weights of a block into RA / RX / RQ, RS"""
     for c in range(NA):
-        e(f"\tglobal_load_b128 {vr(RA + c * 4, 4)}, v{VGA}, s[30:31] offset:{c * 16}")
-    e(f"\tglobal_load_b32 v{RX}, v{VXD}, s[34:35]")
-    e(f"\ts_waitcnt vmcnt({NA + 1})")     # the weights have arrived
+        e(f"\tglobal_load_b128 {vr(RA + c * 4, 4)}, v{VGA}, s[{sa}:{sa + 1}] offset:{c * 16}")
+    e(f"\tglobal_load_b32 v{RX}, v{VXD}, s[{sx}:{sx + 1}]")
+    e(f"\tglobal_load_b128 {vr(RQ, 4)}, v{VGB}, s[{sb}:{sb + 1}] offset:4")
+    e(f"\tglobal_load_u16 v{RS}, v{VRR}, s[{sb}:{sb + 1}]")   # VRR = scale offset after the prologue
+
+def block():
+    e("\ts_waitcnt vmcnt(0)")             # activations, block scale and weights of this block (loaded under the previous one)
     decode()
-    e("\ts_waitcnt vmcnt(0)")
-    # weights of the next block (block 0 again past the end: valid memory, never used)
-    e("\ts_cmp_lt_u32 s29, s24")
-    e("\ts_cselect_b64 s[38:39], s[32:33], s[4:5]")
-    prefetch_b(38)
-    for (lo, hi, inc) in ((30, 31, 128), (32, 33, NVB), (34, 35, 8)):
-        e(f"\ts_add_u32 s{lo}, s{lo}, {inc}")
-        e(f"\ts_addc_u32 s{hi}, s{hi}, 0")
-    e("\ts_add_u32 s29, s29, 1")
     if "nobar" not in EXP and "nobar1" not in EXP: e("\ts_barrier")     # every wave is done reading the previous block
     if "nostage" not in EXP:
         for c in range(NA):
@@ -197,6 +189,16 @@ def block():
             e(f"\tds_store_b128 v{VSB}, {vr(BP + c * 4, 4)} offset:{BOFF + c * 16}")
     e(f"\tds_store_b32 v{VXS}, v{RX}")
     e("\ts_waitcnt lgkmcnt(0)")
+    # the next block (block 0 again past the end: valid memory, never used)
+    e("\ts_cmp_lt_u32 s29, s24")
+    e("\ts_cselect_b64 s[36:37], s[30:31], s[14:15]")
+    e("\ts_cselect_b64 s[38:39], s[32:33], s[4:5]")
+    e("\ts_cselect_b64 s[40:41], s[34:35], s[16:17]")
+    prefetch(36, 38, 40)
+    for (lo, hi, inc) in ((30, 31, 128), (32, 33, NVB), (34, 35, 8)):
+        e(f"\ts_add_u32 s{lo}, s{lo}, {inc}")
+        e(f"\ts_addc_u32 s{hi}, s{hi}, 0")
+    e("\ts_add_u32 s29, s29, 1")
     if "nobar" not in EXP: e("\ts_barrier")                       # the tile is visible to every wave
     # Per half (32 k): B fragments of both steps once, then per row tile: step 0 (C = zero), step 1, acc += part * xd.
     # The loads of the next row tile are issued as soon as the WMMAs / fmacs reading their registers are.
@@ -346,12 +348,14 @@ def kernel(GU, sfx="as", exp=""):
     e(f"\tv_lshlrev_b32 v{VXL}, 6, {T(7)}")
     e(f"\tv_lshl_add_u32 v{VXL}, {T(9)}, 3, v{VXL}")
     e(f"\tv_lshlrev_b32 v{VXL}, 2, v{VXL}")
-    # weights of block 0; bases of block 1
-    prefetch_b(4)
-    e("\ts_mov_b64 s[30:31], s[14:15]")
+    # block 0; bases of block 1
+    prefetch(14, 4, 16)
+    e("\ts_add_u32 s30, s14, 128")
+    e("\ts_addc_u32 s31, s15, 0")
     e(f"\ts_add_u32 s32, s4, {NVB}")
     e("\ts_addc_u32 s33, s5, 0")
-    e("\ts_mov_b64 s[34:35], s[16:17]")
+    e("\ts_add_u32 s34, s16, 8")
+    e("\ts_addc_u32 s35, s17, 0")
     e("\ts_mov_b32 s29, 1")
     e("\ts_mov_b32 s42, s24")
     e(f"\tv_mov_b32 v{PC1}, 0x05010400")
