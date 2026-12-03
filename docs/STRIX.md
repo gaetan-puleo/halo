@@ -62,5 +62,9 @@ results; the NPU would need the expert products redefined as integer sums.
 - More bandwidth for decode: CPU readers, VRAM carve-out, 1 GiB pages. A token reads 4.0 GB: 17.9 of 22.5 ms.
 - MoE GEMM: 128-row tiles, double staging tile. NVFP4 matvec: fatter workgroups, table-free decode.
 - Skipping zero activations in the expert down projection (4 % zeros).
+- Down-projection outputs (151 MB per layer) kept in the 32 MB cache by working per group of 256 output columns
+  (branch `dn-out`, `INK_DNG=256`, bit-identical, not merged): the round trip is only worth ~21 ms of 1190 (stores 8,
+  combine reads 13), and the column order costs the GEMM more (an expert tile no longer sweeps its outputs together,
+  9 dispatch tails per layer). pp2048 1720 -> 1714, 11k prompt 1493 -> 1474, 64-session decode 354 -> 321.
 - Attention prep in one wave / 16 tokens per wave, mix and rms norm with fewer barriers, transposed bias table: no gain
   (these kernels were never the cost; the table gathers in the flash attention were).
