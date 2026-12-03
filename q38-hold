@@ -1,0 +1,7 @@
+#!/bin/sh
+# halo — load the Qwen3.8-Flash-Next weights once (77 GiB, ~4 min from disk) and share them with every q38 process
+# through a dma-buf (unix socket /tmp/halo-q38.sock). Runs in the background; log in /tmp/q38hold.log.
+D=$(dirname "$(readlink -f "$0")")
+M=${HALO_Q38_MODEL:-$(ls $HOME/models/qwen3.8-flash-next-UD-Q4_K_XL/*00001-of*.gguf)}
+nohup "$D/build/q38" "$M" hold > /tmp/q38hold.log 2>&1 < /dev/null &
+echo "q38-hold: pid $!, log /tmp/q38hold.log (ready when it says 'holding')"
