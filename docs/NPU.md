@@ -67,16 +67,20 @@ Header: version / device words, `NumOps`, size in bytes. Ops, with the size fiel
 A shim DMA buffer descriptor is a block write of 8 words at 0x1d000 + 0x20 n: length in words, address low,
 address high (low 16 bits), ...
 
-## Cost model (before writing any NPU kernel)
+## Cost model and verdict
 
-- Decode: bound by the DRAM bus (218-225 GB/s, already saturated by the GPU). The NPU reads through the same bus:
-  no gain possible, as with the CPU cores. Not worth a line of code.
-- Prefill: the NPU must take more than the 5-9 % the IOMMU costs the GPU, with bit-identical f32 results.
-  Per 16-wide K step of an NVFP4 expert product, the sum of int8 x fp4 products is an integer below 2^15 times one
-  scale: exact in any order, on any device. What is not known yet is how the GPU's matrix instruction rounds when it
-  adds a step to its accumulator; the NPU can only reproduce the result if that is one rounding per step.
-- Feed: 12 GB/s per stream measured; 16 input streams on paper. An expert tile job costs 60-100 us of fixed latency,
-  so the work must come in few large runs, not per tile.
+- Decode: bound by the DRAM bus (218-225 GB/s, saturated by the GPU). The NPU reads through the same bus: no gain.
+- Prefill, raw capacity: real. 32 cores match the GPU's WMMA peak on int8, and an expert product needs one streamed
+  weight byte per ~128 MACs when 64 activation rows stay in the core: ~6 GB/s per core, within reach of the streams
+  on paper (12 GB/s measured on one; several streams in parallel not measured).
+- Prefill, exactness: **blocked.** `v_wmma_f32_16x16x16_f16` is not exact: on small integers, where every order of
+  IEEE additions gives the exact sum, 30 % of its results are 1 ulp off (`build/wmma_round`, `WR_MAP=1` shows
+  cases). The reference results of the engine are therefore defined by the GPU's own datapath; the NPU computes
+  exact integers and cannot reproduce them. Doing the float tail (block scales, accumulation over K) on the NPU
+  needs IEEE f32 it does not have; returning the integer partial sums to the GPU is 72 values per output.
+- The only way in: redefine the expert products as exact integer sums on both devices (GPU with the int8 WMMA,
+  scales applied per 16-wide step). It changes every hash of the engine, costs VALU work on the GPU, and the gain is
+  bounded by the experts' share (45 % of the prefill) minus the 5-9 % of the IOMMU. Not started: a decision for the
+  owner of the "bit-identical" rule.
 
-Next: (1) measure the rounding of `v_wmma_f32_16x16x16_f16` on crafted inputs (decides whether the NPU, or any
-reordering on the GPU, can be exact); (2) streams in parallel on several columns; (3) int8 matmul rate on one core.
+Designs: `npu/designs/` (`lb_gen.py` loopback, `mb.cc` + `mb_gen.py` MAC bench, run with `NPU_N=<iterations>`).
