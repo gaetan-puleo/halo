@@ -463,13 +463,15 @@ static void *conn_thread(void *arg) {
 
 
 static void serve(int argc, char **argv) {
-  int port = 8080; const char *host = "127.0.0.1"; S_nsess = 16;
+  int port = 8080; const char *host = "127.0.0.1"; S_nsess = 16; sctx = 8192;
   for (int i = 0; i < argc; i++) {
     if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
     else if (!strcmp(argv[i], "--sessions") && i + 1 < argc) S_nsess = (uint32_t)atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) sctx = (uint32_t)atoi(argv[++i]);
   }
   if (S_nsess < 1 || S_nsess > 64) DIE("--sessions 1..64");
+  if (sctx < 256 || sctx > Q38_MAXCTX || sctx % 64) DIE("--ctx 256 .. %u, multiple of 64", Q38_MAXCTX);
   sess_alloc(S_nsess);
   for (uint32_t i = 0; i < S_nsess; i++) sess_reset(i);
   hd_buf b; if (hd_alloc(dev, (size_t)S_nsess * (4 + 4 + CMAX * 8) + 4096, HD_MEM_UNCACHED, &b)) DIE("serve buffers");

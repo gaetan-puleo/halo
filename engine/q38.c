@@ -748,12 +748,13 @@ static void prefill(const uint32_t *toks, uint32_t pos0, uint32_t n) {
 // A session owns its recurrent states, caches, n-gram history and token history; sess_use() points the single-sequence
 // globals at it (prefill / forward run unchanged). step() decodes the pending token of S sessions as S rows of the
 // batched kernels: GEMMs / MoE shared, per-row state through pointer tables.
-typedef struct { float *S[Q38_NL], *C[Q38_NL], *hist; _Float16 *kc[Q38_NL], *vc[Q38_NL]; uint32_t *toks; uint32_t pos, pend; } q38s;
+typedef struct { float *S[Q38_NL], *C[Q38_NL], *hist; _Float16 *kc[Q38_NL], *vc[Q38_NL], *ik[Q38_NL], *ip[Q38_NL]; uint32_t *toks; uint32_t pos, pend; } q38s;
 static q38s *SS; static uint32_t NSESS;
-static uint32_t sctx = 2048;   // session context (KV rows); batched sessions attend densely, so at most 2051 for now
-static uint64_t *M_S, *M_C, *M_K, *M_V, *M_H; static uint32_t *M_pos, *M_tok; static float *M_lg;
+static uint32_t sctx = 4096;   // session context (KV / indexer rows), Q38_SCTX or serve --ctx
+static uint64_t *M_S, *M_C, *M_K, *M_V, *M_H, *M_IK, *M_IP; static uint32_t *M_pos, *M_tok; static float *M_lg;
 static size_t sess_bytes(void) {
-  return (size_t)36 * (Q38_GVH * 128 * 128 * 4 + Q38_GQKV * 3 * 4) + (size_t)12 * 2 * sctx * 512 * 2 + (size_t)Q38_PLE_HIST * Q38_HCD * 4 + 65536;
+  return (size_t)36 * (Q38_GVH * 128 * 128 * 4 + Q38_GQKV * 3 * 4) + (size_t)12 * 2 * sctx * 512 * 2 + (size_t)12 * sctx * (Q38_IDXD * 2 + Q38_IDXD * 2 / Q38_KP) +
+         (size_t)Q38_PLE_HIST * Q38_HCD * 4 + 65536;
 }
 static void sess_alloc(uint32_t n) {
   SS = calloc(n, sizeof *SS); NSESS = n;
@@ -761,20 +762,24 @@ static void sess_alloc(uint32_t n) {
     hd_buf b; if (hd_alloc(dev, sess_bytes(), HD_MEM_CACHED, &b)) DIE("session %u state (%zu MiB)", i, sess_bytes() >> 20);
     uint8_t *p = b.ptr;
     for (uint32_t l = 0; l < Q38_NL; l++) {
-      if (q38_is_attn(l)) { SS[i].kc[l] = (_Float16 *)p; p += (size_t)sctx * 512 * 2; SS[i].vc[l] = (_Float16 *)p; p += (size_t)sctx * 512 * 2; }
+      if (q38_is_attn(l)) {
+        SS[i].kc[l] = (_Float16 *)p; p += (size_t)sctx * 512 * 2; SS[i].vc[l] = (_Float16 *)p; p += (size_t)sctx * 512 * 2;
+        SS[i].ik[l] = (_Float16 *)p; p += (size_t)sctx * Q38_IDXD * 2; SS[i].ip[l] = (_Float16 *)p; p += (size_t)sctx / Q38_KP * Q38_IDXD * 2;
+      }
       else { SS[i].S[l] = (float *)p; p += (size_t)Q38_GVH * 128 * 128 * 4; SS[i].C[l] = (float *)p; p += (size_t)Q38_GQKV * 3 * 4; }
     }
     SS[i].hist = (float *)p;
     SS[i].toks = malloc((size_t)sctx * 4);
   }
   hd_buf tb; const size_t tsz = (size_t)Q38_NL * n * 8;
-  if (hd_alloc(dev, 4 * tsz + (size_t)n * 8 + (size_t)n * 8 + 4096, HD_MEM_UNCACHED, &tb)) DIE("session tables");
-  M_S = tb.ptr; M_C = M_S + (size_t)Q38_NL * n; M_K = M_C + (size_t)Q38_NL * n; M_V = M_K + (size_t)Q38_NL * n; M_H = M_V + (size_t)Q38_NL * n;
+  if (hd_alloc(dev, 6 * tsz + (size_t)n * 8 + (size_t)n * 8 + 4096, HD_MEM_UNCACHED, &tb)) DIE("session tables");
+  M_S = tb.ptr; M_C = M_S + (size_t)Q38_NL * n; M_K = M_C + (size_t)Q38_NL * n; M_V = M_K + (size_t)Q38_NL * n; M_IK = M_V + (size_t)Q38_NL * n;
+  M_IP = M_IK + (size_t)Q38_NL * n; M_H = M_IP + (size_t)Q38_NL * n;
   M_pos = (uint32_t *)(M_H + n); M_tok = M_pos + n;
   M_lg = dalloc((size_t)n * Q38_V * 4);
 }
 static void sess_use(uint32_t i) {
-  for (uint32_t l = 0; l < Q38_NL; l++) { gS[l] = SS[i].S[l]; gC[l] = SS[i].C[l]; kc[l] = SS[i].kc[l]; vc[l] = SS[i].vc[l]; }
+  for (uint32_t l = 0; l < Q38_NL; l++) { gS[l] = SS[i].S[l]; gC[l] = SS[i].C[l]; kc[l] = SS[i].kc[l]; vc[l] = SS[i].vc[l]; ik[l] = SS[i].ik[l]; ip[l] = SS[i].ip[l]; }
   ple_hist = SS[i].hist;
 }
 static void sess_reset(uint32_t i) {
@@ -787,6 +792,7 @@ static void sess_feed(uint32_t i, const uint32_t *tk, uint32_t n) {
   if (n > 1) { prefill(SS[i].toks, SS[i].pos, n - 1); }
   SS[i].pos += n - 1; SS[i].pend = tk[n - 1];
 }
+static uint32_t M_maxnvis;   // largest visible block count of the step's rows
 static void forward_m(uint32_t S) {   // rows = sessions; P_tok, P_cs, P_emb, tables set by step()
   { struct { const int8_t *qs; const uint16_t *d; const uint32_t *t; float *r; } a = { tok_embd.qs, tok_embd.d, P_tok, P_res }; D(&k_embed_b, S, 1, 256, &a, sizeof a); }
   for (uint32_t il = 0; il < Q38_NL; il++) {
@@ -807,13 +813,29 @@ static void forward_m(uint32_t S) {   // rows = sessions; P_tok, P_cs, P_emb, ta
       gq8(&y->wq, P_mq, P_qf, Q38_AQF, NULL, NULL, S, Q38_AQF, Q38_D, GE_STORE);
       gq8(&y->wk, P_mq, P_k, 512, NULL, NULL, S, 512, Q38_D, GE_STORE);
       gq8(&y->wv, P_mq, P_v, 512, NULL, NULL, S, 512, Q38_D, GE_STORE);
+      mvf_b(y->iw, P_mixed, Q38_D, P_iqk, 640, Q38_D, EP_STORE, S);
       GE();
       { struct { const float *qf, *k, *v, *qn, *kn, *cs; float *qr; const uint64_t *kcp, *vcp; const uint32_t *pos; } a =
           { P_qf, P_k, P_v, y->qn, y->kn, P_cs, P_qr, M_K + (size_t)il * NSESS, M_V + (size_t)il * NSESS, M_pos };
         D(&k_aprep_m, Q38_AH + Q38_AKV, S, 256, &a, sizeof a); }
-      { struct { const float *qr; const uint64_t *kcp, *vcp; const float *qf; const uint32_t *pos; int8_t *oq; float *od, *os; } a =
-          { P_qr, M_K + (size_t)il * NSESS, M_V + (size_t)il * NSESS, P_qf, M_pos, P_oq.q, P_oq.d, P_oq.s };
-        D(&k_adec_m, Q38_AH, S, 256, &a, sizeof a); }
+      const uint64_t *ikp = M_IK + (size_t)il * NSESS, *ipp = M_IP + (size_t)il * NSESS;
+      { struct { const float *qk, *qn, *cs; _Float16 *ck; float *qo; uint32_t pos0; const uint64_t *ckp; const uint32_t *posv; } a =
+          { P_iqk, y->iqn, P_cs, NULL, P_iq, 0, ikp, M_pos };
+        D(&k_idx_prep, 5, S, 128, &a, sizeof a); }
+      { struct { _Float16 *ck, *cp; const float *kn, *cs; uint32_t b0; const uint64_t *ckp, *cpp; const uint32_t *bv; } a =
+          { NULL, NULL, y->ikn, P_pcs, 0, ikp, ipp, P_bv };
+        D(&k_idx_pool, S, 1, 128, &a, sizeof a); }
+      if (M_maxnvis > Q38_TOPP) {
+        struct { const float *qo; const _Float16 *cp; float *sc; uint32_t pos0, ldsc; const uint64_t *cpp; const uint32_t *posv; } a =
+          { P_iq, NULL, P_isc, 0, Q38_MAXCTX / Q38_KP, ipp, M_pos };
+        D(&k_idx_score, (M_maxnvis + 255) / 256, S, 256, &a, sizeof a);
+      }
+      { struct { const float *sc; uint32_t ldsc; uint32_t *sel; uint32_t pos0; const uint32_t *posv; } b = { P_isc, Q38_MAXCTX / Q38_KP, P_isel, 0, M_pos };
+        D(&k_idx_topk, S, 1, 1024, &b, sizeof b); }
+      { struct { const float *qr; const _Float16 *kc, *vc; const float *qf; const uint32_t *sel; int8_t *oq; float *od, *os; const uint64_t *kcp, *vcp;
+                 uint32_t ldsel; const uint32_t *posv; uint32_t pos; } a =
+          { P_qr, NULL, NULL, P_qf, P_isel, P_oq.q, P_oq.d, P_oq.s, M_K + (size_t)il * NSESS, M_V + (size_t)il * NSESS, Q38_SEL + 1, M_pos, 0 };
+        D(&k_adec_sel, Q38_AH, S, 256, &a, sizeof a); }
       gq8(&y->wo, P_oq, NULL, 0, P_res, P_inj_a, S, Q38_D, Q38_AH * Q38_AHD, GE_RES);
     } else {
       GB();
@@ -840,6 +862,7 @@ static void forward_m(uint32_t S) {   // rows = sessions; P_tok, P_cs, P_emb, ta
 // host inputs of a batched step: tokens, positions, rope rows, state tables, n-gram rows
 static void step_begin(const uint32_t *sid, uint32_t S) {
   const float ts = powf(Q38_THETA, -2.0f / (float)Q38_AROT);
+  M_maxnvis = 0;
   for (uint32_t r = 0; r < S; r++) {
     q38s *e = &SS[sid[r]];
     e->toks[e->pos] = e->pend;
@@ -848,7 +871,11 @@ static void step_begin(const uint32_t *sid, uint32_t S) {
     for (uint32_t l = 0; l < Q38_NL; l++) {
       M_S[(size_t)l * NSESS + r] = (uint64_t)(uintptr_t)e->S[l]; M_C[(size_t)l * NSESS + r] = (uint64_t)(uintptr_t)e->C[l];
       M_K[(size_t)l * NSESS + r] = (uint64_t)(uintptr_t)e->kc[l]; M_V[(size_t)l * NSESS + r] = (uint64_t)(uintptr_t)e->vc[l];
+      M_IK[(size_t)l * NSESS + r] = (uint64_t)(uintptr_t)e->ik[l]; M_IP[(size_t)l * NSESS + r] = (uint64_t)(uintptr_t)e->ip[l];
     }
+    if (e->pos % Q38_KP == Q38_KP - 1) { P_bv[r] = e->pos / Q38_KP; rope_row(e->pos - (Q38_KP - 1), P_pcs + (size_t)r * 64); }
+    else P_bv[r] = 0xffffffffu;
+    if ((e->pos + 1) / Q38_KP > M_maxnvis) M_maxnvis = (e->pos + 1) / Q38_KP;
     M_H[r] = (uint64_t)(uintptr_t)e->hist;
   }
   { const uint32_t *tk[64]; uint32_t ps[64];
@@ -1093,14 +1120,17 @@ int main(int argc, char **argv) {
     }
     return 0;
   }
+  if (getenv("Q38_SCTX")) sctx = (uint32_t)atoi(getenv("Q38_SCTX"));
+  if (sctx < 64 || sctx > Q38_MAXCTX || sctx % 64) DIE("session context %u: 64 .. %u, multiple of 64", sctx, Q38_MAXCTX);
   if (getenv("Q38_MS")) {   // Q38_MS=S: S sessions with prompts cut from the given tokens, n_gen batched greedy steps
     const uint32_t S = (uint32_t)atoi(getenv("Q38_MS")), ng = (uint32_t)atoi(argv[3]), np = (uint32_t)(argc - 4);
     sess_alloc(S);
     static uint32_t pool[Q38_MAXCTX]; for (uint32_t i = 0; i < np && i < Q38_MAXCTX; i++) pool[i] = (uint32_t)atoi(argv[4 + i]);
     static uint32_t sid[64]; static uint32_t outs[64][512];
     const double t0 = now();
-    for (uint32_t i = 0; i < S; i++) {   // prompt i: pool[i % 7 ..] of length 16 + 8 (i % 5)
-      const uint32_t off = i % 7, len = 16 + 8 * (i % 5) < np - off ? 16 + 8 * (i % 5) : np - off;
+    const uint32_t mlen = getenv("Q38_MS_LEN") ? (uint32_t)atoi(getenv("Q38_MS_LEN")) : 0;
+    for (uint32_t i = 0; i < S; i++) {   // prompt i: pool[i % 7 ..] of length 16 + 8 (i % 5) (Q38_MS_LEN: that length - 8 (i % 5))
+      const uint32_t want = mlen ? mlen - 8 * (i % 5) : 16 + 8 * (i % 5), off = i % 7, len = want < np - off ? want : np - off;
       sess_reset(i); sess_feed(i, pool + off, len); sid[i] = i;
     }
     hd_finish(q);
@@ -1117,7 +1147,7 @@ int main(int argc, char **argv) {
     if (getenv("Q38_MS_CHECK")) {   // batch invariance: sessions 0, S/2, S-1 alone (S = 1 batched steps) give the same tokens
       const uint32_t chk[3] = { 0, S / 2, S - 1 };
       for (int c = 0; c < 3; c++) {
-        const uint32_t i = chk[c], off = i % 7, len = 16 + 8 * (i % 5) < np - off ? 16 + 8 * (i % 5) : np - off;
+        const uint32_t i = chk[c], want = mlen ? mlen - 8 * (i % 5) : 16 + 8 * (i % 5), off = i % 7, len = want < np - off ? want : np - off;
         sess_reset(i); sess_feed(i, pool + off, len);
         uint32_t one = i, same = 1;
         for (uint32_t k = 0; k < ng && k < 512; k++) { step(&one, 1); if (SS[i].pend != outs[i][k]) { same = 0; fprintf(stderr, "session %u differs at step %u\n", i, k); break; } }
