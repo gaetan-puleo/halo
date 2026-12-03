@@ -82,7 +82,10 @@ int main(int argc, char **argv) {
   // no-op write of the same low word. Then ERT_START_NPU: instruction buffer, its size, no property, the register map.
   {
     uint32_t *w = bins.ptr; const uint32_t nops = w[2], total = w[3] / 4; const int va = getenv("NPU_VA") != NULL;   // which address space do the shim DMAs use?
-    const uint64_t args[2] = { va ? (uint64_t)(uintptr_t)bin.ptr : bin.addr, va ? (uint64_t)(uintptr_t)bout.ptr : bout.addr };
+    uint64_t args[2] = { va ? (uint64_t)(uintptr_t)bin.ptr : bin.addr, va ? (uint64_t)(uintptr_t)bout.ptr : bout.addr };
+    if (getenv("NPU_OFF")) { args[0] = bin.addr - heap_addr; args[1] = bout.addr - heap_addr; }   // heap-relative
+    if (getenv("NPU_FORCE_OUT")) args[1] = strtoull(getenv("NPU_FORCE_OUT"), NULL, 0);
+    if (getenv("NPU_FORCE_IN")) args[0] = strtoull(getenv("NPU_FORCE_IN"), NULL, 0);
 #define OPSZ(P) (((w[P] & 0xff) >= 0x80 ? w[(P) + 1] : (w[P] & 0xff) == 1 ? w[(P) + 3] : (w[P] & 0xff) == 3 ? w[(P) + 6] : w[(P) + 5]) / 4)
     uint32_t o = 4;
     for (uint32_t k = 0; k < nops && o < total; k++) {

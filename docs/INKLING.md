@@ -22,6 +22,19 @@ follow-up request that extends the same conversation only prefills the new token
 With one active session the dedicated decode path is used (44 tok/s); `INK_SERVE_INVARIANT=1` keeps the batched path so
 a request's output never depends on the other requests.
 
+## State on 2026-12-03 (NPU mode: IOMMU on, GPU 5-9 % slower than the table below)
+
+| | tok/s |
+|---|---|
+| prefill 512 / 2048 tokens, one session | 1528 / 1729 |
+| prefill of a real 11010-token prompt | 1495 |
+| prefill, 64 sessions with short prompts / 5 sessions with ~1770-token prompts | 1750 / 1623 |
+| decode, one session | 42.3 |
+| server, 16 / 64 parallel requests x 128 tokens | 175 / 425, first token 0.44 / 1.2 s |
+
+Without the IOMMU the same build decodes at 44.4 tok/s. Method and tools: `docs/METHOD.md`; machine: `docs/STRIX.md`;
+NPU: `docs/NPU.md`. Opt-in: `INK_MOE_AS=1` (expert GEMMs in assembly, bit-identical, no gain yet).
+
 ## Results (strix-002, GPU at 2.56 GHz; llama.cpp ROCm b-v1.1.0 on the same GGUF in brackets)
 
 | | halo | llama.cpp |
