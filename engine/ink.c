@@ -643,10 +643,13 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
   // batch by batch of at most ablk rows. The scratch rows of P_qo / P_tab (after the decode rows) are reused by every
   // batch, so the tables never leave the 32 MB last-level cache (they were 201 MB per layer written to and read back from
   // DRAM). Pieces start at multiples of 16 rows of their segment: the attention tiles do not move.
-  // Batch size: the tables are 105 KB per row and must stay in the cache, but a batch of 128 rows is only 192 waves
-  // for 80 SIMDs, which then idle at every barrier and memory wait: up to 208 rows (22 MB of tables, 312 waves), in
-  // equal batches (a short last batch runs with few waves again). k_fa_d 119 -> 89 ms per 2048 tokens.
-  static uint32_t ablk_max; if (!ablk_max) ablk_max = getenv("INK_ABLK") ? (uint32_t)atoi(getenv("INK_ABLK")) & ~15u : 208;
+  // Batch size: 160 rows = 80 workgroups of k_fa_d = what the GPU runs at once (40 compute units x 2 workgroups of
+  // 31.8 KB of LDS). A pass of workgroups takes about the same time whatever their number (64 rows: 3.8 ms per 48
+  // visits, 160 rows: 4.9 ms), so fewer, full passes win, and one workgroup more than the capacity costs a second
+  // pass: 2048 tokens, k_fa_d ms by batch: 64: 122, 96: 93, 128: 72, 144: 70, 160: 64, 176: 95, 208: 91, 320: 107.
+  // The relative tables (105 KB per row) of a batch also have to stay in the 32 MB cache (160 rows: 17 MB).
+  // Batches are equal: ceil(rows / 160) of them. INK_ABLK=n sets the maximum, INK_ABLK_FIXED=1 fills batch after batch.
+  static uint32_t ablk_max; if (!ablk_max) ablk_max = getenv("INK_ABLK") ? (uint32_t)atoi(getenv("INK_ABLK")) & ~15u : 160;
   uint32_t ablk = ablk_max;
   if (!getenv("INK_ABLK_FIXED")) {
     uint32_t tot = 0; for (uint32_t s = 0; s < B_ns; s++) tot += (sg_n[s] + 15) & ~15u;
