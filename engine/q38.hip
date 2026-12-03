@@ -1006,17 +1006,17 @@ HD_DEV void kscale(const u32x4 &hd, u32 j, u32 &d, u32 &m) {   // scale_min_k4 o
   else { d = (kbyte(hd, j + 4) & 0xF) | ((kbyte(hd, j - 4) >> 6) << 4); m = (kbyte(hd, j + 4) >> 4) | ((kbyte(hd, j) >> 6) << 4); }
 }
 HD_DEV f32 h16(u32 bits) { return (f32)__builtin_bit_cast(f16, (u16)bits); }
-template <int WT> HD_DEV void bload(braw<WT> &b, const gq_args &a, u64 rw, u32 k0, u32 h) {
-  const u32 nb = a.K / 32;
+template <int WT> HD_DEV void bload(braw<WT> &b, const void *W, const f16 *Wd, u32 K, u64 rw, u32 k0, u32 h) {
+  const u32 nb = K / 32;
   if constexpr (WT == WT_Q8) {
-    const i8 *p = (const i8 *)a.W + rw * a.K + k0 + 32 * h;
-    b.q0 = *(const u32x4 *)p; b.q1 = *(const u32x4 *)(p + 16); b.d = ((const u16 *)a.Wd)[rw * nb + k0 / 32 + h];
+    const i8 *p = (const i8 *)W + rw * K + k0 + 32 * h;
+    b.q0 = *(const u32x4 *)p; b.q1 = *(const u32x4 *)(p + 16); b.d = ((const u16 *)Wd)[rw * nb + k0 / 32 + h];
   } else if constexpr (WT == WT_Q51) {
-    const u8 *p = (const u8 *)a.W + (rw * nb + k0 / 32 + h) * 24;
+    const u8 *p = (const u8 *)W + (rw * nb + k0 / 32 + h) * 24;
     b.x0 = *(const u32x2 *)p; b.x1 = *(const u32x2 *)(p + 8); b.x2 = *(const u32x2 *)(p + 16);
   } else {
     constexpr u32 SB = WT == WT_Q5K ? 176 : 144, QO = WT == WT_Q5K ? 48 : 16;
-    const u8 *p = (const u8 *)a.W + (rw * (a.K / 256) + k0 / 256) * SB;
+    const u8 *p = (const u8 *)W + (rw * (K / 256) + k0 / 256) * SB;
     const u32 j = (k0 / 64) % 4;
     b.hd = *(const u32x4 *)p; b.qs = *(const u32x4 *)(p + QO + j * 32 + 16 * h);
     if constexpr (WT == WT_Q5K) b.qh = *(const u32x4 *)(p + 16 + 16 * h);
@@ -1061,8 +1061,12 @@ template <int WT> HD_DEV void bstore(const braw<WT> &b, i8 *row, f32 *bd, f32 *b
 // 32 nt .. 32 nt + 31 of the 4 streams (column c -> weight row (c / 32) D + 32 nt + c % 32); the epilogue rebuilds
 // xn = (res * rms scale) * norm weight, sums xn sigmoid(gate) over the streams in order, / 4 -> mixed + q8_1.
 struct hcmix_args { const f32 *res, *hsc, *nw; f32 *mixed; i8 *q; f32 *d, *s, *u; };
-template <int WT, int HC = 0>
-HD_DEV void gemm_q2(const gq_args &a, const hcmix_args *hm = nullptr) {
+// ACT = 1: gate | up fused (N = 1280 logical): tile nt covers ff 64 nt .. 64 nt + 63, columns 0..63 = gate rows (W),
+// 64..127 = up rows (actx->W2); the epilogue forms silu(g) * u (k_moe_act_b expression) and its q8_1 with block sums,
+// output row = the A row's output index + actx->row0 (assignment, or na + token for the shared expert).
+struct act_args { const void *W2; const f16 *Wd2; i8 *q; f32 *d, *s, *u; u32 row0; };
+template <int WT, int HC = 0, int ACT = 0>
+HD_DEV void gemm_q2(const gq_args &a, const hcmix_args *hm = nullptr, const act_args *ax = nullptr) {
   constexpr u32 BM = 64, BN = 128, BK = 64, LD = BK + 16, WM = 2, WN = 4, MI = BM / WM / 16, NJ = BN / WN / 16;
   HD_SHARED i8 As[BM * LD];
   HD_SHARED i8 Bs[BN * LD];
@@ -1096,9 +1100,11 @@ HD_DEV void gemm_q2(const gq_args &a, const hcmix_args *hm = nullptr) {
   const u32 srr = t < 2 * BM ? rows[sr] : 0xffffffffu;
   const u64 sbase = srr != 0xffffffffu ? (u64)(srr / a.div) * nb + sh : ~0ull;
   const u32 sperm = (sr & ~15u) | ((sr & 1u) << 3) | ((sr & 15u) >> 1);   // fragment-interleaved row order for Ad / Am
-  const u32 bn = HC ? (sr / 32) * Q38_D + (n0 / BN) * 32 + (sr % 32) : n0 + sr;
+  const u32 bn = HC ? (sr / 32) * Q38_D + (n0 / BN) * 32 + (sr % 32) : ACT ? (n0 / BN) * 64 + (sr % 64) : n0 + sr;
   const u64 rw = (u64)e * a.N + bn;
   const bool bok = bn < a.N;
+  const void *bW = a.W; const f16 *bWd = a.Wd;   // ACT: the up rows (columns 64..127) read the second tensor
+  if constexpr (ACT) { if (sr >= 64) { bW = ax->W2; bWd = ax->Wd2; } }
   v4i av; f32 adx = 0, amx = 0; braw<WT> bw;
   auto fetch = [&](u32 k0) {
     av = ap ? *(const v4i *)(ap + k0) : (v4i){0, 0, 0, 0};
@@ -1107,7 +1113,7 @@ HD_DEV void gemm_q2(const gq_args &a, const hcmix_args *hm = nullptr) {
       adx = a.xd[bi];
       amx = WT == WT_Q51 ? a.xs[bi] : (WT == WT_Q8 ? 0.0f : a.xu[bi] * adx);
     }
-    if (bok) bload<WT>(bw, a, rw, k0, sh); else bzero<WT>(bw);
+    if (bok) bload<WT>(bw, bW, bWd, a.K, rw, k0, sh); else bzero<WT>(bw);
   };
   f32 acc[MI][NJ][8];
   #pragma unroll
@@ -1181,6 +1187,42 @@ HD_DEV void gemm_q2(const gq_args &a, const hcmix_args *hm = nullptr) {
     }
   }
   if constexpr (HC == 2) { if (acc[0][0][0] == 1.2345f) hm->mixed[0] = xnr[0][0][0]; return; }   // timing experiment
+  if constexpr (ACT) {   // two passes of 32 rows through LDS (fragments 2 p + wm): up -> LDS, gate waves form act, q8_1 by rows
+    f32 *ub = (f32 *)Bs;   // [32][65]
+    const u32 ff0 = (n0 / BN) * 64;
+    #pragma unroll
+    for (u32 p = 0; p < MI; p++) {
+      const bool live = p * WM + wm < nfr;
+      sync();
+      if (wn >= 2 && live) {
+        #pragma unroll
+        for (u32 j = 0; j < NJ; j++)
+          #pragma unroll
+          for (u32 v = 0; v < 8; v++) ub[(wm * 16 + 2 * v + (l >> 4)) * 65 + (wn - 2) * 32 + j * 16 + (l & 15)] = acc[p][j][v];
+      }
+      sync();
+      if (wn < 2 && live) {
+        #pragma unroll
+        for (u32 j = 0; j < NJ; j++)
+          #pragma unroll
+          for (u32 v = 0; v < 8; v++) {
+            f32 *u = &ub[(wm * 16 + 2 * v + (l >> 4)) * 65 + wn * 32 + j * 16 + (l & 15)];
+            *u = silu(acc[p][j][v]) * *u;
+          }
+      }
+      sync();
+      for (u32 rr4 = 0; rr4 < 4; rr4++) {   // wave w: rows 4 w .. 4 w + 3 of the pass, lane = ff within a 32-block
+        const u32 rl = (t / 32) * 4 + rr4, rr = rows[p * 32 + rl];
+        if (rr == 0xffffffffu) continue;
+        #pragma unroll
+        for (u32 bb = 0; bb < 2; bb++) {
+          const f32 x = ub[rl * 65 + bb * 32 + l];
+          q81u_store(x, (rr + ax->row0) * Q38_FF + ff0 + bb * 32 + l, ax->q, ax->d, ax->s, ax->u);
+        }
+      }
+    }
+    return;
+  }
   if constexpr (HC) {
     f32 *mb = (f32 *)Bs;   // [64 rows][33] partial stream sums (the B tile is no longer needed)
     const u32 d0 = (n0 / BN) * 32;
@@ -1258,6 +1300,10 @@ HD_KERNEL HD_BLOCK(256) void k_g2q8(gq_args a) { gemm_q2<WT_Q8>(a); }
 struct gqhc_args { gq_args g; hcmix_args h; };
 HD_KERNEL HD_BLOCK(256) void k_g2hcmix(gqhc_args a) { gemm_q2<WT_Q8, 1>(a.g, &a.h); }
 HD_KERNEL HD_BLOCK(256) void k_g2hcmix_x(gqhc_args a) { gemm_q2<WT_Q8, 3>(a.g, &a.h); }
+struct gqact_args { gq_args g; act_args x; };
+HD_KERNEL HD_BLOCK(256) void k_g2act8(gqact_args a) { gemm_q2<WT_Q8, 0, 1>(a.g, nullptr, &a.x); }
+HD_KERNEL HD_BLOCK(256) void k_g2act4k(gqact_args a) { gemm_q2<WT_Q4K, 0, 1>(a.g, nullptr, &a.x); }
+HD_KERNEL HD_BLOCK(256) void k_g2act5k(gqact_args a) { gemm_q2<WT_Q5K, 0, 1>(a.g, nullptr, &a.x); }
 HD_KERNEL HD_BLOCK(256) void k_g2q51(gq_args a) { gemm_q2<WT_Q51>(a); }
 HD_KERNEL HD_BLOCK(256) void k_g2q4k(gq_args a) { gemm_q2<WT_Q4K>(a); }
 HD_KERNEL HD_BLOCK(256) void k_g2q5k(gq_args a) { gemm_q2<WT_Q5K>(a); }

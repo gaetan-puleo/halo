@@ -319,7 +319,7 @@ static hd_kernel k_q81, k_embed, k_hcnorm, k_hcmix, k_mvq8, k_mvq8_8, k_mvq8_4, 
                  k_gconv_b, k_gl2_b, k_gscan, k_gnorm_b, k_aprep_b, k_adec_b, k_route_b, k_sort_count, k_sort_scan, k_sort_scatter,
                  k_moe_tiles, k_moe_act_b, k_moe_comb_b, k_ple_b1, k_ple_b2, k_ple_hist, k_touch, k_gemm_f32, k_gl2_t, k_g2q8, k_g2q51, k_g2q4k, k_g2q5k, k_attn_b, k_gscan2, k_attn_b_x1, k_attn_b_x3, k_hcnorm_inj, k_g2hcmix, k_g2hcmix_x,
                  k_gconv_m, k_grec_m, k_aprep_m, k_adec_m, k_ple_m, k_argmax_m, k_gq_reduce, k_mvf_m, k_cand_m,
-                 k_idx_prep, k_idx_pool, k_idx_score, k_idx_topk, k_adec_sel, k_asel_b, k_hcup_mix, k_asel2_b, k_gconv_v, k_gconv_vstate, k_gscan_v, k_ple_b2_v, k_ple_hist_v, k_mvbf, k_gscan3, k_gemm_f32b;
+                 k_idx_prep, k_idx_pool, k_idx_score, k_idx_topk, k_adec_sel, k_asel_b, k_hcup_mix, k_asel2_b, k_gconv_v, k_gconv_vstate, k_gscan_v, k_ple_b2_v, k_ple_hist_v, k_mvbf, k_gscan3, k_gemm_f32b, k_g2act8, k_g2act4k, k_g2act5k;
 static int g1, old_att, old_scan;   // Q38_G1: first GEMM version (64 + 16-row expert tiles); Q38_OLDATT / Q38_OLDSCAN
 static int grp;
 static uint64_t *prof_ts; static const char *prof_nm[262144]; static int prof_n = -1;
@@ -712,8 +712,10 @@ static void moe_b(uint32_t il, uint32_t T) {
   GB();
   mvf_b(y->router, P_mixed, Q38_D, P_lg, Q38_NE, Q38_D, EP_STORE, T);
   mvf_b(y->sh_inp, P_mixed, Q38_D, P_sg, 1, Q38_D, EP_STORE, T);
-  gq8(&y->sh_gate, P_mq, P_shg, Q38_FF, NULL, NULL, T, Q38_FF, Q38_D, GE_STORE);
-  gq8(&y->sh_up, P_mq, P_shu, Q38_FF, NULL, NULL, T, Q38_FF, Q38_D, GE_STORE);
+  if (!(T > 64 && !getenv("Q38_NOACT"))) {
+    gq8(&y->sh_gate, P_mq, P_shg, Q38_FF, NULL, NULL, T, Q38_FF, Q38_D, GE_STORE);
+    gq8(&y->sh_up, P_mq, P_shu, Q38_FF, NULL, NULL, T, Q38_FF, Q38_D, GE_STORE);
+  }
   GE();
   { struct { const float *l; uint32_t *s; float *w; } a = { P_lg, P_sel, P_w }; D(&k_route_b, T, 1, 512, &a, sizeof a); }
   { struct { const uint32_t *sel; uint32_t *cc; uint32_t na; } a = { P_sel, P_cc, na }; D(&k_sort_count, nch, 1, 256, &a, sizeof a); }
@@ -722,10 +724,22 @@ static void moe_b(uint32_t il, uint32_t T) {
   { struct { const uint32_t *off; uint32_t *tl, *ntl, *tl16, *ntl16; uint32_t thr; } a = { P_off, P_tl, P_ntl, P_tl16, P_ntl16, g1 ? 16u : 0u };
     D(&k_moe_tiles, 1, 1, 64, &a, sizeof a); }
   const int wt = y->eg_q5 ? WT_Q5K : WT_Q4K;
-  gq_grouped(wt, y->eg, NULL, P_mq, Q38_TOPK, P_gu, 2 * Q38_FF, Q38_FF, Q38_D, na);
-  gq_grouped(wt, y->eu, NULL, P_mq, Q38_TOPK, P_gu + Q38_FF, 2 * Q38_FF, Q38_FF, Q38_D, na);
-  { struct { const float *gu, *g, *u; uint32_t na, t; int8_t *q; float *d, *s, *uu; } a = { P_gu, P_shg, P_shu, na, T, P_aq.q, P_aq.d, P_aq.s, P_aq.u };
-    D(&k_moe_act_b, ((na + T) * Q38_FF + 255) / 256, 1, 256, &a, sizeof a); }
+  if (T > 64 && !getenv("Q38_NOACT")) {   // gate | up fused GEMMs with silu(g) * u + q8_1 in the epilogue (experts, then shared)
+    typedef struct { gqa g; const void *w2; const uint16_t *wd2; int8_t *q; float *d, *s, *u; uint32_t row0; } gact;
+    gact x = { { y->eg, NULL, P_mq.q, P_mq.d, P_mq.s, P_mq.u, NULL, NULL, NULL, P_tl, P_ntl, P_off, P_lst, na, Q38_FF, Q38_D, 0, GE_STORE, Q38_TOPK, 0, NULL, 1 },
+               y->eu, NULL, P_aq.q, P_aq.d, P_aq.s, P_aq.u, 0 };
+    if (prof_n >= 0) plabel = mklabel(wt == WT_Q5K ? "moe-q5k+act" : "moe-q4k+act", 2 * Q38_FF, Q38_D);
+    D(wt == WT_Q5K ? &k_g2act5k : &k_g2act4k, 2 * Q38_FF / 128, na / 64 + Q38_NE, 256, &x, sizeof x);
+    gact s = { { y->sh_gate.qs, y->sh_gate.d, P_mq.q, P_mq.d, P_mq.s, P_mq.u, NULL, NULL, NULL, NULL, NULL, NULL, NULL, T, Q38_FF, Q38_D, 0, GE_STORE, 1, 0, NULL, 1 },
+               y->sh_up.qs, y->sh_up.d, P_aq.q, P_aq.d, P_aq.s, P_aq.u, na };
+    if (prof_n >= 0) plabel = mklabel("q8+act", 2 * Q38_FF, Q38_D);
+    D(&k_g2act8, (T + 63) / 64, 2 * Q38_FF / 128, 256, &s, sizeof s);
+  } else {
+    gq_grouped(wt, y->eg, NULL, P_mq, Q38_TOPK, P_gu, 2 * Q38_FF, Q38_FF, Q38_D, na);
+    gq_grouped(wt, y->eu, NULL, P_mq, Q38_TOPK, P_gu + Q38_FF, 2 * Q38_FF, Q38_FF, Q38_D, na);
+    struct { const float *gu, *g, *u; uint32_t na, t; int8_t *q; float *d, *s, *uu; } a = { P_gu, P_shg, P_shu, na, T, P_aq.q, P_aq.d, P_aq.s, P_aq.u };
+    D(&k_moe_act_b, ((na + T) * Q38_FF + 255) / 256, 1, 256, &a, sizeof a);
+  }
   if (y->ed_q8) gq_grouped(WT_Q8, y->ed8.qs, y->ed8.d, P_aq, 1, P_dn, Q38_D, Q38_D, Q38_FF, na);
   else gq_grouped(WT_Q51, y->ed, NULL, P_aq, 1, P_dn, Q38_D, Q38_D, Q38_FF, na);
   const q8u shq = { P_aq.q + (size_t)na * Q38_FF, P_aq.d + (size_t)na * Q38_FF / 32, P_aq.s + (size_t)na * Q38_FF / 32, P_aq.u + (size_t)na * Q38_FF / 32 };
@@ -1201,7 +1215,8 @@ int main(int argc, char **argv) {
     { &k_idx_prep, "k_idx_prep" }, { &k_idx_pool, "k_idx_pool" }, { &k_idx_score, "k_idx_score" }, { &k_idx_topk, "k_idx_topk" },
     { &k_adec_sel, "k_adec_sel" }, { &k_asel_b, "k_asel_b" }, { &k_hcup_mix, "k_hcup_mix" }, { &k_asel2_b, "k_asel2_b" },
     { &k_gconv_v, "k_gconv_v" }, { &k_gconv_vstate, "k_gconv_vstate" }, { &k_gscan_v, "k_gscan_v" }, { &k_ple_b2_v, "k_ple_b2_v" },
-    { &k_ple_hist_v, "k_ple_hist_v" }, { &k_mvbf, "k_mvbf" }, { &k_gscan3, "k_gscan3" }, { &k_gemm_f32b, "k_gemm_f32b" } };
+    { &k_ple_hist_v, "k_ple_hist_v" }, { &k_mvbf, "k_mvbf" }, { &k_gscan3, "k_gscan3" }, { &k_gemm_f32b, "k_gemm_f32b" },
+    { &k_g2act8, "k_g2act8" }, { &k_g2act4k, "k_g2act4k" }, { &k_g2act5k, "k_g2act5k" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
   { const hd_buf b[5] = { wbuf, arena, hostbuf, phostbuf, *hd_code_mem(code) }; hd_probe(q, &k_touch, b, 5); }
   if (getenv("HALO_DEBUG")) fprintf(stderr, "arena: %.2f of %.2f GiB used\n", arena_off / 1073741824.0, arena.size / 1073741824.0);
