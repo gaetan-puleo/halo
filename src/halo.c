@@ -431,11 +431,12 @@ void hd_dispatch(hd_queue *q, const hd_kernel *k, const void *args, uint32_t arg
 
 void hd_barrier(hd_queue *q) {
   stream_open(q);
+  static int noinv = -1; if (noinv < 0) noinv = getenv("HALO_X_NOINV") != NULL;   // timing experiment only (unsafe)
   uint32_t p[10] = {
     PKT3(PKT3_EVENT_WRITE, 0), EV_CS_PARTIAL_FLUSH | (EV_INDEX_PARTIAL_FLUSH << 8),
     PKT3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffffu, 0xffffffu, 0, 0, 0, AM_GLK_INV | AM_GLV_INV | AM_GL1_INV,
   };
-  emit(q, p, 10);
+  emit(q, p, noinv ? 2 : 10);
 }
 
 void hd_timestamp(hd_queue *q, uint64_t *slot) {

@@ -1899,3 +1899,42 @@ HD_KERNEL HD_BLOCK(256) void k_asel_b(asel_args a) {
   const f32 y = o * sigmoid(a.qf[(u64)r * Q38_AQF + h * 512 + 256 + t]);
   q81u_store(y, r * Q38_AH * 256 + h * 256 + t, a.oq, a.od, a.os, a.ou);
 }
+
+// decode hyper-connection up projection (Q8_0, N = 10240, K = 320) fused with the q8_1 of lo (each workgroup quantizes
+// the 320 values in LDS, k_q81 expression) and the stream mix of 32 dims (k_hcmix expression). Workgroup = 32 dims x 4
+// streams = 128 rows: 16 waves x 8 rows, 4 lanes per row with k_mvq8_4's chunk order and reduction. grid 80, 512 threads.
+HD_KERNEL HD_BLOCK(512) void k_hcup_mix(const i8 *wqs, const f16 *wd, const f32 *lo, const f32 *xn, f32 *mixed, i8 *q, f32 *qd, f32 *qsum) {
+  HD_SHARED i8 lq[Q38_HCR];
+  HD_SHARED f32 ld[Q38_HCR / 32], g[128];
+  const u32 t = tid(), w = t / 32, l = lane(), i0 = bid() * 32;
+  if (t < Q38_HCR) {
+    const f32 v = lo[t];
+    const f32 am = wave_max(__builtin_fabsf(v));
+    const f32 dd = am / 127.0f;
+    lq[t] = am == 0.0f ? (i8)0 : (i8)__builtin_roundf(v / dd);
+    if (l == 0) ld[t / 32] = (f32)(f16)dd;
+  }
+  sync();
+  {
+    const u32 rr = w * 8 + l / 4, gl = l % 4, n = (rr / 32) * Q38_D + i0 + rr % 32;
+    const i8 *wq = wqs + (u64)n * Q38_HCR;
+    const f16 *wdr = wd + (u64)n * (Q38_HCR / 32);
+    f32 acc = 0;
+    for (u32 c = gl; c < Q38_HCR / 16; c += 4) {
+      const i32x4 wv = *(const i32x4 *)(wq + c * 16), xv = *(const i32x4 *)(lq + c * 16);
+      i32 s = dot4(wv.x, xv.x, 0); s = dot4(wv.y, xv.y, s); s = dot4(wv.z, xv.z, s); s = dot4(wv.w, xv.w, s);
+      acc += ((f32)wdr[c / 2] * ld[c / 2]) * (f32)s;
+    }
+    for (u32 o = 2; o; o >>= 1) acc += shfl_xor(acc, o);
+    if (gl == 0) g[rr] = acc;
+  }
+  sync();
+  if (w == 0) {
+    const u32 i = i0 + l;
+    f32 m = xn[i] * sigmoid(g[l]);
+    for (u32 c = 1; c < Q38_HC; c++) m = m + xn[c * Q38_D + i] * sigmoid(g[c * 32 + l]);
+    m = m * 0.25f;
+    mixed[i] = m;
+    q81_store(m, i, q, qd, qsum);
+  }
+}

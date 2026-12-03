@@ -305,19 +305,21 @@ static hd_kernel k_q81, k_embed, k_hcnorm, k_hcmix, k_mvq8, k_mvq8_8, k_mvq8_4, 
                  k_gconv_b, k_gl2_b, k_gscan, k_gnorm_b, k_aprep_b, k_adec_b, k_route_b, k_sort_count, k_sort_scan, k_sort_scatter,
                  k_moe_tiles, k_moe_act_b, k_moe_comb_b, k_ple_b1, k_ple_b2, k_ple_hist, k_touch, k_gemm_f32, k_gl2_t, k_g2q8, k_g2q51, k_g2q4k, k_g2q5k, k_attn_b, k_gscan2, k_attn_b_x1, k_attn_b_x3, k_hcnorm_inj, k_g2hcmix, k_g2hcmix_x,
                  k_gconv_m, k_grec_m, k_aprep_m, k_adec_m, k_ple_m, k_argmax_m, k_gq_reduce, k_mvf_m, k_cand_m,
-                 k_idx_prep, k_idx_pool, k_idx_score, k_idx_topk, k_adec_sel, k_asel_b;
+                 k_idx_prep, k_idx_pool, k_idx_score, k_idx_topk, k_adec_sel, k_asel_b, k_hcup_mix;
 static int g1, old_att, old_scan;   // Q38_G1: first GEMM version (64 + 16-row expert tiles); Q38_OLDATT / Q38_OLDSCAN
 static int grp;
 static uint64_t *prof_ts; static const char *prof_nm[262144]; static int prof_n = -1;
 static const char *grp_name; static char grp_names[64][80]; static int ngrp_names;
 static int prof_nogrp;   // Q38_PROF=3: CPU-timed, every kernel on its own (no concurrent groups)
-static void GB(void) { if (prof_nogrp && prof_n >= 0) return; grp = 1; grp_name = NULL; }
+static int nobar;   // Q38_X_NOBAR (timing experiment, wrong results): no barriers inside a decode layer
+static void GB(void) { if (nobar) return; if (prof_nogrp && prof_n >= 0) return; grp = 1; grp_name = NULL; }
 static int prof_cpu; static double prof_t0;
 static void prof_mark(const char *nm) {   // Q38_PROF=2: wall time per kernel (queue drained after each)
   hd_finish(q); const double t = now();
   prof_nm[prof_n] = nm; prof_ts[++prof_n] = (uint64_t)((t - prof_t0) * 1e9); 
 }
 static void GE(void) {
+  if (nobar) return;
   if (prof_nogrp && prof_n >= 0) return;
   grp = 0; hd_barrier(q);
   if (prof_n >= 0 && prof_n < 262143) {   // a group shows as "first kernel+"
@@ -898,9 +900,14 @@ static void hc_mix(const float *nw, const q8w *down, const q8w *up, const float 
   mvq(down, NULL, xnq, lo, NULL, NULL, Q38_HCR, Q38_HCD, 0, EP_SILU4, 1);
   if (injw) mvf(injw, xn, inj, Q38_HC, Q38_HCD, EP_SCALE4);
   GE();
-  quant(lo, loq, Q38_HCR);
-  mvq(up, NULL, loq, gate, NULL, NULL, Q38_HCD, Q38_HCR, 0, EP_STORE, 1);
-  { struct { const float *xn, *g; float *m; int8_t *q; float *d, *s; } a = { xn, gate, mixed, mq.q, mq.d, mq.s }; D(&k_hcmix, Q38_D / 256, 1, 256, &a, sizeof a); }
+  if (g1) {
+    quant(lo, loq, Q38_HCR);
+    mvq(up, NULL, loq, gate, NULL, NULL, Q38_HCD, Q38_HCR, 0, EP_STORE, 1);
+    { struct { const float *xn, *g; float *m; int8_t *q; float *d, *s; } a = { xn, gate, mixed, mq.q, mq.d, mq.s }; D(&k_hcmix, Q38_D / 256, 1, 256, &a, sizeof a); }
+  } else {   // q8_1 of lo + up projection + stream mix in one kernel
+    struct { const int8_t *qs; const uint16_t *d; const float *lo, *xn; float *m; int8_t *q; float *qd, *qs2; } a = { up->qs, up->d, lo, xn, mixed, mq.q, mq.d, mq.s };
+    D(&k_hcup_mix, Q38_D / 32, 1, 512, &a, sizeof a);
+  }
 }
 static void block_gdn(uint32_t il) {
   const layer *y = &L[il];
@@ -1062,7 +1069,7 @@ int main(int argc, char **argv) {
     { &k_gconv_m, "k_gconv_m" }, { &k_grec_m, "k_grec_m" }, { &k_aprep_m, "k_aprep_m" }, { &k_adec_m, "k_adec_m" }, { &k_ple_m, "k_ple_m" },
     { &k_argmax_m, "k_argmax_m" }, { &k_gq_reduce, "k_gq_reduce" }, { &k_mvf_m, "k_mvf_m" }, { &k_cand_m, "k_cand_m" },
     { &k_idx_prep, "k_idx_prep" }, { &k_idx_pool, "k_idx_pool" }, { &k_idx_score, "k_idx_score" }, { &k_idx_topk, "k_idx_topk" },
-    { &k_adec_sel, "k_adec_sel" }, { &k_asel_b, "k_asel_b" } };
+    { &k_adec_sel, "k_adec_sel" }, { &k_asel_b, "k_asel_b" }, { &k_hcup_mix, "k_hcup_mix" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
   { const hd_buf b[5] = { wbuf, arena, hostbuf, phostbuf, *hd_code_mem(code) }; hd_probe(q, &k_touch, b, 5); }
 
@@ -1073,6 +1080,11 @@ int main(int argc, char **argv) {
     struct llama_model *vm = llama_model_load_from_file(argv[1], mp);
     if (!vm) DIE("tokenizer: cannot load the vocabulary of %s", argv[1]);
     vocab = llama_model_get_vocab(vm);
+    {   // warm the page cache with the n-gram table (28.8 GB, random rows per token): asynchronous readahead
+      const tens *pt = find("per_layer_token_embd.weight");
+      const uintptr_t a0 = (uintptr_t)ple_tab & ~(uintptr_t)4095, a1 = (uintptr_t)ple_tab + pt->bytes;
+      madvise((void *)a0, a1 - a0, MADV_WILLNEED);
+    }
     serve(argc - 4, argv + 4);
     return 0;
   }
@@ -1165,6 +1177,12 @@ int main(int argc, char **argv) {
     for (uint32_t i = n; i < n + 4; i++) { forward(tk, i); hd_finish(q); }
     const double t0 = now(); for (uint32_t i = n + 4; i < n + 7; i++) { forward(tk, i); hd_finish(q); }
     fprintf(stderr, "decode at %u: %.2f ms / token\n", n + 4, (now() - t0) * 1e3 / 3);
+    if (getenv("Q38_X_NOBAR")) {   // same, every kernel of a layer in one barrier-free group
+      nobar = 1; grp = 1;
+      const double t1 = now(); for (uint32_t i = n + 4; i < n + 7; i++) { forward(tk, i); hd_barrier(q); hd_finish(q); }
+      fprintf(stderr, "without barriers inside layers: %.2f ms / token\n", (now() - t1) * 1e3 / 3);
+      nobar = 0; grp = 0;
+    }
     prof_start(); forward(tk, n + 7); hd_finish(q); prof_report();
     return 0;
   }
