@@ -973,15 +973,18 @@ HD_KERNEL HD_BLOCK(256) void k_combine_b(const f32 *dn, const f32 *w, f32 *out) 
 // tiles of 64 assignments of one expert x 128 output rows. tl[i] = (e << 16) | m0 for i < *ntl.
 // two tile lists per layer: 64-row tiles while more than thr rows remain for the expert, then 16-row tiles.
 // tl[i] = (e << 16) | m0; ntl[0] / ntl16[0] = number of tiles of each list.
-HD_KERNEL HD_BLOCK(128) void k_moe_tiles(const u32 *cnt, u32 *tl, u32 *ntl, u32 *tl16, u32 *ntl16, u32 thr) {
+// tl128 (when given): full 128-row tiles first (the per-block staging cost is shared by twice the WMMAs)
+HD_KERNEL HD_BLOCK(128) void k_moe_tiles(const u32 *cnt, u32 *tl, u32 *ntl, u32 *tl16, u32 *ntl16, u32 thr, u32 *tl128, u32 *ntl128) {
   if (tid() != 0) return;
-  u32 n = 0, n16 = 0;
+  u32 n = 0, n16 = 0, n128 = 0;
   for (u32 e = 0; e < INK_NE; e++) {
     u32 m = 0;
+    if (tl128) for (; m + 128 <= cnt[e]; m += 128) tl128[n128++] = (e << 16) | m;
     for (; m + thr < cnt[e]; m += 64) tl[n++] = (e << 16) | m;
     for (; m < cnt[e]; m += 16) tl16[n16++] = (e << 16) | m;
   }
   ntl[0] = n; ntl16[0] = n16;
+  if (tl128) ntl128[0] = n128;
 }
 HD_DEV v8f wmma_f16(i32x8 a, i32x8 b, v8f c) {
   asm("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+v"(c) : "v"(a), "v"(b));
@@ -1178,6 +1181,7 @@ HD_KERNEL HD_BLOCK(256) void k_moe_mm_nv16(moemm_args a) { moe_mm<1, 16, 256, 25
 HD_KERNEL HD_BLOCK(256) void k_moe_mm_bf16(moemm_args a) { moe_mm<0, 16, 256, 256>(a); }
 HD_KERNEL HD_BLOCK(256) void k_moe_gu_nv(moemm_args a) { moe_mm<1, 64, 128, 256, 1>(a); }
 HD_KERNEL HD_BLOCK(256) void k_moe_gu_nv16(moemm_args a) { moe_mm<1, 16, 256, 256, 1>(a); }
+// (128-row tiles: moe_mm<1, 128, 128, 256> needs more VGPRs than the compiler manages without scratch)
 
 // ======================================================================== flash attention (prefill), WMMA f16
 // grid (ceil(T/16), 8 kv groups), 96 threads = 3 waves = the 3 query heads of the group, 16 queries each.
@@ -1210,17 +1214,34 @@ HD_KERNEL HD_BLOCK(96) void k_fa_b(fab_args a) {
   const u32 klo = a.swa && pfirst >= INK_SWA ? pfirst - (INK_SWA - 1) : 0;
   const u32 khi = plast + 1;
   const f32 scale = 0.08838834764831845f;
+  // K / V of a key block staged in registers: the loads of block k0 + BK are issued before the WMMAs of block k0 (the
+  // memory latency overlaps the compute), and go to LDS after the barrier that ends the reads of block k0
+  constexpr u32 NS = (BK * (D / 8) + 95) / 96;
+  u32x4 rk[NS], rv[NS];
+  auto load = [&](u32 k0) {
+    #pragma unroll
+    for (u32 i = 0; i < NS; i++) {
+      const u32 e = t + i * 96, kr = e % BK, c = (e / BK) * 8, kp = k0 + kr;
+      rk[i] = (u32x4){0, 0, 0, 0}; rv[i] = (u32x4){0, 0, 0, 0};
+      if (e < BK * (D / 8) && kp < khi) {
+        const u64 kr = kp & (a.swa ? a.swa : 0xffffffffu);   // swa = ring mask, 0 = full attention
+        rk[i] = *(const u32x4 *)(a.kc + kr * INK_KVD + g * D + c); rv[i] = *(const u32x4 *)(a.vc + kr * INK_KVD + g * D + c);
+      }
+    }
+  };
+  load(klo);
   for (u32 k0 = klo; k0 < khi; k0 += BK) {
     sync();
-    for (u32 e = t; e < BK * (D / 8); e += 96) {   // K rows and V^T
-      const u32 kr = e % BK, c = (e / BK) * 8, kp = k0 + kr;
-      u32x4 kv = {0, 0, 0, 0}, vv = {0, 0, 0, 0};
-      if (kp < khi) { const u64 kr = kp & (a.swa ? a.swa : 0xffffffffu);   // swa = ring mask, 0 = full attention
-                      kv = *(const u32x4 *)(a.kc + kr * INK_KVD + g * D + c); vv = *(const u32x4 *)(a.vc + kr * INK_KVD + g * D + c); }
-      *(u32x4 *)(Ks + kr * LDK + c) = kv;
-      const u16 *vs = (const u16 *)&vv;
-      for (u32 i = 0; i < 8; i++) VTs[(c + i) * LDV + kr] = vs[i];
+    #pragma unroll
+    for (u32 i = 0; i < NS; i++) {   // K rows and V^T
+      const u32 e = t + i * 96, kr = e % BK, c = (e / BK) * 8;
+      if (e < BK * (D / 8)) {
+        *(u32x4 *)(Ks + kr * LDK + c) = rk[i];
+        #pragma unroll
+        for (u32 i2 = 0; i2 < 8; i2++) VTs[(c + i2) * LDV + kr] = (u16)(rv[i][i2 / 2] >> (16 * (i2 & 1)));
+      }
     }
+    if (k0 + BK < khi) load(k0 + BK);
     sync();
     v8f sc[2] = {(v8f){0, 0, 0, 0, 0, 0, 0, 0}, (v8f){0, 0, 0, 0, 0, 0, 0, 0}};
     for (u32 d0 = 0; d0 < D; d0 += 16) {
