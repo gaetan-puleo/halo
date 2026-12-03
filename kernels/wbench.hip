@@ -81,3 +81,45 @@ HD_KERNEL HD_BLOCK(256) void k_bB(const u32 *flag, u32 *out, u32 nwg) {
   const u32 i = tid();
   if (i < nwg) out[i] = __hip_atomic_load(&flag[i], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 }
+
+// megakernel feasibility: one dispatch, G workgroups, nph phases synchronized through an atomic counter (no CP barrier).
+// Even phase p: workgroup (p / 2) % G writes buf[0..1024) = p + 1. Odd phase: every workgroup checks buf == p (mode 0:
+// plain loads, 1: atomic loads). A workgroup ends a phase with done += 1; phase p starts when done == p * G.
+HD_KERNEL HD_BLOCK(256) void k_mega(u32 *done, u32 *buf, u32 *bad, u32 nph, u32 G, u32 mode) {
+  const u32 t = tid(), b = bid();
+  u32 nb = 0;
+  for (u32 p = 0; p < nph; p++) {
+    if (t == 0) while (__hip_atomic_load(done, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < p * G) { if (mode & 2) __builtin_amdgcn_s_sleep(2); }
+    sync();
+    if (!(p & 1)) { if (b == (p / 2) % G) for (u32 k = 0; k < 4; k++) buf[t + 256 * k] = p + 1; }
+    else for (u32 k = 0; k < 4; k++) {
+      const u32 v = mode & 1 ? __hip_atomic_load(&buf[t + 256 * k], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) : buf[t + 256 * k];
+      nb += v != p;
+    }
+    sync();
+    if (t == 0) __hip_atomic_fetch_add(done, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+  }
+  if (nb) __hip_atomic_fetch_add(bad, nb, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+
+// hybrid: workgroup 0 = coordinator (a small op per cycle, then go = cycle), the others = streamers: wait for go, work
+// (nw dependent FMAs), fin += 1; the coordinator waits for fin == cycle * (G - 1). sl: s_sleep argument while polling.
+HD_KERNEL HD_BLOCK(256) void k_mega2(u32 *go, u32 *fin, u32 ncy, u32 G, u32 sl, u32 nw) {
+  const u32 t = tid(), b = bid();
+  f32 a = (f32)t;
+  for (u32 c = 1; c <= ncy; c++) {
+    if (b == 0) {
+      if (t == 0) { while (__hip_atomic_load(fin, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < (c - 1) * (G - 1)) { for (u32 z = 0; z < sl; z++) __builtin_amdgcn_s_sleep(2); }
+                    __hip_atomic_store(go, c, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
+      sync();
+    } else {
+      if (t == 0) while (__hip_atomic_load(go, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < c) { for (u32 z = 0; z < sl; z++) __builtin_amdgcn_s_sleep(2); }
+      sync();
+      for (u32 i = 0; i < nw; i++) a = __builtin_fmaf(a, 1.0001f, 0.5f);
+      sync();
+      if (t == 0) __hip_atomic_fetch_add(fin, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+  }
+  if (a == 1.2345f) *go = 0;
+}
+HD_KERNEL HD_BLOCK(256) void k_nop(u32 *go, u32 nw) { f32 a = (f32)tid(); for (u32 i = 0; i < nw; i++) a = __builtin_fmaf(a, 1.0001f, 0.5f); if (a == 1.2345f) *go = 0; }

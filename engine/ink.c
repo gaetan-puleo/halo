@@ -177,7 +177,12 @@ static uint64_t *prof_ts; static const char *prof_nm[65536]; static int prof_n =
 static int grp;
 static void GB(void) { grp = 1; }
 static void GE(void) { grp = 0; hd_barrier(q); }
+static int d_only;   // timing experiments (INK_ONLY): 1 = only the weight-streaming matvecs, 2 = everything else, 3 = neither + no head
 static void D(hd_kernel *k, uint32_t gx, uint32_t gy, uint32_t blk, const void *a, uint32_t n) {
+  if (d_only) {
+    const int st = k == &k_mv_p12 || k == &k_mv_nvfp4 || k == &k_mv_p12x, hd = !strncmp(k->name, "k_head", 6) || k == &k_argmax;
+    if (hd || (d_only == 1 && !st) || (d_only == 2 && st)) return;
+  }
   hd_dispatch(q, k, a, n, gx, gy, 1, blk, 1, 1);
   if (!grp) hd_barrier(q);
   if (prof_n >= 0 && prof_n < 65535) { prof_nm[prof_n] = k->name; hd_timestamp(q, &prof_ts[++prof_n]); }
@@ -1176,6 +1181,39 @@ int main(int argc, char **argv) {
       fprintf(stderr, "prefill %u tok: %.1f ms -> %.1f tok/s\n", n, (t2 - t1) * 1e3, n / (t2 - t1));
       if (prof) { prof_report(); prof_n = -1; }
     }
+    return 0;
+  }
+  if (getenv("INK_UB")) {   // microbench of the small decode kernels: N back-to-back dispatches each (hot data)
+    reset_state();
+    for (int i = 0; i < 8; i++) { forward(1000 + i, i); hd_finish(q); }
+    for (int m = 0; m < 4; m++) {   // whole-token time (3 = all but the head): all kernels, only the streaming matvecs, only the rest (head excluded from 1 / 2)
+      static const int ord[4] = { 0, 3, 1, 2 };   // the garbage-producing modes last
+      d_only = ord[m]; uint32_t pos = 8;
+      for (int i = 0; i < 4; i++) forward(1000 + i, pos++);
+      hd_finish(q); double ta = now();
+      for (int i = 0; i < 32; i++) { forward(2000 + i, pos++); hd_finish(q); }
+      fprintf(stderr, "INK_ONLY %d: %.2f ms / token\n", d_only, (now() - ta) / 32 * 1e3);
+    }
+    {   // per-kernel time of the small kernels alone (mode 2 still set)
+      hd_buf pb; if (hd_alloc(dev, 65536 * 8, HD_MEM_UNCACHED, &pb)) DIE("prof"); prof_ts = pb.ptr;
+      prof_n = 0; hd_timestamp(q, &prof_ts[0]); forward(3000, 60); hd_finish(q); prof_report(); prof_n = -1;
+    }
+    d_only = 0;
+    const int N = 4000; const layer *y = &L[8]; double t0;
+#define UB(NAME, ...) do { hd_finish(q); t0 = now(); for (int i_ = 0; i_ < N; i_++) { __VA_ARGS__; } hd_finish(q); fprintf(stderr, "%-12s %.2f us\n", NAME, (now() - t0) / N * 1e6); } while (0)
+    { struct { uint32_t *go; uint32_t nw; } n = { tokb + 64, 0 }; (void)n; }
+    UB("rmsnorm", rms(xcur[3], y->ffn_norm, mn));
+    blist bl = { .n = 0 }; bl.b[bl.n++] = xcur[1]; bl.b[bl.n++] = xcur[2];
+    UB("mix(3)", mix(bl.b, bl.n, xcur[3], y->ffn_res_q, 1, mb));
+    UB("mv_f32", { struct { const float *w, *x; float *y; uint32_t n, k; } a = { y->gate_inp, mn, rlog, INK_NE, INK_D }; D(&k_mv_f32, INK_NE / 8, 1, 256, &a, sizeof a); });
+    UB("router", { struct { const float *l, *b; uint32_t *sel; float *w; } a = { rlog, y->probs_b, sel, ew }; D(&k_router, 1, 1, 256, &a, sizeof a); });
+    UB("conv", conv(ab, y->aconv, NULL, cs[8] + INK_CS_A * 3, ffi, INK_D, 1));
+    UB("q8", { struct { const float *x; int8_t *q; float *d; uint32_t n; } a = { mn, xq, xd, INK_D }; D(&k_q8, INK_D / 256, 1, 256, &a, sizeof a); });
+    UB("ctl_h", { struct { const float *cur, *msg; const uint16_t *d; float *h; } a = { xcur[3], msgs, y->cdown[0], ctlh }; D(&k_ctl_h, 8, 1, 256, &a, sizeof a); });
+    UB("ctl_o", { struct { const float *cur, *msg; const uint16_t *g, *f; const float *h; float *out; } a = { xcur[3], msgs, y->cgain[0], y->cforget[0], ctlh, inb[0] }; D(&k_ctl_o, INK_D / 256, 1, 256, &a, sizeof a); });
+    UB("mv wsink", mv(y->wsink, mn, Sb, INK_NH, INK_D));
+    UB("mvp wk", mvp(&y->pkk, y->wk, mn, Kp, INK_KVD, INK_D));
+    UB("mvp wq", mvp(&y->pq, y->wq, mn, Qb, INK_QD, INK_D));
     return 0;
   }
   if (getenv("INK_TG")) {   // decode profile: INK_TG=n tokens after a short prompt

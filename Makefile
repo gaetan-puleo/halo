@@ -85,3 +85,6 @@ $(B)/wbench2: tools/wbench2.c $(B)/libhalo.a
 
 $(B)/wbench3: tools/wbench3.c $(B)/libhalo.a
 	$(CC) $(CFLAGS) $< -L$(B) -lhalo -lm -o $@
+
+$(B)/wbench4: tools/wbench4.c $(B)/libhalo.a
+	$(CC) $(CFLAGS) $< -L$(B) -lhalo -lm -o $@
