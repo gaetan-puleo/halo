@@ -151,23 +151,25 @@ def load_b(pq, st, kk):
     pq.issue("B", 4)
 
 def load_xs(pq, h, i):
-    if "noxs" in EXP: return
+    if "noxs" in EXP or "fast" in EXP: return
     o = XOFF + h * 512 + i * 16 * 4
     e(f"\tds_load_b128 {vr(XS, 4)}, v{VXL} offset:{o}")
     e(f"\tds_load_b128 {vr(XS + 4, 4)}, v{VXL} offset:{o + 16}")
     pq.issue(("X", i), 2)
 
-def mma(st, first):
+def mma(st, first, i=0):
     if "nowmma" in EXP: return
     for j in range(2):
         c = ZERO if first else part(j)
-        e(f"\tv_wmma_f32_16x16x16_f16 {vr(part(j), 8)}, {vr(FRA + st * 8, 8)}, {vr(FRB + st * 16 + j * 8, 8)}, {vr(c, 8)}")
+        d = part(j)
+        if "fast" in EXP: c = d = acc(i, j)     # fast mode: the activations carry their block scale, no partial sum
+        e(f"\tv_wmma_f32_16x16x16_f16 {vr(d, 8)}, {vr(FRA + st * 8, 8)}, {vr(FRB + st * 16 + j * 8, 8)}, {vr(c, 8)}")
 
 def prefetch(sa, sb, sx):
     """activations, block scale and weights of a block into RA / RX / RQ, RS"""
     for c in range(NA):
         e(f"\tglobal_load_b128 {vr(RA + c * 4, 4)}, v{VGA}, s[{sa}:{sa + 1}] offset:{c * 16}")
-    e(f"\tglobal_load_b32 v{RX}, v{VXD}, s[{sx}:{sx + 1}]")
+    if "fast" not in EXP: e(f"\tglobal_load_b32 v{RX}, v{VXD}, s[{sx}:{sx + 1}]")
     e(f"\tglobal_load_b128 {vr(RQ, 4)}, v{VGB}, s[{sb}:{sb + 1}] offset:4")
     e(f"\tglobal_load_u16 v{RS}, v{VRR}, s[{sb}:{sb + 1}]")   # VRR = scale offset after the prologue
 
@@ -180,7 +182,7 @@ def block():
             e(f"\tds_store_b128 v{VS}, {vr(RA + c * 4, 4)} offset:{c * 16}")
         for c in range(4):
             e(f"\tds_store_b128 v{VSB}, {vr(BP + c * 4, 4)} offset:{BOFF + c * 16}")
-    e(f"\tds_store_b32 v{VXS}, v{RX}")
+    if "fast" not in EXP: e(f"\tds_store_b32 v{VXS}, v{RX}")
     e("\ts_waitcnt lgkmcnt(0)")
     # the next block (block 0 again past the end: valid memory, never used)
     e("\ts_cmp_lt_u32 s29, s24")
@@ -225,15 +227,15 @@ def half(h, skip):
             e(f"\ts_cmp_le_u32 s51, {i}")
             e(f"\ts_cbranch_scc1 {skip}")
         pq.need("B", ("A", i, 0))
-        mma(0, True)
+        mma(0, True, i)
         if i < 3: load_a(pq, i + 1, 0, kk)
         pq.need(("A", i, 1))
-        mma(1, False)
+        mma(1, False, i)
         if i < 3: load_a(pq, i + 1, 1, kk + 16)
         pq.need(("X", i))
         for j in range(2):
             for v in range(8):
-                if "nofmac" not in EXP: e(f"\tv_fmac_f32 v{acc(i, j) + v}, v{part(j) + v}, v{XS + v}")
+                if "nofmac" not in EXP and "fast" not in EXP: e(f"\tv_fmac_f32 v{acc(i, j) + v}, v{part(j) + v}, v{XS + v}")
         if i < 3: load_xs(pq, h, i + 1)
 
 def kernel(GU, sfx="as", exp=""):
@@ -525,6 +527,7 @@ def kernel(GU, sfx="as", exp=""):
                 e(f"\tv_add_nc_u32 {W_}, {W_}, v{VFA}")
                 e(f"\tglobal_store_b8 {W_}, {X}, s[18:19]")
                 e(f"\tv_cvt_f32_i32_e32 v{PART}, {X}")        # (16-bit results need a register below v128)
+                if "fast" in EXP: e(f"\tv_mul_f32_e32 v{PART}, v{PART}, {G}")   # q x d: the activation with its block scale
                 e(f"\tv_cvt_f16_f32_e32 v{PART}, v{PART}")
                 e(f"\tv_lshlrev_b32 {W_}, 1, {W_}")
                 e(f"\tglobal_store_b16 {W_}, v{PART}, s[54:55]")
@@ -607,6 +610,7 @@ def meta(name, ka, sizes):
 """
 
 for sfx in ("as", "as16"): kernel(0, sfx); kernel(1, sfx)
+kernel(0, "fs", "fast"); kernel(1, "fs", "fast")   # fast mode (INK_FAST=1): not bit-identical to the exact kernels
 VARS = [v.split(":") for v in os.environ.get("MOE_VARS", "").split(";") if v]
 for (n_, x_) in VARS: kernel(0, n_, x_); kernel(1, n_, x_)
 # occupancy probes (tools/wbench6.c): k_occ_<vgprs>_<lds KB> sleeps n times; the time of a dispatch is inversely

@@ -1357,8 +1357,9 @@ int main(int argc, char **argv) {
     char *sl = strrchr(ap, '/'); snprintf(sl ? sl + 1 : ap, sizeof ap - (size_t)(sl ? sl + 1 - ap : 0), "ink_asm.hsaco");
     hd_code *ac = hd_load(dev, ap);
     if (hd_kernel_get(ac, "k_gemm_as", &k_gemm_as)) DIE("kernel k_gemm_as missing in %s", ap);
-    fast_as = 0;   // fast mode (INK_FAST): its k_moe_*_fs kernels are to be regenerated on the new assembly kernels
     if (hd_kernel_get(ac, "k_moe_dn_as", &k_moe_dn_as) || hd_kernel_get(ac, "k_moe_gu_as", &k_moe_gu_as)) DIE("kernel k_moe_*_as missing in %s", ap);
+    fast_as = getenv("INK_FAST") && !getenv("INK_FAST_BF");   // fast mode: block scale folded into f16 activations (k_q2hs, k_moe_*_fs)
+    if (fast_as && (hd_kernel_get(ac, "k_moe_dn_fs", &k_moe_dn_as) || hd_kernel_get(ac, "k_moe_gu_fs", &k_moe_gu_as) || hd_kernel_get(code, "k_q2hs", &k_q2hs))) DIE("fast kernels missing");
     if (hd_kernel_get(ac, "k_moe_dn_as16", &k_moe_dn_as16) || hd_kernel_get(ac, "k_moe_gu_as16", &k_moe_gu_as16)) DIE("kernel k_moe_*_as16 missing in %s", ap);
     if (getenv("INK_MOE_X")) {   // timing variants of the assembly expert GEMM (MOE_VARS of gen_moe_asm.py), run on scratch outputs
       char b[256]; snprintf(b, sizeof b, "%s", getenv("INK_MOE_X"));

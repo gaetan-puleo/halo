@@ -45,9 +45,17 @@ Method and tools: `docs/METHOD.md`; machine and dead ends: `docs/STRIX.md`; NPU:
 
 Opt-in: results close to the exact engine, not identical (tokens may diverge, a session can depend on its batch).
 Acceptance: `./ink-fast` (top-1 of the exact engine on the 2241- and 11010-token prompts, KL <= 0.02).
-**Currently inactive**: its kernels (block scale folded into f16 activations: pp2048 1732 -> 1825, 11k prompt
-1487 -> 1545, KL 0.007 on the 2241-token prompt, measured on the previous assembly kernels) have to be regenerated on
-the new ones; `INK_FAST=1` changes nothing until then. `INK_FAST_BF=1|2` are simulations of lower-precision operands.
+What it does: the per-32 block scale is folded into f16 activations (`k_q2hs`, `k_moe_gu_fs` / `k_moe_dn_fs`, the `fast`
+knob of `engine/gen_moe_asm.py`), so the expert WMMAs accumulate directly. Prompts under 64 tokens take the exact path.
+
+| tok/s (IOMMU on) | exact | fast |
+|---|---|---|
+| prefill 512 / 2048 | 1686 / 1990 | 1759 / 2077 |
+| prompt 2241 / 11010 tokens | 1727 (2202 tokens) / 1768 | 1811 / 1849 |
+| 64 sessions, prefill | 2031 | 2134 |
+
+Deviation: KL 0.0066 on the 2241-token prompt (top-1 margin 0.06), logits moved by up to 4.6 on the 11k prompt (margin
+25); the tokens of iref2 diverge after 59 of 64. `INK_FAST_BF=1|2` are simulations of lower-precision operands.
 Not tested with `ink-serve` / `ink-chat`.
 
 ## Results (strix-002, GPU at 2.56 GHz; llama.cpp ROCm b-v1.1.0 on the same GGUF in brackets)
