@@ -975,12 +975,17 @@ HD_KERNEL HD_BLOCK(256) void k_combine_b(const f32 *dn, const f32 *w, f32 *out) 
 // two tile lists per layer: 64-row tiles while more than thr rows remain for the expert, then 16-row tiles.
 // tl[i] = (e << 16) | m0; ntl[0] / ntl16[0] = number of tiles of each list.
 // tl128 (when given): full 128-row tiles first (the per-block staging cost is shared by twice the WMMAs)
-HD_KERNEL HD_BLOCK(128) void k_moe_tiles(const u32 *cnt, u32 *tl, u32 *ntl, u32 *tl16, u32 *ntl16, u32 thr, u32 *tl128, u32 *ntl128) {
+// tl128 entries: ((rows - 1) << 23) | (e << 16) | m0; partial tiles of at least amin rows are taken too (k_moe_*_as)
+HD_KERNEL HD_BLOCK(128) void k_moe_tiles(const u32 *cnt, u32 *tl, u32 *ntl, u32 *tl16, u32 *ntl16, u32 thr, u32 *tl128, u32 *ntl128, u32 amin) {
   if (tid() != 0) return;
   u32 n = 0, n16 = 0, n128 = 0;
   for (u32 e = 0; e < INK_NE; e++) {
     u32 m = 0;
-    if (tl128) for (; m + 128 <= cnt[e]; m += 128) tl128[n128++] = (e << 16) | m;
+    if (tl128) for (; m < cnt[e]; m += 128) {
+      const u32 r = cnt[e] - m < 128 ? cnt[e] - m : 128;
+      if (r < amin) break;
+      tl128[n128++] = ((r - 1) << 23) | (e << 16) | m;
+    }
     for (; m + thr < cnt[e]; m += 64) tl[n++] = (e << 16) | m;
     for (; m < cnt[e]; m += 16) tl16[n16++] = (e << 16) | m;
   }

@@ -38,11 +38,12 @@ NVGPR = 181
 # outside the compute phase its registers are free: decoded weights, temporaries
 BP, TMP = FRB, FRB + 16
 VC3 = TMP + 15
-NSGPR = 56
+NSGPR = 58
 # SGPR: s[0:1] kernarg, s2 n-tile, s3 tile
 # s[4:5] W, s[6:7] escale, s[8:9] off, s[10:11] lst, s[12:13] tl, s[14:15] xh, s[16:17] xd, s[18:19] out, s20 N, s21 K, s[22:23] ntl
 # s24 nb, s25 tv / e, s26 m0 / tmp, s27 off[e] + m0, s28 escale bits, s29 next block
 # s[30:31] / s[32:33] / s[34:35] A, B, xd bases of the next block, s[36:41] selected, s42 loop, s43 n0, s44 N * 4
+# s50 rows of the tile (1..128), s51 row tiles of the wave with rows (0..4), s56 row group of the wave in the gate_up epilogue
 
 out = []
 def e(x=""): out.append(x)
@@ -202,23 +203,46 @@ def block():
     if "nobar" not in EXP: e("\ts_barrier")                       # the tile is visible to every wave
     # Per half (32 k): B fragments of both steps once, then per row tile: step 0 (C = zero), step 1, acc += part * xd.
     # The loads of the next row tile are issued as soon as the WMMAs / fmacs reading their registers are.
-    pq = Pending()
+    # A wave with fewer than 4 row tiles of real rows (partial tile) runs the out-of-line copy that stops after them.
+    global UID
     for h in range(2):
-        kk = h * 32
-        load_b(pq, 0, kk); load_b(pq, 1, kk + 16); load_a(pq, 0, 0, kk); load_a(pq, 0, 1, kk + 16); load_xs(pq, h, 0)
-        for i in range(4):
-            pq.need("B", ("A", i, 0))
-            mma(0, True)
-            if i < 3: load_a(pq, i + 1, 0, kk)
-            pq.need(("A", i, 1))
-            mma(1, False)
-            if i < 3: load_a(pq, i + 1, 1, kk + 16)
-            pq.need(("X", i))
-            for j in range(2):
-                for v in range(8):
-                    if "nofmac" not in EXP: e(f"\tv_fmac_f32 v{acc(i, j) + v}, v{part(j) + v}, v{XS + v}")
-            if i < 3: load_xs(pq, h, i + 1)
-    pq.need(*[t for (t, _) in pq.q])
+        UID += 1
+        u = UID
+        e("\ts_cmp_lg_u32 s51, 4")
+        e(f"\ts_cbranch_scc1 .Lpart{u}")
+        half(h, None)
+        e(f".Ljoin{u}:")
+        e("\ts_waitcnt lgkmcnt(0)")
+        save = out[:]; del out[:]
+        e(f".Lpart{u}:")
+        half(h, f".Ljoin{u}")
+        e(f"\ts_branch .Ljoin{u}")
+        LATE.extend(out); del out[:]; out.extend(save)
+
+UID = 0
+LATE = []
+def half(h, skip):
+    pq = Pending()
+    kk = h * 32
+    if skip:
+        e("\ts_cmp_eq_u32 s51, 0")
+        e(f"\ts_cbranch_scc1 {skip}")
+    load_b(pq, 0, kk); load_b(pq, 1, kk + 16); load_a(pq, 0, 0, kk); load_a(pq, 0, 1, kk + 16); load_xs(pq, h, 0)
+    for i in range(4):
+        if skip and i:
+            e(f"\ts_cmp_le_u32 s51, {i}")
+            e(f"\ts_cbranch_scc1 {skip}")
+        pq.need("B", ("A", i, 0))
+        mma(0, True)
+        if i < 3: load_a(pq, i + 1, 0, kk)
+        pq.need(("A", i, 1))
+        mma(1, False)
+        if i < 3: load_a(pq, i + 1, 1, kk + 16)
+        pq.need(("X", i))
+        for j in range(2):
+            for v in range(8):
+                if "nofmac" not in EXP: e(f"\tv_fmac_f32 v{acc(i, j) + v}, v{part(j) + v}, v{XS + v}")
+        if i < 3: load_xs(pq, h, i + 1)
 
 def kernel(GU, sfx="as", exp=""):
   global EXP, WN, C, TH, AT, NA, BOFF, XOFF, ROFF, ROFF2, LUTOFF, LDS, LE
@@ -259,7 +283,12 @@ def kernel(GU, sfx="as", exp=""):
     e(f"\ts_cbranch_scc1 .Lend_{name}")
     sload_vec("s25", 12, "s3", TMP)           # tv = tl[tile]
     e("\ts_and_b32 s26, s25, 0xffff")         # m0
-    e("\ts_lshr_b32 s25, s25, 16")            # e
+    e("\ts_lshr_b32 s50, s25, 23")
+    e("\ts_add_u32 s50, s50, 1")              # rows of the tile
+    for x in EXP:
+        if x.startswith("rows="): e(f"\ts_mov_b32 s50, {int(x[5:])}")     # knob: timing of a partial tile
+    e("\ts_lshr_b32 s25, s25, 16")
+    e("\ts_and_b32 s25, s25, 0x7f")           # e
     sload_vec("s27", 8, "s25", TMP)           # off[e]
     e("\ts_add_u32 s27, s27, s26")            # first assignment of the tile in lst
     sload_vec("s28", 6, "s25", TMP)           # escale[e] (bits)
@@ -277,7 +306,9 @@ def kernel(GU, sfx="as", exp=""):
     # activation rows: thread t stages piece t % AT of row t / AT; rr = lst[off[e] + m0 + t / AT]
     e(f"\tv_lshrrev_b32 {T(0)}, {LAT}, v{VT}")          # r
     e(f"\tv_and_b32 {T(1)}, {AT - 1}, v{VT}")           # piece
-    e(f"\tv_add_nc_u32 {T(2)}, s27, {T(0)}")
+    e("\ts_sub_u32 s46, s50, 1")
+    e(f"\tv_min_u32 {T(2)}, s46, {T(0)}")              # the rows past the end of a partial tile repeat its last row (never stored)
+    e(f"\tv_add_nc_u32 {T(2)}, s27, {T(2)}")
     e(f"\tv_lshlrev_b32 {T(2)}, 2, {T(2)}")
     e(f"\tglobal_load_b32 v{VRR}, {T(2)}, s[10:11]")
     # LDS store address of the A row piece: r * 144 + piece * (128 / AT)
@@ -338,6 +369,13 @@ def kernel(GU, sfx="as", exp=""):
     e(f"\tv_and_b32 {T(6)}, 15, v{VT}")                 # l & 15
     e(f"\tv_lshrrev_b32 {T(7)}, {LTH2}, v{VT}")         # wm
     e(f"\tv_mov_b32 v{VWM}, {T(7)}")
+    e(f"\tv_readfirstlane_b32 s51, {T(7)}")            # row tiles of the wave with rows: clamp(ceil((rows - wm * 64) / 16), 0, 4)
+    e("\ts_lshl_b32 s51, s51, 6")
+    e("\ts_sub_i32 s51, s50, s51")
+    e("\ts_add_i32 s51, s51, 15")
+    e("\ts_ashr_i32 s51, s51, 4")
+    e("\ts_max_i32 s51, s51, 0")
+    e("\ts_min_i32 s51, s51, 4")
     e(f"\tv_lshl_add_u32 v{VFA}, {T(7)}, 6, {T(6)}")
     e(f"\tv_mul_u32_u24 v{VFA}, {ROWB}, v{VFA}")
     e(f"\tv_bfe_u32 {T(8)}, v{VT}, 5, {WN.bit_length() - 1}")   # wn
@@ -421,7 +459,11 @@ def kernel(GU, sfx="as", exp=""):
         e(f"\ts_lshl_b32 s46, s2, {NCB.bit_length() - 1}")
         e(f"\tv_add_nc_u32 v{VFB}, s46, {T(15)}")          # VFB: scale block bn * NCB + cb
         e(f"\tv_lshlrev_b32 v{VFB}, 2, v{VFB}")
+        e(f"\tv_readfirstlane_b32 s56, {T(16)}")
         for P in range(0 if "noepi" in EXP else 4):
+            if P:                                          # no row left for this pass (the same for every wave)
+                e(f"\ts_cmp_le_u32 s50, {P * 32}")
+                e(f"\ts_cbranch_scc1 .Lend_{name}")
             e("\ts_barrier")
             e(f"\tv_cmp_eq_u32 vcc_lo, {P // 2}, v{VWM}")
             e("\ts_mov_b32 s45, exec_lo")
@@ -436,6 +478,9 @@ def kernel(GU, sfx="as", exp=""):
             e("\ts_waitcnt lgkmcnt(0)")
             e("\ts_barrier")
             for n in range(8):
+                e(f"\ts_sub_i32 s57, s50, {P * 32 + 4 * n}")    # the wave's row P * 32 + 4 n + group is past the end of the tile
+                e("\ts_cmp_le_i32 s57, s56")
+                e(f"\ts_cbranch_scc1 .Lrow_{name}_{P}_{n}")
                 e(f"\tds_load_b32 {G}, v{VXS} offset:{n * 4 * LE * 4}")
                 e(f"\tds_load_b32 {U}, v{VXS} offset:{n * 4 * LE * 4 + C * 2}")
                 e(f"\tds_load_b32 {RRV}, v{VXL} offset:{ROFF2 + 4 * (P * 32 + 4 * n)}")
@@ -493,6 +538,7 @@ def kernel(GU, sfx="as", exp=""):
                 e("\ts_mov_b32 exec_lo, 1")
                 e(f"\tglobal_store_b32 {W_}, {G}, s[52:53]")
                 e("\ts_mov_b32 exec_lo, s45")
+                e(f".Lrow_{name}_{P}_{n}:")
     else:
         # epilogue: out[row][n0 + wn * 32 + j * 16 + (l & 15)] = acc * escale
         e(f"\tv_and_b32 {T(10)}, 15, v{VT}")
@@ -500,19 +546,26 @@ def kernel(GU, sfx="as", exp=""):
         e(f"\tv_lshl_add_u32 {T(10)}, {T(11)}, 5, {T(10)}")
         e(f"\tv_add_nc_u32 {T(10)}, s43, {T(10)}")
         e(f"\tv_lshlrev_b32 {T(10)}, 2, {T(10)}")           # column byte offset (j = 0)
+        e(f"\tv_bfe_u32 {T(11)}, v{VT}, 4, 1")
+        e(f"\tv_lshl_add_u32 {T(11)}, v{VWM}, 6, {T(11)}")
+        e(f"\tv_sub_nc_u32 {T(11)}, s50, {T(11)}")          # rows left from the lane's first row (wm * 64 + (l >> 4)), signed
         for i in range(4):
             o = ROFF + i * 16 * 4
             e(f"\tds_load_b128 {vr(TMP, 4)}, v{VXL} offset:{o}")
             e(f"\tds_load_b128 {vr(TMP + 4, 4)}, v{VXL} offset:{o + 16}")
             e("\ts_waitcnt lgkmcnt(0)")
             for v in range(8):
+                e(f"\tv_cmp_lt_i32 vcc_lo, {i * 16 + 2 * v}, {T(11)}")   # rows past the end of a partial tile are not stored
+                e("\ts_mov_b32 exec_lo, vcc_lo")
                 e(f"\tv_mul_lo_u32 {T(12)}, v{TMP + v}, s44")
                 e(f"\tv_add_nc_u32 {T(12)}, {T(12)}, {T(10)}")
                 for j in range(2):
                     e(f"\tv_mul_f32 {T(13)}, s28, v{acc(i, j) + v}")
                     if "nostore" not in EXP: e(f"\tglobal_store_b32 {T(12)}, {T(13)}, s[18:19]" + (" offset:64" if j else ""))
+                e("\ts_mov_b32 exec_lo, -1")
     e(f".Lend_{name}:")
     e("\ts_endpgm")
+    out.extend(LATE); del LATE[:]
     e(f".Lfunc_end_{name}:")
     e(f"\t.size {name}, .Lfunc_end_{name}-{name}")
     e("")
