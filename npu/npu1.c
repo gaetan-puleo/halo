@@ -12,6 +12,7 @@
 #include <time.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <emmintrin.h>
 #include <drm/amdxdna_accel.h>
 
 #define DIE(...) do { fprintf(stderr, "npu: " __VA_ARGS__); fputc('\n', stderr); exit(1); } while (0)
@@ -42,6 +43,13 @@ static bo bo_create(uint32_t type, size_t size) {
   }
   return b;
 }
+// The NPU's DMA does not snoop the CPU caches: a line the CPU still holds is neither seen by the device (input)
+// nor replaced by what the device writes (output, later overwritten by the stale line). Flush before every run.
+static void bo_flush(const bo *b) {
+  if (getenv("NPU_NOFLUSH")) return;
+  for (size_t i = 0; i < b->size; i += 64) _mm_clflush((const char *)b->ptr + i);
+  _mm_sfence();
+}
 static void bo_sync(const bo *b, uint32_t dir) {
   struct amdxdna_drm_sync_bo s = { .handle = b->handle, .direction = dir, .offset = 0, .size = b->size };
   if (ioctl(fd, DRM_IOCTL_AMDXDNA_SYNC_BO, &s) && getenv("NPU_DEBUG")) fprintf(stderr, "sync bo %u dir %u: %s\n", b->handle, dir, strerror(errno));
@@ -59,21 +67,27 @@ int main(int argc, char **argv) {
   if (fd < 0) DIE("open /dev/accel/accel0: %s", strerror(errno));
   bo heap = bo_create(AMDXDNA_BO_DEV_HEAP, (size_t)64 << 20);
   heap_va = heap.ptr; heap_addr = heap.addr;
+  const uint32_t dty = getenv("NPU_SHARE") ? AMDXDNA_BO_SHARE : AMDXDNA_BO_DEV;   // data buffers: own mapping or device heap
+  const int early = getenv("NPU_EARLY") != NULL; bo bin = { 0 }, bout = { 0 };
+  if (early) { bin = bo_create(dty, (nb + 4095) & ~(size_t)4095); bout = bo_create(dty, (nb + 4095) & ~(size_t)4095); memset(bin.ptr, 1, nb); memset(bout.ptr, 1, nb); }
   struct amdxdna_qos_info qos = { .priority = AMDXDNA_QOS_NORMAL_PRIORITY };
   struct amdxdna_drm_create_hwctx h = { .qos_p = (uint64_t)(uintptr_t)&qos, .max_opc = 2048, .num_tiles = 32 };
   if (ioctl(fd, DRM_IOCTL_AMDXDNA_CREATE_HWCTX, &h)) DIE("create hwctx: %s", strerror(errno));
+  if (getenv("NPU_SLEEP_A")) usleep((useconds_t)atoi(getenv("NPU_SLEEP_A")));
   bo bpdi = bo_create(AMDXDNA_BO_DEV, (npdi + 4095) & ~(size_t)4095);
   memcpy(bpdi.ptr, pdi, npdi); bo_sync(&bpdi, SYNC_DIRECT_TO_DEVICE);
   struct { struct amdxdna_hwctx_param_config_cu c; struct amdxdna_cu_config cu; } cc = { { .num_cus = 1 }, { .cu_bo = bpdi.handle, .cu_func = 0 } };
   struct amdxdna_drm_config_hwctx cfg = { .handle = h.handle, .param_type = DRM_AMDXDNA_HWCTX_CONFIG_CU, .param_val = (uint64_t)(uintptr_t)&cc, .param_val_size = sizeof cc };
   if (ioctl(fd, DRM_IOCTL_AMDXDNA_CONFIG_HWCTX, &cfg)) DIE("config cu: %s", strerror(errno));
+  if (getenv("NPU_SLEEP_B")) usleep((useconds_t)atoi(getenv("NPU_SLEEP_B")));
   bo bins = bo_create(AMDXDNA_BO_DEV, (nins + 4095) & ~(size_t)4095);
   memcpy(bins.ptr, ins, nins); bo_sync(&bins, SYNC_DIRECT_TO_DEVICE);
-  const uint32_t dty = getenv("NPU_SHARE") ? AMDXDNA_BO_SHARE : AMDXDNA_BO_DEV;   // data buffers in the device heap
-  bo bin = bo_create(dty, (nb + 4095) & ~(size_t)4095), bout = bo_create(dty, (nb + 4095) & ~(size_t)4095);
+  if (!early) { bin = bo_create(dty, (nb + 4095) & ~(size_t)4095); bout = bo_create(dty, (nb + 4095) & ~(size_t)4095); }
+  if (getenv("NPU_SLEEP_D")) usleep((useconds_t)atoi(getenv("NPU_SLEEP_D")));
   uint8_t *in = bin.ptr, *out = bout.ptr;
   for (size_t i = 0; i < nb; i++) { in[i] = (uint8_t)(i * 7 + 3); out[i] = 0xaa; }
   bo_sync(&bin, SYNC_DIRECT_TO_DEVICE);
+  if (getenv("NPU_SLEEP_C")) usleep((useconds_t)atoi(getenv("NPU_SLEEP_C")));
   bo bcmd = bo_create(AMDXDNA_BO_CMD, 4096);
   fprintf(stderr, "heap 0x%lx, pdi 0x%lx (%zu B), insts 0x%lx (%zu B), in 0x%lx, out 0x%lx\n", (unsigned long)heap.addr, (unsigned long)bpdi.addr, npdi,
           (unsigned long)bins.addr, nins, (unsigned long)bin.addr, (unsigned long)bout.addr);
@@ -113,8 +127,20 @@ int main(int argc, char **argv) {
   cmd[1] = 1; if (cu) memcpy(cmd + 2, payc, sizeof payc); else memcpy(cmd + 2, pay, sizeof pay);
   uint32_t hd[] = { bins.handle, bin.handle, bout.handle };
   uint8_t *snap = NULL; if (getenv("NPU_SCAN")) { snap = malloc((size_t)64 << 20); memcpy(snap, heap_va, (size_t)64 << 20); }
+  if (getenv("NPU_SLEEP")) usleep((useconds_t)atoi(getenv("NPU_SLEEP")));
+  if (getenv("NPU_REW")) { const int m = atoi(getenv("NPU_REW")); if (m & 1) for (size_t i = 0; i < nb; i++) in[i] = (uint8_t)(i * 7 + 3); if (m & 2) memset(out, 0xaa, nb);
+                           if (m & 4) { volatile uint8_t x = 0; for (size_t i = 0; i < nb; i++) x += in[i] + out[i]; (void)x; } }
+  if (getenv("NPU_TOUCH")) { volatile uint8_t sum = 0; const size_t lim = strtoull(getenv("NPU_TOUCH"), NULL, 0); for (size_t i = 0; i < lim; i += 4096) sum += ((uint8_t *)heap_va)[i]; }
   double best = 1e9;
   for (int it = 0; it < 5; it++) {
+    if (getenv("NPU_ITS")) {   // per-iteration probe: optional sleep, new input values, what came out
+      if (it) { size_t bad = 0; for (size_t i = 0; i < nb; i++) bad += out[i] != (uint8_t)(in[i] + 1); fprintf(stderr, "it %d: %zu wrong, out[0] = %u (in[0] = %u)\n", it - 1, bad, out[0], in[0]); }
+      const int m = atoi(getenv("NPU_ITS"));
+      if (m & 1) for (size_t i = 0; i < nb; i++) in[i] = (uint8_t)(i * 7 + 3 + it * 16);
+      if (m & 2) memset(out, 0xaa, nb);
+      if (m & 4) usleep(400000);
+    }
+    bo_flush(&bin); bo_flush(&bout);
     cmd[0] = 1u /* NEW */ | (count << 12) | ((cu ? 0u /* ERT_START_CU */ : 20u /* ERT_START_NPU */) << 23);
     struct amdxdna_drm_exec_cmd x = { .hwctx = h.handle, .type = AMDXDNA_CMD_SUBMIT_EXEC_BUF, .cmd_handles = bcmd.handle,
                                       .args = (uint64_t)(uintptr_t)hd, .cmd_count = 1, .arg_count = 3 };
@@ -122,9 +148,23 @@ int main(int argc, char **argv) {
     if (ioctl(fd, DRM_IOCTL_AMDXDNA_EXEC_CMD, &x)) DIE("exec: %s", strerror(errno));
     while ((*(volatile uint32_t *)cmd & 0xf) < 4 && now() - t0 < 5.0) { }
     const double dt = now() - t0; if (dt < best) best = dt;
+    if (getenv("NPU_LAT")) {   // when does the data really land?
+      const int add = getenv("NPU_ADD") ? atoi(getenv("NPU_ADD")) : 1; double t1 = -1, t2 = -1;
+      while (now() - t0 < 2.0) {
+        if (t1 < 0 && out[0] == (uint8_t)(in[0] + add)) t1 = now() - t0;
+        if (out[nb - 1] == (uint8_t)(in[nb - 1] + add)) { t2 = now() - t0; break; }
+      }
+      fprintf(stderr, "it %d: done flag %.1f us, first byte %.1f us, last byte %.1f us\n", it, dt * 1e6, t1 * 1e6, t2 * 1e6);
+      memset(out, 0xaa, nb);
+    }
     if ((cmd[0] & 0xf) != 4) DIE("command state %u (4 = completed)", cmd[0] & 0xf);
   }
   bo_sync(&bout, SYNC_DIRECT_FROM_DEVICE);
+  if (getenv("NPU_WAIT")) {   // does the data land after the completion?
+    const int add = getenv("NPU_ADD") ? atoi(getenv("NPU_ADD")) : 1; const double t0 = now(); size_t bad = nb, b0 = 0;
+    while (bad && now() - t0 < 3.0) { bad = 0; for (size_t i = 0; i < nb; i++) bad += out[i] != (uint8_t)(in[i] + add); if (b0 == 0) b0 = bad; }
+    fprintf(stderr, "after completion: %zu wrong at once, %zu wrong after %.1f ms\n", b0, bad, (now() - t0) * 1e3);
+  }
   if (snap) {   // where did the output go? every heap byte the run changed
     const uint8_t *hp = heap_va; size_t nch = 0, first = 0, last = 0;
     for (size_t i = 0; i < ((size_t)64 << 20); i++) if (hp[i] != snap[i]) { if (!nch) first = i; last = i; nch++; }
@@ -139,7 +179,7 @@ int main(int argc, char **argv) {
     size_t nz = 0, first = 0; for (size_t i = 0; i < nb; i++) if (out[i]) { if (!nz) first = i; nz++; }
     fprintf(stderr, "out: %zu non-zero bytes, first at %zu\n", nz, first);
   }
-  size_t bad = 0; for (size_t i = 0; i < nb; i++) bad += out[i] != (uint8_t)(in[i] + 1);
+  size_t bad = 0; for (size_t i = 0; i < nb; i++) bad += out[i] != (uint8_t)(in[i] + (getenv("NPU_ADD") ? atoi(getenv("NPU_ADD")) : 1));
   printf("run: %.1f us, %zu / %zu bytes wrong (out[0..3] = %u %u %u %u)\n", best * 1e6, bad, nb, out[0], out[1], out[2], out[3]);
   return bad != 0;
 }
