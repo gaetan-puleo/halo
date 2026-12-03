@@ -972,7 +972,8 @@ HD_KERNEL HD_BLOCK(256) void k_combine_b(const f32 *dn, const f32 *w, f32 *out) 
 
 // ======================================================================== grouped MoE GEMM (WMMA)
 // tiles of 64 assignments of one expert x 128 output rows. tl[i] = (e << 16) | m0 for i < *ntl.
-// two tile lists per layer: 64-row tiles while more than thr rows remain for the expert, then 16-row tiles.
+// two tile lists per layer: 64-row tiles while more than thr rows remain for the expert, then 16-row tiles
+// (thr = 0, the default: 64-row tiles only).
 // tl[i] = (e << 16) | m0; ntl[0] / ntl16[0] = number of tiles of each list.
 // tl128 (when given): full 128-row tiles first (the per-block staging cost is shared by twice the WMMAs)
 HD_KERNEL HD_BLOCK(128) void k_moe_tiles(const u32 *cnt, u32 *tl, u32 *ntl, u32 *tl16, u32 *ntl16, u32 thr, u32 *tl128, u32 *ntl128) {
@@ -1002,9 +1003,12 @@ HD_DEV u32 fp4_hi4(u32 nib4) {   // 4 nibbles in the low nibble of each byte -> 
 // sw: grid (output tiles, expert tiles) instead of (expert tiles, output tiles): the output tiles of one expert tile run
 // together (its activations stay in the near caches, the weights of the expert in L2 / the 32 MB last-level cache)
 struct moemm_args { const void *W; const f32 *escale; const u32 *off, *lst, *tl, *ntl; const void *x; const f32 *xd; f32 *out; u32 N, K, per_tok; i8 *oq; f32 *od; u32 sw; };
-// Tile = BM assignment rows of one expert x BN output rows. Cost follows the tile capacity, so the padding is what
-// hurts: full chunks use 64 x 128 tiles, the remainder of each expert 16 x 256 tiles (a 24-token prompt puts ~2 rows
-// per expert). Per-element arithmetic is the same in every shape.
+// Tile = BM assignment rows of one expert x BN output rows. Per-element arithmetic is the same in every shape.
+// Padding (rows past the expert's last assignment): a wave whose rows are all padding skips its WMMAs, and a wave whose
+// second 16-row fragment is all padding only computes the first one. Measured on a real 11k prompt (NVFP4 gate_up, us
+// per tile): full 64 x 128 tile 28, 33-63 rows 28, 17-32 rows 17, <= 16 rows 14 (17 as a 16 x 256 tile, 20 for 17-32
+// rows as a 32 x 256 tile): a tile costs a fixed part (weight decode + staging of its K blocks) plus its busy waves,
+// so every remainder goes to a 64-row tile and the 16 x 256 tiles are only kept as an option (INK_MOE_THR=16).
 // 8 waves = WM x WN; a wave owns MI x 2 fragments of 16 x 16.
 // NT = threads per workgroup. Measured dead ends: 128-row and 256-row tiles (no gain: the kernel is bound by its
 // LDS-staged WMMA structure, ~23 TFLOP/s, not by the weight reads or the NVFP4 decode), direct global fragments (3x slower),
@@ -1012,7 +1016,8 @@ struct moemm_args { const void *W; const f32 *escale; const u32 *off, *lst, *tl,
 // GU (gate_up of an NVFP4 layer): the tile holds BN/2 gate columns and the matching BN/2 up columns (B rows
 // g0 + r and FF + g0 + r, g0 = bidy() * BN/2), and the epilogue applies SITU and the q8 quantization of the next GEMM's
 // input (same expressions as k_situ_b and k_q8): the f32 gate_up and activation arrays are never written.
-template <int NV, int BM, int BN, int NT, int GU = 0, int EXP = 0, int DB = 0>
+template <int F> struct ftag {};
+template <int NV, int BM, int BN, int NT, int GU = 0, int EXP = 0, int DB = 0, int FS = 1>
 HD_DEV void moe_mm(const moemm_args &a) {
   constexpr u32 BK = 64, LD = BK + 8, WN = BN / 32, WM = (NT / 32) / WN, MI = BM / (16 * WM), MP = MI < 2 ? MI : 2;
   constexpr u32 AT = BM >= 128 ? 2 : 4, AV = 64 / AT;        // A loader: AT threads per row, AV values each
@@ -1150,29 +1155,37 @@ HD_DEV void moe_mm(const moemm_args &a) {
         for (u32 i = 0; i < MI; i++) for (u32 j = 0; j < 2; j++) acc[i][j] = wmma_f16(fa[i], fb[j], acc[i][j]);
       }
     } else if constexpr (NV) {
+      // F = fragments of 16 rows computed by this wave: MI, or 1 when the second one is all padding
+      auto mmk = [&]<int F>(ftag<F>) {
+      constexpr u32 FP = F < 2 ? F : 2;
       for (u32 h = 0; h < 2; h++)     // two 32-wide q8 blocks
-        for (u32 i0 = 0; i0 < MI; i0 += MP) {   // at most two A fragments at a time (VGPR budget)
-          v8f part[MP][2];
-          for (u32 i = 0; i < MP; i++) for (u32 j = 0; j < 2; j++) part[i][j] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
+        for (u32 i0 = 0; i0 < F; i0 += FP) {   // at most two A fragments at a time (VGPR budget)
+          v8f part[FP][2];
+          for (u32 i = 0; i < FP; i++) for (u32 j = 0; j < 2; j++) part[i][j] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
           for (u32 kk = h * 32; kk < h * 32 + 32; kk += 16) {
-            i32x8 fa[MP], fb[2];
-            for (u32 i = 0; i < MP; i++) fa[i] = *(const i32x8 *)(As + (mrow + (i0 + i) * 16 + (l & 15)) * LD + kk);
+            i32x8 fa[FP], fb[2];
+            for (u32 i = 0; i < FP; i++) fa[i] = *(const i32x8 *)(As + (mrow + (i0 + i) * 16 + (l & 15)) * LD + kk);
             for (u32 j = 0; j < 2; j++) fb[j] = *(const i32x8 *)(Bs + (wn * 32 + j * 16 + (l & 15)) * LD + kk);
-            for (u32 i = 0; i < MP; i++) for (u32 j = 0; j < 2; j++) part[i][j] = wmma_f16(fa[i], fb[j], part[i][j]);
+            for (u32 i = 0; i < FP; i++) for (u32 j = 0; j < 2; j++) part[i][j] = wmma_f16(fa[i], fb[j], part[i][j]);
           }
-          for (u32 i = 0; i < MP; i++)
+          for (u32 i = 0; i < FP; i++)
             for (u32 v = 0; v < 8; v++) {
               const f32 xs = Xs[mrow + (i0 + i) * 16 + 2 * v + (l >> 4)][h];
               for (u32 j = 0; j < 2; j++) acc[i0 + i][j][v] += part[i][j][v] * xs;
             }
         }
+      };
+      if constexpr (MI == 2 && FS) { if (nval - mrow <= 16) mmk(ftag<1>{}); else mmk(ftag<2>{}); } else mmk(ftag<MI>{});
     } else {
+      auto mmk = [&]<int F>(ftag<F>) {
       for (u32 kk = 0; kk < BK; kk += 16) {
-        i32x8 fa[MI], fb[2];
-        for (u32 i = 0; i < MI; i++) fa[i] = *(const i32x8 *)(As + (mrow + i * 16 + (l & 15)) * LD + kk);
+        i32x8 fa[F], fb[2];
+        for (u32 i = 0; i < F; i++) fa[i] = *(const i32x8 *)(As + (mrow + i * 16 + (l & 15)) * LD + kk);
         for (u32 j = 0; j < 2; j++) fb[j] = *(const i32x8 *)(Bs + (wn * 32 + j * 16 + (l & 15)) * LD + kk);
-        for (u32 i = 0; i < MI; i++) for (u32 j = 0; j < 2; j++) acc[i][j] = wmma_bf16(fa[i], fb[j], acc[i][j]);
+        for (u32 i = 0; i < F; i++) for (u32 j = 0; j < 2; j++) acc[i][j] = wmma_bf16(fa[i], fb[j], acc[i][j]);
       }
+      };
+      if constexpr (MI == 2 && FS) { if (nval - mrow <= 16) mmk(ftag<1>{}); else mmk(ftag<2>{}); } else mmk(ftag<MI>{});
     }
   }
   const f32 sc = NV ? a.escale[e] : 1.0f;
@@ -1230,6 +1243,7 @@ HD_KERNEL HD_BLOCK(256) void k_moe_mm_nvh(moemm_args a) { moe_mm<1, 64, 128, 256
 HD_KERNEL HD_BLOCK(256) void k_moe_mm_nvh16(moemm_args a) { moe_mm<1, 16, 256, 256, 0, 48>(a); }
 HD_KERNEL HD_BLOCK(256) void k_moe_gu_nvh(moemm_args a) { moe_mm<1, 64, 128, 256, 1, 48>(a); }
 HD_KERNEL HD_BLOCK(256) void k_moe_gu_nvh16(moemm_args a) { moe_mm<1, 16, 256, 256, 1, 48>(a); }
+HD_KERNEL HD_BLOCK(256) void k_mmxf(moemm_args a) { moe_mm<1, 64, 128, 256, 0, 0, 0, 0>(a); }   // without the fragment skip
 HD_KERNEL HD_BLOCK(256) void k_mmx1(moemm_args a) { moe_mm<1, 64, 128, 256, 0, 1>(a); }
 HD_KERNEL HD_BLOCK(256) void k_mmx2(moemm_args a) { moe_mm<1, 64, 128, 256, 0, 2>(a); }
 HD_KERNEL HD_BLOCK(256) void k_mmx4(moemm_args a) { moe_mm<1, 64, 128, 256, 0, 4>(a); }

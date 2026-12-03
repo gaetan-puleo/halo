@@ -713,21 +713,25 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
     { struct { const uint32_t *sel, *cc; uint32_t *lst; uint32_t na; } a = { P_sel, P_cc, P_lst, na_ }; D(&k_sort_scatter, nch, 1, 256, &a, sizeof a); }
   }
   const uint32_t na = T * INK_TOPK;
-  static int thr = -1; if (thr < 0) thr = getenv("INK_MOE_THR") ? atoi(getenv("INK_MOE_THR")) : 16;   // remainder above thr rows -> one more 64-row tile
+  // remainder above thr rows -> one more 64-row tile, else 16-row tiles. 0: 64-row tiles only (their padded waves and
+  // 16-row fragments are skipped: cheaper than a 16 x 256 tile whatever the number of rows)
+  static int thr = -1; if (thr < 0) thr = getenv("INK_MOE_THR") ? atoi(getenv("INK_MOE_THR")) : 0;
   { struct { const uint32_t *c; uint32_t *tl, *ntl, *tl16, *ntl16; uint32_t thr; uint32_t *tl128, *ntl128; } a = { P_cnt, P_tl, P_ntl, P_tl16, P_ntl16, (uint32_t)thr, NULL, NULL };
     D(&k_moe_tiles, 1, 1, 128, &a, sizeof a); }
-  const uint32_t mt = na / 64 + INK_NE, mt16 = na / 16 < 4 * INK_NE ? na / 16 + INK_NE : 4 * INK_NE;   // tile-count upper bounds
+  const uint32_t mt = na / 64 + INK_NE, mt16 = !thr ? 0 : na / 16 < 4 * INK_NE ? na / 16 + INK_NE : 4 * INK_NE;   // tile-count upper bounds
   if (getenv("INK_TILESTAT")) {   // rows per tile class for this layer visit
     hd_finish(q);
-    static uint64_t r128, r64, r16, pad64, pad16, nv;
+    static uint64_t r128, r64, r16, pad64, pad16, nv, n64, n16, q64[4];
+    if (atoi(getenv("INK_TILESTAT")) == 2) { fprintf(stderr, "cnt:"); for (uint32_t e = 0; e < INK_NE; e++) fprintf(stderr, " %u", P_cnt[e]); fprintf(stderr, "\n"); }
     for (uint32_t e = 0; e < INK_NE; e++) {
       uint32_t c = P_cnt[e], m = 0;
-      for (; m + 128 <= c; m += 128) r128 += 128;
-      for (; m + thr < c; m += 64) { const uint32_t k = c - m < 64 ? c - m : 64; r64 += k; pad64 += 64 - k; }
-      for (; m < c; m += 16) { const uint32_t k = c - m < 16 ? c - m : 16; r16 += k; pad16 += 16 - k; }
+      for (; m + 128 <= c; m += 128) { r128 += 128; n64 += 2; q64[3] += 2; }
+      for (; m + thr < c; m += 64) { const uint32_t k = c - m < 64 ? c - m : 64; r64 += k; pad64 += 64 - k; n64++; q64[(k - 1) / 16]++; }
+      for (; m < c; m += 16) { const uint32_t k = c - m < 16 ? c - m : 16; r16 += k; pad16 += 16 - k; n16++; }
     }
-    if (++nv % 48 == 0) fprintf(stderr, "tiles: rows in full 128 %.1f %% | 64-row %.1f %% (+%.1f %% padding) | 16-row %.1f %% (+%.1f %% padding)\n",
-      100.0 * r128 / (r128 + r64 + r16), 100.0 * r64 / (r128 + r64 + r16), 100.0 * pad64 / (r128 + r64 + r16), 100.0 * r16 / (r128 + r64 + r16), 100.0 * pad16 / (r128 + r64 + r16));
+    const double tot = r128 + r64 + r16;
+    if (++nv % 48 == 0) fprintf(stderr, "tiles: rows in full 128 %.1f %% | 64-row %.1f %% (+%.1f %% padding) | 16-row %.1f %% (+%.1f %% padding) | per visit: %.0f 64-row tiles (%.0f / %.0f / %.0f / %.0f with 1-16 / 17-32 / 33-48 / 49-64 rows), %.0f 16-row tiles\n",
+      100.0 * r128 / tot, 100.0 * r64 / tot, 100.0 * pad64 / tot, 100.0 * r16 / tot, 100.0 * pad16 / tot, (double)n64 / nv, (double)q64[0] / nv, (double)q64[1] / nv, (double)q64[2] / nv, (double)q64[3] / nv, (double)n16 / nv);
   }
   if (getenv("INK_MOE_OLD")) {
   if (y->exp_bf16) {
@@ -754,7 +758,7 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
     // one grouped GEMM = 64-row tiles + 16-row tiles (disjoint output rows: no barrier between the two)
 #define MOE_MM(K64, K16, W, S, X, XD, OUT, N, KK, PTK) do { \
       mma a_ = { W, S, P_off, P_lst, P_tl, P_ntl, X, XD, OUT, N, KK, PTK, NULL, NULL, (uint32_t)sw }; GB(); DT(K64, mt, (N) / 128, &a_); \
-      a_.tl = P_tl16; a_.ntl = P_ntl16; DT(K16, mt16, (N) / 256, &a_); GE(); } while (0)
+      if (mt16) { a_.tl = P_tl16; a_.ntl = P_ntl16; DT(K16, mt16, (N) / 256, &a_); } GE(); } while (0)
     if (y->exp_bf16) {
       MOE_MM(&k_moe_mm_bf, &k_moe_mm_bf16, y->gu, NULL, P_mn, NULL, P_gu, 2 * INK_FF, INK_D, 1);
       { struct { const float *gu; float *act; } a = { P_gu, P_act }; D(&k_situ_b, 5, na, 256, &a, sizeof a); }
@@ -779,11 +783,11 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
           { y->gu, y->gu_s, P_off, P_lst, P_tl128, P_xh, P_xd, P_xq2, P_xd2, P_xh2, INK_D, 0, P_ntl128 };
         GB(); D(&k_moe_gu_as, INK_FF / 64, na / 128, 256, &b, sizeof b);
         DT(&k_moe_gu_nv, mt, INK_FF / 64, &a_);
-        a_.tl = P_tl16B; a_.ntl = P_ntl16B; DT(&k_moe_gu_nv16, mt16, INK_FF / 128, &a_); GE();
+        if (mt16) { a_.tl = P_tl16B; a_.ntl = P_ntl16B; DT(&k_moe_gu_nv16, mt16, INK_FF / 128, &a_); } GE();
       } else {   // gate_up GEMM with SITU + q8 in its epilogue -> P_xq2 / P_xd2
         mma a_ = { y->gu, y->gu_s, P_off, P_lst, P_tl, P_ntl, P_xq, P_xd, NULL, 2 * INK_FF, INK_D, 1, P_xq2, P_xd2, (uint32_t)sw };
         GB(); DT(&k_moe_gu_nv, mt, INK_FF / 64, &a_);
-        a_.tl = P_tl16; a_.ntl = P_ntl16; DT(&k_moe_gu_nv16, mt16, INK_FF / 128, &a_); GE();
+        if (mt16) { a_.tl = P_tl16; a_.ntl = P_ntl16; DT(&k_moe_gu_nv16, mt16, INK_FF / 128, &a_); } GE();
       }
       static hd_kernel kx, *kxp; if (!kxp) { kxp = &k_moe_mm_nv; if (getenv("INK_MMX")) { char nm[32]; snprintf(nm, 32, "k_mmx%s", getenv("INK_MMX")); if (hd_kernel_get(g_code, nm, &kx)) DIE("mmx"); kxp = &kx; } }
       if (das && na >= 128) {   // down projection: full 128-row tiles in assembly (k_moe_dn_as), the rest as before, on a second tiling
@@ -792,10 +796,10 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
           { y->dn, y->dn_s, P_off, P_lst, P_tl128, P_xh2, P_xd2, P_dn, INK_D, INK_FF, P_ntl128 };
         GB(); D(&k_moe_dn_as, INK_D / 128, na / 128, 256, &b, sizeof b);
         DT(kxp, mt, INK_D / 128, &a_);
-        a_.tl = P_tl16B; a_.ntl = P_ntl16B; DT(&k_moe_mm_nv16, mt16, INK_D / 256, &a_); GE();
+        if (mt16) { a_.tl = P_tl16B; a_.ntl = P_ntl16B; DT(&k_moe_mm_nv16, mt16, INK_D / 256, &a_); } GE();
       } else
       { mma a_ = { y->dn, y->dn_s, P_off, P_lst, P_tl, P_ntl, P_xq2, P_xd2, P_dn, INK_D, INK_FF, 0, NULL, NULL, (uint32_t)sw }; GB(); DT(kxp, mt, INK_D / 128, &a_);
-        a_.tl = P_tl16; a_.ntl = P_ntl16; DT(&k_moe_mm_nv16, mt16, INK_D / 256, &a_); GE(); }
+        if (mt16) { a_.tl = P_tl16; a_.ntl = P_ntl16; DT(&k_moe_mm_nv16, mt16, INK_D / 256, &a_); } GE(); }
     }
   }
   conv_v(NULL, 0, y->fconv, NULL, slot, INK_CS_F, out, INK_D, 1, P_dn, P_ew, ffn_inp);   // combine + conv + residual
@@ -1260,6 +1264,7 @@ int main(int argc, char **argv) {
   if (getenv("INK_PP")) {   // prefill benchmark: INK_PP=n tokens (+ INK_PROF for per-kernel time)
     const uint32_t n = (uint32_t)atoi(getenv("INK_PP"));
     static uint32_t tk[INK_MAXCTX]; for (uint32_t i = 0; i < n; i++) tk[i] = 1000 + (i * 7919) % 150000;
+    if (getenv("INK_PPFILE")) { FILE *f = fopen(getenv("INK_PPFILE"), "r"); if (!f) DIE("ppfile"); for (uint32_t i = 0; i < n; i++) if (fscanf(f, "%u", &tk[i]) != 1) DIE("ppfile: too few tokens"); fclose(f); }   // real prompt tokens (realistic expert routing)
     hd_buf pb; if (hd_alloc(dev, 65536 * 8, HD_MEM_UNCACHED, &pb)) DIE("prof"); prof_ts = pb.ptr;
     for (int r = 0; r < 2; r++) {
       reset_state();
@@ -1311,6 +1316,7 @@ int main(int argc, char **argv) {
     if (getenv("INK_TGCTX")) {   // profile after a context of n tokens
       const uint32_t n = (uint32_t)atoi(getenv("INK_TGCTX"));
       static uint32_t tk[INK_MAXCTX]; for (uint32_t i = 0; i < n; i++) tk[i] = 1000 + (i * 7919) % 150000;
+    if (getenv("INK_PPFILE")) { FILE *f = fopen(getenv("INK_PPFILE"), "r"); if (!f) DIE("ppfile"); for (uint32_t i = 0; i < n; i++) if (fscanf(f, "%u", &tk[i]) != 1) DIE("ppfile: too few tokens"); fclose(f); }   // real prompt tokens (realistic expert routing)
       prefill(tk, n, 0); hd_finish(q); pos = n;
     }
     if (argc > 6) {   // real context: tokens given on the command line, profile the token after them

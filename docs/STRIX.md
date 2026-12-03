@@ -66,5 +66,8 @@ results; the NPU would need the expert products redefined as integer sums.
   (branch `dn-out`, `INK_DNG=256`, bit-identical, not merged): the round trip is only worth ~21 ms of 1190 (stores 8,
   combine reads 13), and the column order costs the GEMM more (an expert tile no longer sweeps its outputs together,
   9 dispatch tails per layer). pp2048 1720 -> 1714, 11k prompt 1493 -> 1474, 64-session decode 354 -> 321.
+- A 32-row expert tile class (32 x 256): a tile of 17-32 rows costs 20 us against 17 as a 64 x 128 tile with its padded
+  waves skipped. A tile costs a fixed part (weight decode + staging) plus its busy waves, so smaller tile shapes do not
+  help; the 16 x 256 tiles are no longer used either (`INK_MOE_THR=16` brings them back).
 - Attention prep in one wave / 16 tokens per wave, mix and rms norm with fewer barriers, transposed bias table: no gain
   (these kernels were never the cost; the table gathers in the flash attention were).
