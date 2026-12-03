@@ -755,7 +755,7 @@ HD_KERNEL HD_BLOCK(256) void k_conv_b(const f32 *cur, const f32 *w, const f32 *d
 // prep: grid (24, T); Q [T][ldq] (q at offset 0), K/V [T][KVD], R [T][ldr], sink [T][lds]; qo [T][QD]; table [T][24][EXT+1]
 struct prepb_args {
   const f32 *Q, *K, *V, *R, *sink, *qclip, *relclip, *relbias;
-  f32 *qo, *table; f16 *kc, *vc; u32 pos0, full, ldq, ldr, lds, msk;
+  f32 *qo, *table; f16 *kc, *vc; u32 pos0, full, ldq, ldr, lds, msk, rro;   // rro: no table, the 16 relative features to table[(tk * NH + h) * NREL] (k_tab_d builds the table)
 };
 HD_DEV void prepb_body(const prepb_args &a, u32 tk) {
   HD_SHARED f32 red[4];
@@ -793,6 +793,7 @@ HD_DEV void prepb_body(const prepb_args &a, u32 tk) {
     }
   }
   sync();
+  if (a.rro) { if (d < INK_NREL) a.table[((u64)tk * INK_NH + h) * INK_NREL + d] = r[d]; return; }
   const f32 sk = a.sink[(u64)tk * a.lds + h];
   f32 *tb = a.table + ((u64)tk * INK_NH + h) * (INK_EXT + 1);
   for (u32 e = d; e <= INK_EXT; e += 128) {
@@ -1227,7 +1228,12 @@ HD_KERNEL HD_BLOCK(256) void k_mmxd2(moemm_args a) { moe_mm<1, 64, 128, 256, 0, 
 // score = scale*q.k + table[q][h][min(dist, EXT)] (table holds -sink), causal, SWA window; the zero sink logit is the
 // initial state of the online softmax (m = 0, l = 1).
 struct fab_args { const f32 *q, *table; const f16 *kc, *vc; f32 *out; u32 pos0, T, swa; const f32 *G; bf16 *ob; };
-HD_KERNEL HD_BLOCK(96) void k_fa_b(fab_args a) {
+// DG: the relative table comes "diagonal", per (query tile, head): slot i = key position - (first position of the tile
+// - 1055), 16 floats [l >> 4][v] = the table values of the 16 queries for that key (the far value 0 - sink where the
+// distance is >= EXT; slot 0 is far for every query). A lane reads its 8 values of a key as two b128 from consecutive
+// memory instead of 8 single floats from 8 table rows (those gathers were 40 % of the kernel).
+#define FA_DW 1104u
+template <int DG> HD_DEV void fa_body(fab_args a) {
   constexpr u32 BQ = 16, BK = 32, D = INK_HD, LDQ = D + 8, LDK = D + 8, LDV = BK + 8, LDP = BK + 8;
   HD_SHARED u16 Qs[3][BQ * LDQ];
   HD_SHARED u16 Ks[BK * LDK];
@@ -1287,6 +1293,18 @@ HD_KERNEL HD_BLOCK(96) void k_fa_b(fab_args a) {
       const i32x8 fa = *(const i32x8 *)(Qs[w] + (l & 15) * LDQ + d0);
       for (u32 j = 0; j < 2; j++) sc[j] = wmma_f16(fa, *(const i32x8 *)(Ks + (j * 16 + (l & 15)) * LDK + d0), sc[j]);
     }
+    f32 tv[2][8];
+    if constexpr (DG) {
+      const f32 *dgp = a.table + ((u64)bid() * INK_NH + h) * (FA_DW * 16);
+      const i32 wbase = (i32)pfirst - 1055;
+      #pragma unroll
+      for (u32 j = 0; j < 2; j++) {
+        const i32 i = (i32)(k0 + j * 16 + (l & 15)) - wbase;
+        const f32 *p = dgp + (u64)(i < 0 ? 0 : i) * 16 + (l >> 4) * 8;
+        const f32x4 lo = *(const f32x4 *)p, hi = *(const f32x4 *)(p + 4);
+        tv[j][0] = lo.x; tv[j][1] = lo.y; tv[j][2] = lo.z; tv[j][3] = lo.w; tv[j][4] = hi.x; tv[j][5] = hi.y; tv[j][6] = hi.z; tv[j][7] = hi.w;
+      }
+    }
     f32 al[8];
     for (u32 v = 0; v < 8; v++) {
       const u32 r = 2 * v + (l >> 4), qi = q0 + r, pq = a.pos0 + qi;
@@ -1296,7 +1314,8 @@ HD_KERNEL HD_BLOCK(96) void k_fa_b(fab_args a) {
         const u32 kp = k0 + j * 16 + (l & 15);
         const bool ok = qi < a.T && kp <= pq && !(a.swa && pq - kp >= INK_SWA);
         const u32 dist = pq - kp;
-        s2[j] = ok ? sc[j][v] * scale + tb[dist < INK_EXT ? dist : INK_EXT] : -3.0e38f;
+        f32 tval; if constexpr (DG) tval = tv[j][v]; else tval = tb[dist < INK_EXT ? dist : INK_EXT];
+        s2[j] = ok ? sc[j][v] * scale + tval : -3.0e38f;
       }
       f32 mx = __builtin_fmaxf(s2[0], s2[1]);
       mx = __builtin_fmaxf(mx, shfl_xor(mx, 1)); mx = __builtin_fmaxf(mx, shfl_xor(mx, 2));
@@ -1333,6 +1352,35 @@ HD_KERNEL HD_BLOCK(96) void k_fa_b(fab_args a) {
       }
     } else
       for (u32 dt = 0; dt < 8; dt++) a.out[(u64)qi * INK_QD + h * D + dt * 16 + (l & 15)] = o[dt][v] * il;
+  }
+}
+
+HD_KERNEL HD_BLOCK(96) void k_fa_b(fab_args a) { fa_body<0>(a); }
+HD_KERNEL HD_BLOCK(96) void k_fa_d(fab_args a) { fa_body<1>(a); }
+// the diagonal table of a query tile x head: grid (tiles, NH). A thread owns one query (t % 16 = (l >> 4) * 8 + v) and
+// walks the key slots; per value the chain of k_prep_b (mul, 15 fma in ascending feature order, minus the sink).
+HD_DEV f32 nf(f32 x) { asm("" : "+v"(x)); return x; }   // value barrier: no contraction / re-association across it
+struct tabd_args { const f32 *rr, *sink, *relbias; f32 *D; u32 pos0, T, lds; };
+HD_KERNEL HD_BLOCK(256) void k_tab_d(tabd_args a) {
+  const u32 t = tid(), h = bidy(), q0 = bid() * 16, hv = t % 16, q = q0 + 2 * (hv % 8) + hv / 8;
+  if (q >= a.T) return;
+  f32 r[INK_NREL];
+  #pragma unroll
+  for (u32 i = 0; i < INK_NREL; i++) r[i] = a.rr[((u64)q * INK_NH + h) * INK_NREL + i];
+  const f32 sk = a.sink[(u64)q * a.lds + h];
+  const i32 pq = (i32)(a.pos0 + q), wbase = (i32)(a.pos0 + q0) - 1055;
+  f32 *dg = a.D + ((u64)bid() * INK_NH + h) * (FA_DW * 16);
+  for (u32 x = t; x < FA_DW * 16; x += 256) {
+    const i32 e = pq - (wbase + (i32)(x / 16));
+    if (e < 0) continue;
+    f32 v = nf(0.0f);
+    if (e < (i32)INK_EXT) {
+      const f32 *b = a.relbias + (u32)e * INK_NREL;
+      v = nf(b[0] * r[0]);
+      #pragma unroll
+      for (u32 i = 1; i < INK_NREL; i++) v = nf(__builtin_fmaf(b[i], r[i], v));
+    }
+    dg[x] = nf(v - sk);
   }
 }
 

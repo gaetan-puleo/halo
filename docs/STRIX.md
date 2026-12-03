@@ -20,6 +20,10 @@ Facts measured by halo on strix-002 (gfx1151, 128 GB). Tools: `build/wbench4`, `
 - Prompts of several sessions packed in shared batches: 1040 -> 1750 tok/s.
 - MoE GEMM grid ordered so one expert tile sweeps its output tiles: BF16 experts 67 -> 45 ms per 2048 tokens.
 - Intermediates kept under ~24 MiB and reused stay in the cache (attention prep + flash attention by 128 rows).
+- Relative-position table stored per (query tile, head) so a lane reads its 8 values of a key as two contiguous b128
+  instead of 8 gathers: attention + prep 266 -> 178 ms per 2048 tokens, pp2048 1583 -> 1701 tok/s (IOMMU on).
+- Profile with a barrier after every dispatch (`INK_PROF=2`). Without it, grouped dispatches are misattributed, and
+  dropping a kernel (`INK_SKIPK`) changes the routing downstream: both misled the search for a while.
 
 ## Dead ends
 
@@ -27,4 +31,5 @@ Facts measured by halo on strix-002 (gfx1151, 128 GB). Tools: `build/wbench4`, `
 - More bandwidth for decode: CPU readers, VRAM carve-out, 1 GiB pages. A token reads 4.0 GB: 17.9 of 22.5 ms.
 - MoE GEMM: 128-row tiles, double staging tile. NVFP4 matvec: fatter workgroups, table-free decode.
 - Skipping zero activations in the expert down projection (4 % zeros).
-- Attention prep in one wave (not bit-identical), transposed bias table (no gain). `k_prep_b` bound still unknown.
+- Attention prep in one wave / 16 tokens per wave, mix and rms norm with fewer barriers, transposed bias table: no gain
+  (these kernels were never the cost; the table gathers in the flash attention were).
