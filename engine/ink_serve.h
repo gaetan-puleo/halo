@@ -179,15 +179,7 @@ static void step_sample(const uint32_t *sid, uint32_t S) {
     M_delta[r] = q_->temp > 0 ? q_->temp * logf(1.0f / (q_->min_p > 1e-6f ? q_->min_p : 1e-6f)) : -1.0f;
     any |= q_->temp > 0;
   }
-  M_maxpos = 0;
-  for (uint32_t r = 0; r < S; r++) {
-    const sess *e = &SS[sid[r]];
-    P_tok[r] = e->pend; M_pos[r] = e->pos; if (e->pos > M_maxpos) M_maxpos = e->pos;
-    for (uint32_t sl = 0; sl < INK_NSLOT; sl++) {
-      M_kct[(size_t)sl * SMAX + r] = (uint64_t)(uintptr_t)e->kc[sl]; M_vct[(size_t)sl * SMAX + r] = (uint64_t)(uintptr_t)e->vc[sl];
-      M_cst[(size_t)sl * SMAX + r] = (uint64_t)(uintptr_t)e->cs[sl];
-    }
-  }
+  set_decode_rows(sid, S);
   forward_m(S);
   if (any) {
     struct { const float *l; const uint32_t *t; const float *dl; uint32_t *cnt, *ci; float *cv; uint32_t ld, cmax; } a =

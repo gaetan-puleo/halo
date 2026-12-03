@@ -1927,3 +1927,100 @@ HD_KERNEL HD_BLOCK(256) void k_comb_conv(const f32 *dn, const f32 *ew, const f32
   out[c] = r;
   st[c * 3 + 0] = x1; st[c * 3 + 1] = x2; st[c * 3 + 2] = x3;
 }
+
+// batched decode attention, one workgroup per (kv group, row): the 3 query heads of a group share every K / V read
+// (K rows as b128). Per head the arithmetic of attn_body: thread t owns keys t, t + 256, ...; each dot is the same
+// sequential 128-term chain; the same max / sum reductions; values by halves of the keys with 16 loads in flight:
+// identical results. NMAX: score capacity per head in LDS (1024 for the sliding window, 4096 for full layers).
+template <u32 NMAX> HD_DEV void attn_m3(const attnm_args &m) {
+  HD_SHARED f32 s[3][NMAX];
+  HD_SHARED f32 qs[3][INK_HD];
+  HD_SHARED f32 red[3][8];
+  HD_SHARED f32 part[3][2][INK_HD];
+  const u32 g = bid(), r = bidy(), t = tid();
+  const f32 *q = m.q + (u64)r * INK_QD, *table = m.table + (u64)r * INK_NH * (INK_EXT + 1);
+  const f16 *kc = (const f16 *)m.kct[r], *vc = (const f16 *)m.vct[r];
+  f32 *out = m.out + (u64)r * INK_QD;
+  const u32 pos = m.posv[r], msk = m.swa ? m.swa : 0xffffffffu;
+  const u32 lo = m.swa && pos >= INK_SWA ? pos - (INK_SWA - 1) : 0, n = pos + 1 - lo;
+  for (u32 i = t; i < 3 * INK_HD; i += 256) qs[i / INK_HD][i % INK_HD] = q[(g * 3 + i / INK_HD) * INK_HD + i % INK_HD];
+  sync();
+  const f32 scale = 0.08838834764831845f;
+  f32 mx[3] = { -3.0e38f, -3.0e38f, -3.0e38f };
+  for (u32 j = t; j < n; j += 256) {
+    asm volatile("" ::: "memory");   // q of the 3 heads is re-read from LDS per key (hoisted, 384 values would spill)
+    const u32 kp = lo + j;
+    const f16 *k = kc + (u64)(kp & msk) * INK_KVD + g * INK_HD;
+    f32 d[3] = { 0, 0, 0 };
+    for (u32 i = 0; i < INK_HD; i += 8) {
+      const u32x4 kv = *(const u32x4 *)(k + i);
+      #pragma unroll
+      for (u32 c = 0; c < 8; c++) {
+        const f32 kf = (f32)__builtin_bit_cast(f16, (u16)(c & 1 ? kv[c / 2] >> 16 : kv[c / 2] & 0xffffu));
+        #pragma unroll
+        for (u32 hh = 0; hh < 3; hh++) d[hh] += qs[hh][i + c] * kf;
+      }
+    }
+    const u32 dist = pos - kp, di = dist < INK_EXT ? dist : INK_EXT;
+    #pragma unroll
+    for (u32 hh = 0; hh < 3; hh++) {
+      const f32 v = d[hh] * scale + table[(g * 3 + hh) * (INK_EXT + 1) + di];
+      s[hh][j] = v;
+      mx[hh] = __builtin_fmaxf(mx[hh], v);
+    }
+  }
+  #pragma unroll
+  for (u32 hh = 0; hh < 3; hh++) mx[hh] = wave_max(mx[hh]);
+  sync();
+  if (lane() == 0) { red[0][t / 32] = mx[0]; red[1][t / 32] = mx[1]; red[2][t / 32] = mx[2]; }
+  sync();
+  f32 sum[3];
+  #pragma unroll
+  for (u32 hh = 0; hh < 3; hh++) {
+    f32 v = red[hh][0];
+    for (u32 i = 1; i < 8; i++) v = __builtin_fmaxf(v, red[hh][i]);
+    mx[hh] = __builtin_fmaxf(v, 0.0f);   // zero sink logit
+    sum[hh] = 0;
+  }
+  for (u32 j = t; j < n; j += 256) {
+    #pragma unroll
+    for (u32 hh = 0; hh < 3; hh++) { const f32 e = exp_(s[hh][j] - mx[hh]); s[hh][j] = e; sum[hh] += e; }
+  }
+  #pragma unroll
+  for (u32 hh = 0; hh < 3; hh++) sum[hh] = wave_sum(sum[hh]);
+  sync();
+  if (lane() == 0) { red[0][t / 32] = sum[0]; red[1][t / 32] = sum[1]; red[2][t / 32] = sum[2]; }
+  sync();
+  #pragma unroll
+  for (u32 hh = 0; hh < 3; hh++) {
+    f32 v = 0;
+    for (u32 i = 0; i < 8; i++) v += red[hh][i];
+    sum[hh] = v + exp_(0.0f - mx[hh]);
+  }
+  const u32 d = t % INK_HD, hf = t / INK_HD;
+  f32 o[3] = { 0, 0, 0 };
+  u32 j = hf;
+  for (; j + 30 < n; j += 32) {
+    f16 vv[16];
+    #pragma unroll
+    for (u32 i = 0; i < 16; i++) vv[i] = vc[(u64)((lo + j + 2 * i) & msk) * INK_KVD + g * INK_HD + d];
+    #pragma unroll
+    for (u32 i = 0; i < 16; i++)
+      #pragma unroll
+      for (u32 hh = 0; hh < 3; hh++) o[hh] = __builtin_fmaf(s[hh][j + 2 * i], (f32)vv[i], o[hh]);
+  }
+  for (; j < n; j += 2) {
+    const f32 vf = (f32)vc[(u64)((lo + j) & msk) * INK_KVD + g * INK_HD + d];
+    #pragma unroll
+    for (u32 hh = 0; hh < 3; hh++) o[hh] = __builtin_fmaf(s[hh][j], vf, o[hh]);
+  }
+  #pragma unroll
+  for (u32 hh = 0; hh < 3; hh++) part[hh][hf][d] = o[hh];
+  sync();
+  if (t < INK_HD) {
+    #pragma unroll
+    for (u32 hh = 0; hh < 3; hh++) out[(g * 3 + hh) * INK_HD + t] = (part[hh][0][t] + part[hh][1][t]) / sum[hh];
+  }
+}
+HD_KERNEL HD_BLOCK(256) void k_attn_m3s(attnm_args m) { attn_m3<1024>(m); }
+HD_KERNEL HD_BLOCK(256) void k_attn_m3f(attnm_args m) { attn_m3<4096>(m); }
