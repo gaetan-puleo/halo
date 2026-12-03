@@ -1,0 +1,5 @@
+#!/bin/sh
+# halo — Inkling-2-Mini OpenAI-compatible server (multi-session). ink-serve [--port 8080] [--host 127.0.0.1] [--sessions 16] [--ctx 8192]
+D=$(dirname "$(readlink -f "$0")")
+M=${HALO_INK_MODEL:-$HOME/models/inkling-2-mini/Inkling-2-Mini-UD-Q8_K_XL.gguf}
+exec "$D/build/ink" "$M" "$D/build/ink.hsaco" serve "$@"

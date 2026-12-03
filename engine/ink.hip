@@ -1807,3 +1807,25 @@ HD_KERNEL HD_BLOCK(256) void k_attn_mg(attnm_args m) {   // scores in a global b
   attn_body_g(a, bid(), m.sbuf + ((u64)r * INK_NH + bid()) * m.sctx);
 }
 HD_KERNEL HD_BLOCK(1024) void k_argmax_m(f32 *logits, u32 *tok, u32 ld) { argmax_body(logits + (u64)bid() * ld, tok + bid()); }
+
+// sampling candidates of row r (rows with delta >= 0): every token whose softcapped logit (written by k_argmax_m) is
+// within delta of the row max. Collection order is arbitrary; the host sorts by token index.
+HD_KERNEL HD_BLOCK(1024) void k_cand_m(const f32 *lg, const u32 *tok, const f32 *delta, u32 *cnt, u32 *ci, f32 *cv, u32 ld, u32 cmax) {
+  HD_SHARED u32 n;
+  const u32 r = bid(), t = tid();
+  const f32 dl = delta[r];
+  if (dl < 0.0f) { if (t == 0) cnt[r] = 0; return; }
+  if (t == 0) n = 0;
+  sync();
+  const f32 *l = lg + (u64)r * ld;
+  const f32 thr = l[tok[r]] - dl;
+  for (u32 i = t; i < INK_VU; i += 1024) {
+    const f32 v = l[i];
+    if (v >= thr) {
+      const u32 k = __hip_atomic_fetch_add(&n, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+      if (k < cmax) { ci[(u64)r * cmax + k] = i; cv[(u64)r * cmax + k] = v; }
+    }
+  }
+  sync();
+  if (t == 0) cnt[r] = n < cmax ? n : cmax;
+}

@@ -56,8 +56,8 @@ $(B)/ref: engine/ref.cpp | $(B)
 # ---- engine: Inkling-2-Mini (inkling2_loop)
 ink: $(B)/ink $(B)/ink.hsaco $(B)/ink_asm.hsaco $(B)/ref_up
 
-$(B)/ink: engine/ink.c engine/ink.h $(B)/libhalo.a
-	$(CC) $(CFLAGS) -fopenmp -Iengine -I$(LLAMA_UP)/include -I$(LLAMA_UP)/ggml/include $< -L$(B) -lhalo -lm -L$(LLAMA_UP)/build/bin -lllama -Wl,-rpath,$(LLAMA_UP)/build/bin -o $@
+$(B)/ink: engine/ink.c engine/ink.h engine/ink_serve.h $(B)/libhalo.a
+	$(CC) $(CFLAGS) -fopenmp -pthread -Iengine -I$(LLAMA_UP)/include -I$(LLAMA_UP)/ggml/include $< -L$(B) -lhalo -lm -L$(LLAMA_UP)/build/bin -lllama -Wl,-rpath,$(LLAMA_UP)/build/bin -o $@
 
 $(B)/ink_asm.hsaco: engine/gen_gemm_asm.py | $(B)
 	python3 engine/gen_gemm_asm.py $(B)/ink_gemm.s

@@ -170,7 +170,7 @@ static void load_model(void) {
 static hd_kernel k_embed, k_rmsnorm, k_mix, k_control, k_mv_bf16, k_mv_f32, k_conv, k_prep, k_attn, k_gate, k_add,
                  k_router, k_q8, k_mv_nvfp4, k_mv_bf16x, k_situ, k_combine, k_argmax, k_ctl_h, k_ctl_o, k_head_q, k_head_s1, k_head_t1, k_head_s2, k_head_t, k_head_x, k_mv_p12, k_mv_p12x, k_xperm,
                  k_embed_b, k_rmsnorm_b, k_mix_b, k_control_b, k_gemm_bf16, k_mv_f32_b, k_conv_b, k_prep_b, k_attn_b, k_gate_b,
-                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as, k_conv_p, k_router_mm, k_sort_count, k_sort_scan, k_sort_scatter, k_ctl_o_t, k_moe_gu_nv, k_moe_gu_nv16, k_rmsnorm_bb, k_prep_m, k_attn_m, k_attn_mg, k_argmax_m;
+                 k_router_b, k_moe_sort, k_moe_nvfp4_b, k_moe_bf16_b, k_situ_b, k_combine_b, k_moe_tiles, k_moe_mm_nv, k_moe_mm_bf, k_fa_b, k_moe_mm_nv16, k_moe_mm_bf16, k_f2bf_b, k_gemm_bb, k_ctl_h_b, k_ctl_o_b, k_attn_g, k_gemm_as, k_conv_p, k_router_mm, k_sort_count, k_sort_scan, k_sort_scatter, k_ctl_o_t, k_moe_gu_nv, k_moe_gu_nv16, k_rmsnorm_bb, k_prep_m, k_attn_m, k_attn_mg, k_argmax_m, k_cand_m;
 // INK_PROF: per-kernel GPU time (timestamp after every dispatch)
 static uint64_t *prof_ts; static const char *prof_nm[65536]; static int prof_n = -1;
 // GB()..GE(): the dispatches in between are independent (no barrier between them, they overlap on the GPU)
@@ -869,6 +869,8 @@ static void turn(const uint32_t *toks, int n, int max_gen, int first, float temp
   fprintf(stderr, "\n\033[2m[prompt %u tok %.0f tok/s | gen %d tok %.1f tok/s | ctx %u]\033[0m\n", np,
           np / (t1 - t0), ngen, ngen > 1 ? (ngen - 1) / (t2 - t1) : 0.0, pos_c);
 }
+#include "ink_serve.h"
+
 static void chat(int argc, char **argv) {
   float temp = 0.7f, min_p = 0.05f; int max_gen = 4096, show_think = 1; const char *once = NULL, *sys = NULL, *effort = "0";
   for (int i = 0; i < argc; i++) {
@@ -941,8 +943,19 @@ int main(int argc, char **argv) {
   dev = hd_open();
   q = hd_queue_create(dev);
   const size_t wbytes = G.size - G.data_off;
-  const uint32_t ms_n = getenv("INK_MS") ? (uint32_t)atoi(getenv("INK_MS")) : 0;   // INK_MS=S: S independent sessions, batched decode
-  if (ms_n) { swr = 2048; sctx = getenv("INK_SCTX") ? (uint32_t)atoi(getenv("INK_SCTX")) : 8192; if (ms_n > PT) DIE("INK_MS > %u", PT); }
+  uint32_t ms_n = getenv("INK_MS") ? (uint32_t)atoi(getenv("INK_MS")) : 0;   // INK_MS=S: S independent sessions, batched decode
+  if (ms_n) sctx = getenv("INK_SCTX") ? (uint32_t)atoi(getenv("INK_SCTX")) : 8192;
+  const int serving = !strcmp(argv[3], "serve");
+  if (serving) {   // serve [--sessions N] [--ctx C]
+    ms_n = 16; sctx = 8192;
+    for (int i = 4; i < argc; i++) {
+      if (!strcmp(argv[i], "--sessions") && i + 1 < argc) ms_n = (uint32_t)atoi(argv[++i]);
+      else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) sctx = (uint32_t)atoi(argv[++i]);
+    }
+    if (sctx < 2048 || sctx > INK_MAXCTX) DIE("--ctx must be in [2048, %u]", INK_MAXCTX);
+    S_nsess = ms_n;
+  }
+  if (ms_n) { swr = 2048; if (ms_n > PT || ms_n < 1) DIE("sessions must be in [1, %u]", PT); }
   const size_t extra = ((size_t)40 * swr + (size_t)8 * sctx) * INK_KVD * 2 * 2 + ((size_t)1024 << 20) + (size_t)INK_V * INK_D + ((size_t)16 << 20) + ((size_t)9 << 30) + (size_t)PT * ((size_t)3 << 20);
   const size_t ms_extra = ms_n ? ms_n * sess_bytes() + (size_t)ms_n * INK_V * 4 + (size_t)ms_n * INK_NH * sctx * 4 + ((size_t)64 << 20) : 0;
   if (hd_alloc(dev, wbytes + extra + ms_extra, HD_MEM_CACHED, &arena)) DIE("arena alloc (%zu MiB)", (wbytes + extra) >> 20);
@@ -1017,7 +1030,7 @@ int main(int argc, char **argv) {
     { &k_embed_b, "k_embed_b" }, { &k_rmsnorm_b, "k_rmsnorm_b" }, { &k_mix_b, "k_mix_b" }, { &k_control_b, "k_control_b" },
     { &k_gemm_bf16, "k_gemm_bf16" }, { &k_mv_f32_b, "k_mv_f32_b" }, { &k_conv_b, "k_conv_b" }, { &k_prep_b, "k_prep_b" },
     { &k_attn_b, "k_attn_b" }, { &k_gate_b, "k_gate_b" }, { &k_router_b, "k_router_b" }, { &k_moe_sort, "k_moe_sort" },
-    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" }, { &k_moe_mm_nv16, "k_moe_mm_nv16" }, { &k_moe_mm_bf16, "k_moe_mm_bf16" },  { &k_f2bf_b, "k_f2bf_b" }, { &k_gemm_bb, "k_gemm_bb" }, { &k_ctl_h_b, "k_ctl_h_b" }, { &k_ctl_o_b, "k_ctl_o_b" }, { &k_attn_g, "k_attn_g" }, { &k_conv_p, "k_conv_p" }, { &k_router_mm, "k_router_mm" }, { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_ctl_o_t, "k_ctl_o_t" }, { &k_moe_gu_nv, "k_moe_gu_nv" }, { &k_moe_gu_nv16, "k_moe_gu_nv16" }, { &k_rmsnorm_bb, "k_rmsnorm_bb" }, { &k_prep_m, "k_prep_m" }, { &k_attn_m, "k_attn_m" }, { &k_attn_mg, "k_attn_mg" }, { &k_argmax_m, "k_argmax_m" } };
+    { &k_moe_nvfp4_b, "k_moe_nvfp4_b" }, { &k_moe_bf16_b, "k_moe_bf16_b" }, { &k_situ_b, "k_situ_b" }, { &k_combine_b, "k_combine_b" }, { &k_moe_tiles, "k_moe_tiles" }, { &k_moe_mm_nv, "k_moe_mm_nv" }, { &k_moe_mm_bf, "k_moe_mm_bf" }, { &k_fa_b, "k_fa_b" }, { &k_moe_mm_nv16, "k_moe_mm_nv16" }, { &k_moe_mm_bf16, "k_moe_mm_bf16" },  { &k_f2bf_b, "k_f2bf_b" }, { &k_gemm_bb, "k_gemm_bb" }, { &k_ctl_h_b, "k_ctl_h_b" }, { &k_ctl_o_b, "k_ctl_o_b" }, { &k_attn_g, "k_attn_g" }, { &k_conv_p, "k_conv_p" }, { &k_router_mm, "k_router_mm" }, { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_ctl_o_t, "k_ctl_o_t" }, { &k_moe_gu_nv, "k_moe_gu_nv" }, { &k_moe_gu_nv16, "k_moe_gu_nv16" }, { &k_rmsnorm_bb, "k_rmsnorm_bb" }, { &k_prep_m, "k_prep_m" }, { &k_attn_m, "k_attn_m" }, { &k_attn_mg, "k_attn_mg" }, { &k_argmax_m, "k_argmax_m" }, { &k_cand_m, "k_cand_m" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
   {   // hand-written assembly kernels: <dir>/ink_asm.hsaco next to ink.hsaco
     char ap[4096]; snprintf(ap, sizeof ap, "%s", argv[2]);
@@ -1031,6 +1044,15 @@ int main(int argc, char **argv) {
   }
   if (getenv("INK_MARGINS")) head_delta = -1.0f;
 
+  if (serving) {
+    llama_log_set(quiet_log, NULL);
+    struct llama_model_params mp = llama_model_default_params(); mp.vocab_only = true;
+    struct llama_model *vm = llama_model_load_from_file(argv[1], mp);
+    if (!vm) DIE("vocab load failed");
+    vocab = llama_model_get_vocab(vm);
+    serve(argc - 4, argv + 4);
+    return 0;
+  }
   if (ms_n) {   // multi-session benchmark: INK_MS=S ink model hsaco n_gen tok... (the tokens are a pool the prompts are cut from)
     const uint32_t S = ms_n, ng = (uint32_t)atoi(argv[3]), np = (uint32_t)(argc - 4);
     static uint32_t pool[INK_MAXCTX]; for (uint32_t i = 0; i < np; i++) pool[i] = (uint32_t)atoi(argv[4 + i]);
