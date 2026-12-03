@@ -1250,8 +1250,12 @@ struct fab_args { const f32 *q, *table; const f16 *kc, *vc; f32 *out; u32 pos0, 
 #ifndef FA_X
 #define FA_X 0
 #endif
+#ifndef FA_FM
+#define FA_FM 1
+#endif
 template <int DG> HD_DEV void fa_body(fab_args a) {
   constexpr u32 BQ = 16, BK = 32, D = INK_HD;
+  constexpr bool FM = FA_FM;
   // LDS: 31824 bytes. Two workgroups fit in the 64 KB of a compute unit only up to 32768 bytes each (with the padded
   // rows this kernel had 35840: one workgroup = 3 waves per compute unit). The LDS serves the lanes of an access one
   // after the other when their addresses are equal modulo 256 bytes, so the 16 rows a WMMA fragment reads must differ
@@ -1346,27 +1350,47 @@ template <int DG> HD_DEV void fa_body(fab_args a) {
         tv[j][0] = lo.x; tv[j][1] = lo.y; tv[j][2] = lo.z; tv[j][3] = lo.w; tv[j][4] = hi.x; tv[j][5] = hi.y; tv[j][6] = hi.z; tv[j][7] = hi.w;
       }
     }
+    // scores. FA_FM: a block that every query of the tile sees entirely (causal, window, valid rows) needs no masks:
+    // all the blocks of a tile but the last one or two (and the first ones of a sliding window)
+    f32 s2[2][DG ? 8 : 1];
+    if constexpr (DG) {
+      if (FM && q0 + BQ <= a.T && k0 + BK - 1 <= pfirst && !(a.swa && plast - k0 >= INK_SWA)) {
+        for (u32 v = 0; v < 8; v++) for (u32 j = 0; j < 2; j++) s2[j][v] = sc[j][v] * scale + tv[j][v];
+      } else
+        for (u32 v = 0; v < 8; v++) {
+          const u32 r = 2 * v + (l >> 4), qi = q0 + r, pq = a.pos0 + qi;
+          for (u32 j = 0; j < 2; j++) {
+            const u32 kp = k0 + j * 16 + (l & 15);
+            const bool ok = qi < a.T && kp <= pq && !(a.swa && pq - kp >= INK_SWA);
+            s2[j][v] = ok ? sc[j][v] * scale + tv[j][v] : -3.0e38f;
+          }
+        }
+    }
     f32 al[8];
     for (u32 v = 0; v < 8; v++) {
-      const u32 r = 2 * v + (l >> 4), qi = q0 + r, pq = a.pos0 + qi;
-      const f32 *tb = a.table + ((u64)(qi < a.T ? qi : 0) * INK_NH + h) * (INK_EXT + 1);
-      f32 s2[2];
-      for (u32 j = 0; j < 2; j++) {
-        const u32 kp = k0 + j * 16 + (l & 15);
-        const bool ok = qi < a.T && kp <= pq && !(a.swa && pq - kp >= INK_SWA);
-        const u32 dist = pq - kp;
-        f32 tval; if constexpr (DG) tval = tv[j][v]; else tval = tb[dist < INK_EXT ? dist : INK_EXT];
-        s2[j] = ok ? sc[j][v] * scale + tval : -3.0e38f;
+      f32 s0, s1;
+      if constexpr (DG) { s0 = s2[0][v]; s1 = s2[1][v]; }
+      else {   // gather form: the scores of a row pair just before its softmax (no registers for 16 scores at once)
+        const u32 r = 2 * v + (l >> 4), qi = q0 + r, pq = a.pos0 + qi;
+        const f32 *tb = a.table + ((u64)(qi < a.T ? qi : 0) * INK_NH + h) * (INK_EXT + 1);
+        f32 sg[2];
+        for (u32 j = 0; j < 2; j++) {
+          const u32 kp = k0 + j * 16 + (l & 15);
+          const bool ok = qi < a.T && kp <= pq && !(a.swa && pq - kp >= INK_SWA);
+          const u32 dist = pq - kp;
+          sg[j] = ok ? sc[j][v] * scale + tb[dist < INK_EXT ? dist : INK_EXT] : -3.0e38f;
+        }
+        s0 = sg[0]; s1 = sg[1];
       }
       f32 p0, p1;
-      if (FA_X & 256) { al[v] = 0.5f; p0 = s2[0] > -1.0e30f ? 0.01f : 0.0f; p1 = s2[1] > -1.0e30f ? 0.01f : 0.0f; ls[v] += p0; m[v] += p1; }
+      if (FA_X & 256) { al[v] = 0.5f; p0 = s0 > -1.0e30f ? 0.01f : 0.0f; p1 = s1 > -1.0e30f ? 0.01f : 0.0f; ls[v] += p0; m[v] += p1; }
       else {
-        f32 mx = __builtin_fmaxf(s2[0], s2[1]);
+        f32 mx = __builtin_fmaxf(s0, s1);
         mx = __builtin_fmaxf(mx, shfl_xor(mx, 1)); mx = __builtin_fmaxf(mx, shfl_xor(mx, 2));
         mx = __builtin_fmaxf(mx, shfl_xor(mx, 4)); mx = __builtin_fmaxf(mx, shfl_xor(mx, 8));
         const f32 mn = __builtin_fmaxf(m[v], mx);
         al[v] = exp_(m[v] - mn);
-        p0 = exp_(s2[0] - mn); p1 = exp_(s2[1] - mn);
+        p0 = exp_(s0 - mn); p1 = exp_(s1 - mn);
         f32 rs = p0 + p1;
         rs += shfl_xor(rs, 1); rs += shfl_xor(rs, 2); rs += shfl_xor(rs, 4); rs += shfl_xor(rs, 8);
         ls[v] = ls[v] * al[v] + rs;
@@ -1374,7 +1398,7 @@ template <int DG> HD_DEV void fa_body(fab_args a) {
       }
       if ((FA_X & 512) && k0 != klo) { o[0][v] += p0; o[1][v] += p1; }
       else {
-        ((u16 *)blk(LP + w * 16 + v, l >> 4))[l & 15] = __builtin_bit_cast(u16, (f16)p0);   // row r: r / 2 = v, r & 1 = l >> 4
+        ((u16 *)blk(LP + w * 16 + v, l >> 4))[l & 15] = __builtin_bit_cast(u16, (f16)p0);   // row r = 2 v + (l >> 4): r / 2 = v, r & 1 = l >> 4
         ((u16 *)blk(LP + w * 16 + 8 + v, l >> 4))[l & 15] = __builtin_bit_cast(u16, (f16)p1);
       }
     }

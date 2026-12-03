@@ -7,7 +7,7 @@ CMD=$(make -n -B build/ink.hsaco | grep ink.hip)
 for x in $1; do
   $(echo "$CMD" | sed "s|-o build/ink.hsaco|-DFA_X=$x $FAXD -o build/inkx.hsaco|") 2>&1 | grep error
   $(echo "$CMD" | sed "s|-o build/ink.hsaco|-DFA_X=$x $FAXD -S -o build/inkx.s|") 2>&1 | grep error
-  S=$(grep -E "^\s+\.(name|private_segment_fixed_size):" build/inkx.s | paste - - | awk '$4>0{print "SCRATCH",$2,$4}')
+  S=$(grep -E "^\s+\.(name|private_segment_fixed_size):" build/inkx.s | paste - - | awk '$4>0{printf "SCRATCH %s %s ",$2,$4}')
   [ -n "$S" ] && { echo "FA_X=$x $FAXD: $S"; continue; }
   for try in 1 2 3; do
     R=$(INK_PP=${N:-2048} INK_PROF=2 flock ~/gpu.lock timeout 300 ./build/ink $M build/inkx.hsaco 1 1 2>&1 | grep -E "k_fa_d|k_tab_d|k_prep_b|^prefill|hang" | tail -4 | awk '/hang/{printf "HANG "} /prefill/{printf "%s tok/s ",$7} /k_/{printf "%s %.1f ",$1,$3/1000}')
