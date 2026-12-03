@@ -226,7 +226,7 @@ static void load_model(int holding) {
   ple_tab = SH[pt->sh].map + SH[pt->sh].data_off + pt->off;
   weights(holding);
   if (holding) return;
-  if (hd_alloc(dev, (size_t)3 << 30, HD_MEM_CACHED, &arena)) DIE("state arena");
+  if (hd_alloc(dev, (size_t)5 << 30, HD_MEM_CACHED, &arena)) DIE("state arena");
   tok_embd = Q8(need(GG_Q8_0, D, Q38_V, 1, "token_embd.weight"));
   lm_head = Q8(need(GG_Q8_0, D, Q38_V, 1, "output.weight"));
   ohc_norm = (const float *)need(GG_F32, Q38_HCD, 1, 1, "output_hc_norm.weight")->dev;   // flat [hc][D]
@@ -288,13 +288,23 @@ static hd_kernel k_q81, k_embed, k_hcnorm, k_hcmix, k_mvq8, k_mvq8_8, k_mvq8_4, 
                  k_aprep, k_adec, k_route, k_moe_act, k_moe_comb, k_ple, k_argmax,
                  k_q81u, k_embed_b, k_hcnorm_b, k_hcmix_b, k_mvf_b, k_gq8, k_gq8_16, k_gq51, k_gq51_16, k_gq4k, k_gq4k_16, k_gq5k, k_gq5k_16,
                  k_gconv_b, k_gl2_b, k_gscan, k_gnorm_b, k_aprep_b, k_adec_b, k_route_b, k_sort_count, k_sort_scan, k_sort_scatter,
-                 k_moe_tiles, k_moe_act_b, k_moe_comb_b, k_ple_b1, k_ple_b2, k_ple_hist, k_touch;
+                 k_moe_tiles, k_moe_act_b, k_moe_comb_b, k_ple_b1, k_ple_b2, k_ple_hist, k_touch, k_gemm_f32, k_gl2_t;
 static int grp;
 static uint64_t *prof_ts; static const char *prof_nm[262144]; static int prof_n = -1;
-static void GB(void) { grp = 1; }
-static void GE(void) { grp = 0; hd_barrier(q); if (prof_n >= 0 && prof_n < 262143) { prof_nm[prof_n] = "(group)"; hd_timestamp(q, &prof_ts[++prof_n]); } }
+static const char *grp_name; static char grp_names[64][80]; static int ngrp_names;
+static void GB(void) { grp = 1; grp_name = NULL; }
+static void GE(void) {
+  grp = 0; hd_barrier(q);
+  if (prof_n >= 0 && prof_n < 262143) {   // a group shows as "first kernel+"
+    char nm[80]; snprintf(nm, sizeof nm, "%s+", grp_name ? grp_name : "?");
+    int i; for (i = 0; i < ngrp_names; i++) if (!strcmp(grp_names[i], nm)) break;
+    if (i == ngrp_names && ngrp_names < 64) snprintf(grp_names[ngrp_names++], 80, "%s", nm);
+    prof_nm[prof_n] = grp_names[i < 64 ? i : 63]; hd_timestamp(q, &prof_ts[++prof_n]);
+  }
+}
 static void D(hd_kernel *k, uint32_t gx, uint32_t gy, uint32_t blk, const void *a, uint32_t n) {
   hd_dispatch(q, k, a, n, gx, gy, 1, blk, 1, 1);
+  if (grp && !grp_name) grp_name = k->name;
   if (!grp) { hd_barrier(q); if (prof_n >= 0 && prof_n < 262143) { prof_nm[prof_n] = k->name; hd_timestamp(q, &prof_ts[++prof_n]); } }
 }
 // Q38_PROF: per-kernel GPU time (a timestamp after every barrier; grouped launches show as "(group)")
@@ -411,7 +421,7 @@ static void dsum(const char *name, int il, const float *p, uint32_t n) {
 
 
 // ============================================================ batched prefill (chunks of PT tokens of one sequence)
-#define PT 512u
+#define PT 2048u
 typedef struct { int8_t *q; float *d, *s, *u; } q8u;   // q8_1 + integer block sums
 static q8u q8u_alloc(size_t n) { return (q8u){ dalloc(n), dalloc(n / 32 * 4), dalloc(n / 32 * 4), dalloc(n / 32 * 4) }; }
 static float *P_res, *P_xn, *P_lo, *P_gate, *P_mixed, *P_inj_a, *P_inj_f, *P_qkv, *P_z, *P_al, *P_be, *P_cv, *P_o, *P_qf, *P_k, *P_v, *P_qr;
@@ -467,6 +477,11 @@ static void gq_grouped(int wt, const void *w, const uint16_t *wd, q8u x, uint32_
   GE();
 }
 static void mvf_b(const float *w, const float *x, uint32_t ldx, float *y, uint32_t N, uint32_t K, uint32_t mode, uint32_t T) {
+  if (T > 4) {   // tiled f32 GEMM
+    struct { const float *w, *x; float *y; uint32_t t, n, k, ldx, mode; } a = { w, x, y, T, N, K, ldx, mode };
+    D(&k_gemm_f32, (T + 63) / 64, (N + 63) / 64, 256, &a, sizeof a);
+    return;
+  }
   struct { const float *w, *x; float *y; uint32_t n, k, mode, ldx; } a = { w, x, y, N, K, mode, ldx };
   D(&k_mvf_b, (N + 7) / 8, T, 256, &a, sizeof a);
 }
@@ -491,7 +506,7 @@ static void gdn_b(uint32_t il, uint32_t T) {
   mvf_b(y->beta, P_mixed, Q38_D, P_be, Q38_GVH, Q38_D, EP_STORE, T);
   GE();
   { struct { const float *x, *w; float *st, *cv; uint32_t t; } a = { P_qkv, y->conv1d, gC[il], P_cv, T }; D(&k_gconv_b, Q38_GQKV / 256, (T + 31) / 32, 256, &a, sizeof a); }
-  { float *cv = P_cv; D(&k_gl2_b, 2 * Q38_GKH, T, 128, &cv, sizeof cv); }
+  { float *cv = P_cv; D(&k_gl2_t, T, 1, 256, &cv, sizeof cv); }
   { struct { const float *cv, *al, *be, *dt, *A; float *S, *o; uint32_t t; } a = { P_cv, P_al, P_be, y->dt, y->A, gS[il], P_o, T };
     D(&k_gscan, Q38_GVH, 1, 256, &a, sizeof a); }
   { struct { const float *o, *z, *nw; int8_t *q; float *d, *s, *u; } a = { P_o, P_z, y->ssm_norm, P_yq.q, P_yq.d, P_yq.s, P_yq.u };
@@ -569,6 +584,7 @@ static void prefill_chunk(const uint32_t *toks, uint32_t pos0, uint32_t T) {
     if (q38_is_attn(il)) attn_b(il, pos0, T); else gdn_b(il, T);
     hc_mix_b(y->hcf_norm, &y->hcf_down, &y->hcf_up, y->hcf_inj, P_inj_f, T);
     moe_b(il, T);
+    if (prof_n < 0) hd_submit(q);
   }
 }
 static void prefill(const uint32_t *toks, uint32_t pos0, uint32_t n) {
@@ -676,6 +692,7 @@ static void forward(const uint32_t *toks, uint32_t pos) {
     hc_mix(y->hcf_norm, &y->hcf_down, &y->hcf_up, y->hcf_inj, inj_f);
     block_moe(il);
     dsum("l_out", (int)il, res, Q38_HCD);
+    if (prof_n < 0) hd_submit(q);   // the GPU runs this layer while the host builds the next one
   }
   hc_mix(ohc_norm, &ohc_down, &ohc_up, NULL, NULL);
   dsum("result_norm", -1, mixed, Q38_D);
@@ -715,7 +732,7 @@ int main(int argc, char **argv) {
     { &k_gq4k_16, "k_gq4k_16" }, { &k_gq5k, "k_gq5k" }, { &k_gq5k_16, "k_gq5k_16" }, { &k_gconv_b, "k_gconv_b" }, { &k_gl2_b, "k_gl2_b" },
     { &k_gscan, "k_gscan" }, { &k_gnorm_b, "k_gnorm_b" }, { &k_aprep_b, "k_aprep_b" }, { &k_adec_b, "k_adec_b" }, { &k_route_b, "k_route_b" },
     { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_moe_tiles, "k_moe_tiles" },
-    { &k_moe_act_b, "k_moe_act_b" }, { &k_moe_comb_b, "k_moe_comb_b" }, { &k_ple_b1, "k_ple_b1" }, { &k_ple_b2, "k_ple_b2" }, { &k_ple_hist, "k_ple_hist" }, { &k_touch, "k_touch" } };
+    { &k_moe_act_b, "k_moe_act_b" }, { &k_moe_comb_b, "k_moe_comb_b" }, { &k_ple_b1, "k_ple_b1" }, { &k_ple_b2, "k_ple_b2" }, { &k_ple_hist, "k_ple_hist" }, { &k_touch, "k_touch" }, { &k_gemm_f32, "k_gemm_f32" }, { &k_gl2_t, "k_gl2_t" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
   { const hd_buf b[5] = { wbuf, arena, hostbuf, phostbuf, *hd_code_mem(code) }; hd_probe(q, &k_touch, b, 5); }
 

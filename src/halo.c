@@ -542,7 +542,7 @@ static void reexec_self(void) { hd_reexec(); }
 void hd_reexec(void) {
   const char *c = getenv("HALO_REEXEC");
   const int n = c ? atoi(c) : 0;
-  if (n >= 16 || getenv("HALO_NO_REEXEC")) return;
+  if (n >= 100 || getenv("HALO_NO_REEXEC")) return;
   char buf[65536]; int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
   if (fd < 0) return;
   const ssize_t k = read(fd, buf, sizeof buf - 1); close(fd);

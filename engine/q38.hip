@@ -934,3 +934,50 @@ HD_KERNEL HD_BLOCK(256) void k_touch(const u8 *p, u64 n) {
   const u32 v = __builtin_nontemporal_load((const u32 *)(p + i));
   asm volatile("" :: "v"(v));
 }
+
+// ---------------------------------------------------------------- f32 GEMM (router, alpha / beta, inject, shared gate)
+// Y[t][n] = sum_k X[t][k] W[n][k] (f32 weights, f32 activations, f32 accumulation in k order per 64-chunk).
+// Tile 64 tokens x 64 rows, 256 threads x (4 x 4) outputs, K staged by 32 in LDS. Epilogue as k_mvf_b.
+struct gf_args { const f32 *W; const f32 *x; f32 *y; u32 T, N, K, ldx, mode; };
+HD_KERNEL HD_BLOCK(256) void k_gemm_f32(gf_args a) {
+  HD_SHARED f32 Xs[32][64 + 4], Ws[32][64 + 4];
+  const u32 t = tid(), tx = t % 16, ty = t / 16;
+  const u32 m0 = bid() * 64, n0 = bidy() * 64;
+  f32 acc[4][4];
+  for (u32 i = 0; i < 4; i++) for (u32 j = 0; j < 4; j++) acc[i][j] = 0;
+  for (u32 k0 = 0; k0 < a.K; k0 += 32) {
+    sync();
+    for (u32 e = t; e < 64 * 8; e += 256) {   // 64 rows x 32 k as f32x4
+      const u32 r = e / 8, c = (e % 8) * 4;
+      f32x4 xv = {0, 0, 0, 0}, wv = {0, 0, 0, 0};
+      if (m0 + r < a.T) xv = *(const f32x4 *)(a.x + (u64)(m0 + r) * a.ldx + k0 + c);
+      if (n0 + r < a.N) wv = *(const f32x4 *)(a.W + (u64)(n0 + r) * a.K + k0 + c);
+      Xs[c][r] = xv.x; Xs[c + 1][r] = xv.y; Xs[c + 2][r] = xv.z; Xs[c + 3][r] = xv.w;
+      Ws[c][r] = wv.x; Ws[c + 1][r] = wv.y; Ws[c + 2][r] = wv.z; Ws[c + 3][r] = wv.w;
+    }
+    sync();
+    #pragma unroll 8
+    for (u32 k = 0; k < 32; k++) {
+      f32 xr[4], wr[4];
+      for (u32 i = 0; i < 4; i++) { xr[i] = Xs[k][ty * 4 + i]; wr[i] = Ws[k][tx * 4 + i]; }
+      for (u32 i = 0; i < 4; i++) for (u32 j = 0; j < 4; j++) acc[i][j] += xr[i] * wr[j];
+    }
+  }
+  for (u32 i = 0; i < 4; i++)
+    for (u32 j = 0; j < 4; j++) {
+      const u32 m = m0 + ty * 4 + i, n = n0 + tx * 4 + j;
+      if (m < a.T && n < a.N) epilogue(a.mode, acc[i][j], n, a.y + (u64)m * a.N, nullptr, nullptr, a.N);
+    }
+}
+// l2 norm of the 32 q / k heads of a token in place: grid T, a wave per 4 heads (no barrier). Same expression as k_gl2_b.
+HD_KERNEL HD_BLOCK(256) void k_gl2_t(f32 *cv) {
+  const u32 w = tid() / 32, l = lane(), tk = bid();
+  for (u32 hh = 0; hh < 4; hh++) {
+    f32 *p = cv + (u64)tk * Q38_GQKV + (w * 4 + hh) * 128 + l * 4;
+    const f32x4 v = *(const f32x4 *)p;
+    const f32 tot = wave_sum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w);
+    const f32 sc = 1.0f / __builtin_sqrtf(tot / 128.0f + Q38_EPS / 128.0f);
+    *(f32x4 *)p = (f32x4){ (v.x * sc) * 0.08838834764831845f, (v.y * sc) * 0.08838834764831845f,
+                           (v.z * sc) * 0.08838834764831845f, (v.w * sc) * 0.08838834764831845f };
+  }
+}
