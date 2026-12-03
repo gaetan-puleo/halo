@@ -282,7 +282,7 @@ HD_KERNEL HD_BLOCK(256) void k_conv(const f32 *cur, const f32 *w, const f32 *dyn
 // Q clip (+tau), K clip, V rms -> f16 cache at pos; R clip (+tau); table[h][e] = relbias[e].R[h] (e < EXT), 0 (e = EXT); minus sink
 struct prep_args {
   const f32 *Q, *K, *V, *R, *sink, *qclip, *relclip, *relbias;
-  f32 *qo, *table; f16 *kc, *vc; u32 pos, full;
+  f32 *qo, *table; f16 *kc, *vc; u32 pos, full, msk;   // cache row of position p: p & msk (ring for sliding-window slots)
 };
 HD_KERNEL HD_BLOCK(128) void k_prep(prep_args a) {
   HD_SHARED f32 red[4];
@@ -305,10 +305,10 @@ HD_KERNEL HD_BLOCK(128) void k_prep(prep_args a) {
   if (h < INK_NKV) {
     const f32 k = a.K[h * INK_HD + d];
     const f32 n = __builtin_sqrtf(block_sum128(k * k, red));
-    a.kc[(u64)a.pos * INK_KVD + h * INK_HD + d] = (f16)(k * (1.0f / __builtin_fmaxf(n, INK_QK_CLIP)) * INK_QK_CLIP);
+    a.kc[(u64)(a.pos & a.msk) * INK_KVD + h * INK_HD + d] = (f16)(k * (1.0f / __builtin_fmaxf(n, INK_QK_CLIP)) * INK_QK_CLIP);
     const f32 v = a.V[h * INK_HD + d];
     const f32 s = block_sum128(v * v, red);
-    a.vc[(u64)a.pos * INK_KVD + h * INK_HD + d] = (f16)(v * (1.0f / __builtin_sqrtf(s / INK_HD + INK_EPS)));
+    a.vc[(u64)(a.pos & a.msk) * INK_KVD + h * INK_HD + d] = (f16)(v * (1.0f / __builtin_sqrtf(s / INK_HD + INK_EPS)));
   }
   {
     const f32 rv = d < INK_NREL ? a.R[h * INK_NREL + d] * a.relclip[h * INK_NREL + d] : 0.0f;
@@ -336,6 +336,7 @@ HD_KERNEL HD_BLOCK(256) void k_attn(attn_args a) {
   HD_SHARED f32 red[8];
   HD_SHARED f32 part[2][INK_HD];
   const u32 h = bid(), t = tid(), g = h / (INK_NH / INK_NKV);
+  const u32 msk = a.swa ? a.swa : 0xffffffffu;   // swa = ring mask of the sliding-window cache, 0 = full attention
   const u32 lo = a.swa && a.pos >= INK_SWA ? a.pos - (INK_SWA - 1) : 0, n = a.pos + 1 - lo;
   if (t < INK_HD) qs[t] = a.q[h * INK_HD + t];
   sync();
@@ -343,7 +344,7 @@ HD_KERNEL HD_BLOCK(256) void k_attn(attn_args a) {
   f32 mx = -3.0e38f;
   for (u32 j = t; j < n; j += 256) {
     const u32 kp = lo + j;
-    const f16 *k = a.kc + (u64)kp * INK_KVD + g * INK_HD;
+    const f16 *k = a.kc + (u64)(kp & msk) * INK_KVD + g * INK_HD;
     f32 d = 0;
     for (u32 i = 0; i < INK_HD; i++) d += qs[i] * (f32)k[i];
     const u32 dist = a.pos - kp;
@@ -368,10 +369,10 @@ HD_KERNEL HD_BLOCK(256) void k_attn(attn_args a) {
   u32 j = hf;
   for (; j + 30 < n; j += 32) {
     f32 sv[16]; f16 vv[16];
-    for (u32 i = 0; i < 16; i++) { sv[i] = s[j + 2 * i]; vv[i] = a.vc[(u64)(lo + j + 2 * i) * INK_KVD + g * INK_HD + d]; }
+    for (u32 i = 0; i < 16; i++) { sv[i] = s[j + 2 * i]; vv[i] = a.vc[(u64)((lo + j + 2 * i) & msk) * INK_KVD + g * INK_HD + d]; }
     for (u32 i = 0; i < 16; i++) o = __builtin_fmaf(sv[i], (f32)vv[i], o);
   }
-  for (; j < n; j += 2) o = __builtin_fmaf(s[j], (f32)a.vc[(u64)(lo + j) * INK_KVD + g * INK_HD + d], o);
+  for (; j < n; j += 2) o = __builtin_fmaf(s[j], (f32)a.vc[(u64)((lo + j) & msk) * INK_KVD + g * INK_HD + d], o);
   part[hf][d] = o;
   sync();
   if (t < INK_HD) a.out[h * INK_HD + t] = (part[0][t] + part[1][t]) / sum;
@@ -384,6 +385,7 @@ HD_KERNEL HD_BLOCK(256) void k_attn_g(attng_args a) {
   HD_SHARED f32 red[8];
   HD_SHARED f32 part[2][INK_HD];
   const u32 h = bid(), t = tid(), g = h / (INK_NH / INK_NKV);
+  const u32 msk = a.swa ? a.swa : 0xffffffffu;   // swa = ring mask of the sliding-window cache, 0 = full attention
   const u32 lo = a.swa && a.pos >= INK_SWA ? a.pos - (INK_SWA - 1) : 0, n = a.pos + 1 - lo;
   if (t < INK_HD) qs[t] = a.q[h * INK_HD + t];
   sync();
@@ -391,7 +393,7 @@ HD_KERNEL HD_BLOCK(256) void k_attn_g(attng_args a) {
   f32 mx = -3.0e38f;
   for (u32 j = t; j < n; j += 256) {
     const u32 kp = lo + j;
-    const f16 *k = a.kc + (u64)kp * INK_KVD + g * INK_HD;
+    const f16 *k = a.kc + (u64)(kp & msk) * INK_KVD + g * INK_HD;
     f32 d = 0;
     for (u32 i = 0; i < INK_HD; i++) d += qs[i] * (f32)k[i];
     const u32 dist = a.pos - kp;
@@ -416,10 +418,10 @@ HD_KERNEL HD_BLOCK(256) void k_attn_g(attng_args a) {
   u32 j = hf;
   for (; j + 30 < n; j += 32) {
     f32 sv[16]; f16 vv[16];
-    for (u32 i = 0; i < 16; i++) { sv[i] = s[j + 2 * i]; vv[i] = a.vc[(u64)(lo + j + 2 * i) * INK_KVD + g * INK_HD + d]; }
+    for (u32 i = 0; i < 16; i++) { sv[i] = s[j + 2 * i]; vv[i] = a.vc[(u64)((lo + j + 2 * i) & msk) * INK_KVD + g * INK_HD + d]; }
     for (u32 i = 0; i < 16; i++) o = __builtin_fmaf(sv[i], (f32)vv[i], o);
   }
-  for (; j < n; j += 2) o = __builtin_fmaf(s[j], (f32)a.vc[(u64)(lo + j) * INK_KVD + g * INK_HD + d], o);
+  for (; j < n; j += 2) o = __builtin_fmaf(s[j], (f32)a.vc[(u64)((lo + j) & msk) * INK_KVD + g * INK_HD + d], o);
   part[hf][d] = o;
   sync();
   if (t < INK_HD) a.out[h * INK_HD + t] = (part[0][t] + part[1][t]) / sum;
@@ -743,7 +745,7 @@ HD_KERNEL HD_BLOCK(256) void k_conv_b(const f32 *cur, const f32 *w, const f32 *d
 // prep: grid (24, T); Q [T][ldq] (q at offset 0), K/V [T][KVD], R [T][ldr], sink [T][lds]; qo [T][QD]; table [T][24][EXT+1]
 struct prepb_args {
   const f32 *Q, *K, *V, *R, *sink, *qclip, *relclip, *relbias;
-  f32 *qo, *table; f16 *kc, *vc; u32 pos0, full, ldq, ldr, lds;
+  f32 *qo, *table; f16 *kc, *vc; u32 pos0, full, ldq, ldr, lds, msk;
 };
 HD_KERNEL HD_BLOCK(128) void k_prep_b(prepb_args a) {
   HD_SHARED f32 red[4];
@@ -766,10 +768,10 @@ HD_KERNEL HD_BLOCK(128) void k_prep_b(prepb_args a) {
   if (h < INK_NKV) {
     const f32 k = a.K[(u64)tk * INK_KVD + h * INK_HD + d];
     const f32 n = __builtin_sqrtf(block_sum128(k * k, red));
-    a.kc[(u64)pos * INK_KVD + h * INK_HD + d] = (f16)(k * (1.0f / __builtin_fmaxf(n, INK_QK_CLIP)) * INK_QK_CLIP);
+    a.kc[(u64)(pos & a.msk) * INK_KVD + h * INK_HD + d] = (f16)(k * (1.0f / __builtin_fmaxf(n, INK_QK_CLIP)) * INK_QK_CLIP);
     const f32 v = a.V[(u64)tk * INK_KVD + h * INK_HD + d];
     const f32 s = block_sum128(v * v, red);
-    a.vc[(u64)pos * INK_KVD + h * INK_HD + d] = (f16)(v * (1.0f / __builtin_sqrtf(s / INK_HD + INK_EPS)));
+    a.vc[(u64)(pos & a.msk) * INK_KVD + h * INK_HD + d] = (f16)(v * (1.0f / __builtin_sqrtf(s / INK_HD + INK_EPS)));
   }
   {
     const f32 rv = d < INK_NREL ? a.R[(u64)tk * a.ldr + h * INK_NREL + d] * a.relclip[h * INK_NREL + d] : 0.0f;
@@ -1202,7 +1204,8 @@ HD_KERNEL HD_BLOCK(96) void k_fa_b(fab_args a) {
     for (u32 e = t; e < BK * (D / 8); e += 96) {   // K rows and V^T
       const u32 kr = e % BK, c = (e / BK) * 8, kp = k0 + kr;
       u32x4 kv = {0, 0, 0, 0}, vv = {0, 0, 0, 0};
-      if (kp < khi) { kv = *(const u32x4 *)(a.kc + (u64)kp * INK_KVD + g * D + c); vv = *(const u32x4 *)(a.vc + (u64)kp * INK_KVD + g * D + c); }
+      if (kp < khi) { const u64 kr = kp & (a.swa ? a.swa : 0xffffffffu);   // swa = ring mask, 0 = full attention
+                      kv = *(const u32x4 *)(a.kc + kr * INK_KVD + g * D + c); vv = *(const u32x4 *)(a.vc + kr * INK_KVD + g * D + c); }
       *(u32x4 *)(Ks + kr * LDK + c) = kv;
       const u16 *vs = (const u16 *)&vv;
       for (u32 i = 0; i < 8; i++) VTs[(c + i) * LDV + kr] = vs[i];

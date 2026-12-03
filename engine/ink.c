@@ -103,6 +103,9 @@ static const float *tok_norm, *out_norm, *out_res_q;
 
 // per cache slot state
 static _Float16 *kc[INK_NSLOT], *vc[INK_NSLOT];
+// sliding-window slots keep a ring of INK_SWR positions (window 1024 + one prefill chunk), full slots INK_MAXCTX
+#define INK_SWR 4096u
+static inline uint32_t ring_msk(uint32_t il) { return ink_is_swa(il) ? INK_SWR - 1 : 0; }
 static float *cs[INK_NSLOT];
 
 static void load_model(void) {
@@ -344,12 +347,13 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
   conv(Vp, y->vconv, swa ? NULL : dynv, cs[slot] + INK_CS_V * 3, Vb, INK_KVD, INK_NKV);
   GE();
   {
-    struct { const float *Q, *K, *V, *R, *sink, *qclip, *relclip, *relbias; float *qo, *table; _Float16 *kc, *vc; uint32_t pos, full; } a =
-      { Qb, Kb, Vb, Rb, Sb, y->qclip, y->relclip, y->relbias, qo, table, kc[slot], vc[slot], pos, (uint32_t)!swa };
+    struct { const float *Q, *K, *V, *R, *sink, *qclip, *relclip, *relbias; float *qo, *table; _Float16 *kc, *vc; uint32_t pos, full, msk; } a =
+      { Qb, Kb, Vb, Rb, Sb, y->qclip, y->relclip, y->relbias, qo, table, kc[slot], vc[slot], pos, (uint32_t)!swa, swa ? INK_SWR - 1 : 0xffffffffu };
     D(&k_prep, INK_NH, 1, 128, &a, sizeof a);
   }
-  dsum("Qcur", slot, qo, INK_QD); dsum16("Kcur", slot, kc[slot] + (size_t)pos * INK_KVD, INK_KVD); dsum16("Vcur", slot, vc[slot] + (size_t)pos * INK_KVD, INK_KVD);
-  if (dump_on && getenv("INK_DUMPKV")) for (uint32_t c0 = 0; c0 <= pos; c0 += 256) {   // cache hashes per 256 positions
+  dsum("Qcur", slot, qo, INK_QD); dsum16("Kcur", slot, kc[slot] + (size_t)(pos & (swa ? INK_SWR - 1 : 0xffffffffu)) * INK_KVD, INK_KVD);
+  dsum16("Vcur", slot, vc[slot] + (size_t)(pos & (swa ? INK_SWR - 1 : 0xffffffffu)) * INK_KVD, INK_KVD);
+  if (dump_on && getenv("INK_DUMPKV") && !swa) for (uint32_t c0 = 0; c0 <= pos; c0 += 256) {   // full-attention slots only   // cache hashes per 256 positions
     const uint32_t nn = (pos + 1 - c0 < 256 ? pos + 1 - c0 : 256) * INK_KVD; char nm[32];
     snprintf(nm, sizeof nm, "K@%u", c0); dsum16(nm, slot, kc[slot] + (size_t)c0 * INK_KVD, nn);
     snprintf(nm, sizeof nm, "V@%u", c0); dsum16(nm, slot, vc[slot] + (size_t)c0 * INK_KVD, nn);
@@ -359,10 +363,10 @@ static float *visit(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist *
     static int force_g = -1; if (force_g < 0) force_g = getenv("INK_ATTN_G") != NULL;
     const uint32_t nkeys = swa && pos >= INK_SWA ? INK_SWA : pos + 1;
     if (nkeys > INK_ATTN_LDS || force_g) {   // long full attention: scores in a global buffer
-      struct { const float *q, *table; const _Float16 *kc, *vc; float *out; uint32_t pos, swa; float *sbuf; } a = { qo, table, kc[slot], vc[slot], ob, pos, (uint32_t)swa, attn_s };
+      struct { const float *q, *table; const _Float16 *kc, *vc; float *out; uint32_t pos, swa; float *sbuf; } a = { qo, table, kc[slot], vc[slot], ob, pos, ring_msk(il), attn_s };
       D(&k_attn_g, INK_NH, 1, 256, &a, sizeof a);
     } else {
-      struct { const float *q, *table; const _Float16 *kc, *vc; float *out; uint32_t pos, swa; } a = { qo, table, kc[slot], vc[slot], ob, pos, (uint32_t)swa };
+      struct { const float *q, *table; const _Float16 *kc, *vc; float *out; uint32_t pos, swa; } a = { qo, table, kc[slot], vc[slot], ob, pos, ring_msk(il) };
       D(&k_attn, INK_NH, 1, 256, &a, sizeof a);
     }
   }
@@ -577,16 +581,13 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
   conv_p(P_Vp, INK_KVD, y->vconv, swa ? NULL : P_dv, cs[slot] + INK_CS_V * 3, P_V, INK_KVD, INK_NKV, T, NULL, NULL, NULL);
   GE();
   {
-    struct { const float *Q, *K, *V, *R, *sink, *qclip, *relclip, *relbias; float *qo, *table; _Float16 *kc, *vc; uint32_t pos0, full, ldq, ldr, lds; } a =
-      { P_Q, P_K, P_V, P_R, P_S, y->qclip, y->relclip, y->relbias, P_qo, P_tab, kc[slot], vc[slot], pos0, (uint32_t)!swa, INK_QD, INK_NREL * INK_NH, INK_NH };
+    struct { const float *Q, *K, *V, *R, *sink, *qclip, *relclip, *relbias; float *qo, *table; _Float16 *kc, *vc; uint32_t pos0, full, ldq, ldr, lds, msk; } a =
+      { P_Q, P_K, P_V, P_R, P_S, y->qclip, y->relclip, y->relbias, P_qo, P_tab, kc[slot], vc[slot], pos0, (uint32_t)!swa, INK_QD, INK_NREL * INK_NH, INK_NH, swa ? INK_SWR - 1 : 0xffffffffu };
     D(&k_prep_b, INK_NH, T, 128, &a, sizeof a);
   }
-  if (getenv("INK_ATTN_OLD")) {
-    struct { const float *q, *table; const _Float16 *kc, *vc; float *out; uint32_t pos0, swa; } a = { P_qo, P_tab, kc[slot], vc[slot], P_o, pos0, (uint32_t)swa };
-    D(&k_attn_b, INK_NH, T, 256, &a, sizeof a);
-  } else {
+  {
     struct { const float *q, *table; const _Float16 *kc, *vc; float *out; uint32_t pos0, t, swa; const float *g; uint16_t *ob; } a =
-      { P_qo, P_tab, kc[slot], vc[slot], P_o, pos0, T, (uint32_t)swa, P_G, P_ob };   // output gate + bf16 fused
+      { P_qo, P_tab, kc[slot], vc[slot], P_o, pos0, T, ring_msk(il), P_G, P_ob };   // output gate + bf16 fused
     D(&k_fa_b, (T + 15) / 16, INK_NKV, 96, &a, sizeof a);
   }
 
@@ -847,7 +848,7 @@ int main(int argc, char **argv) {
   dev = hd_open();
   q = hd_queue_create(dev);
   const size_t wbytes = G.size - G.data_off;
-  const size_t extra = (size_t)INK_NSLOT * INK_MAXCTX * INK_KVD * 2 * 2 + ((size_t)1024 << 20) + (size_t)INK_V * INK_D + ((size_t)16 << 20) + ((size_t)9 << 30) + (size_t)PT * ((size_t)3 << 20);
+  const size_t extra = ((size_t)40 * INK_SWR + (size_t)8 * INK_MAXCTX) * INK_KVD * 2 * 2 + ((size_t)1024 << 20) + (size_t)INK_V * INK_D + ((size_t)16 << 20) + ((size_t)9 << 30) + (size_t)PT * ((size_t)3 << 20);
   if (hd_alloc(dev, wbytes + extra, HD_MEM_CACHED, &arena)) DIE("arena alloc (%zu MiB)", (wbytes + extra) >> 20);
   double t0 = now();
   wbase = dalloc(wbytes);
@@ -888,8 +889,9 @@ int main(int argc, char **argv) {
     return 0;
   }
   for (uint32_t s = 0; s < INK_NSLOT; s++) {
-    kc[s] = dalloc((size_t)INK_MAXCTX * INK_KVD * 2);
-    vc[s] = dalloc((size_t)INK_MAXCTX * INK_KVD * 2);
+    const uint32_t il = s < INK_NPHYS ? s : INK_LS + (s - INK_NPHYS) % INK_NCORE, rows = ink_is_swa(il) ? INK_SWR : INK_MAXCTX;
+    kc[s] = dalloc((size_t)rows * INK_KVD * 2);
+    vc[s] = dalloc((size_t)rows * INK_KVD * 2);
     cs[s] = dalloc((size_t)INK_CS_N * 3 * 4);
   }
   for (int i = 0; i < INK_NSLOT + 2; i++) xcur[i] = dalloc(INK_D * 4);
