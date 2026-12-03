@@ -998,7 +998,9 @@ HD_DEV u32 fp4_hi4(u32 nib4) {   // 4 nibbles in the low nibble of each byte -> 
 // NVFP4: weights decoded to f16 (exact: fp4 * ue4m3), activations q8 int8 -> f16 (exact), per-32 block x scale applied
 // to the f32 partial of each 32-wide K block. BF16: bf16 weights, f32 activations rounded to bf16.
 // out[a][n] for assignment a; x rows per token (a / 8) or per assignment.
-struct moemm_args { const void *W; const f32 *escale; const u32 *off, *lst, *tl, *ntl; const void *x; const f32 *xd; f32 *out; u32 N, K, per_tok; i8 *oq; f32 *od; };
+// sw: grid (output tiles, expert tiles) instead of (expert tiles, output tiles): the output tiles of one expert tile run
+// together (its activations stay in the near caches, the weights of the expert in L2 / the 32 MB last-level cache)
+struct moemm_args { const void *W; const f32 *escale; const u32 *off, *lst, *tl, *ntl; const void *x; const f32 *xd; f32 *out; u32 N, K, per_tok; i8 *oq; f32 *od; u32 sw; };
 // Tile = BM assignment rows of one expert x BN output rows. Cost follows the tile capacity, so the padding is what
 // hurts: full chunks use 64 x 128 tiles, the remainder of each expert 16 x 256 tiles (a 24-token prompt puts ~2 rows
 // per expert). Per-element arithmetic is the same in every shape.
@@ -1020,10 +1022,11 @@ HD_DEV void moe_mm(const moemm_args &a) {
   HD_SHARED f32 Xs2[DB ? 2 : 1][BM][2];
   f32 (*Xs)[2] = Xs2[0];
   HD_SHARED u32 rows[BM];
-  if (bid() >= a.ntl[0]) return;
-  const u32 tv = a.tl[bid()], e = tv >> 16, m0 = tv & 0xffff;
+  const u32 bt = a.sw ? bidy() : bid(), bn = a.sw ? bid() : bidy();
+  if (bt >= a.ntl[0]) return;
+  const u32 tv = a.tl[bt], e = tv >> 16, m0 = tv & 0xffff;
   const u32 t = tid(), w = t / 32, l = lane(), wm = w / WN, wn = w % WN;
-  const u32 n0 = bidy() * BN;
+  const u32 n0 = bn * BN;
   const u32 ne = a.off[e + 1] - a.off[e];   // off has NE+1 entries
   if (t < BM) rows[t] = m0 + t < ne ? a.lst[a.off[e] + m0 + t] : 0xffffffffu;
   sync();
@@ -1038,7 +1041,7 @@ HD_DEV void moe_mm(const moemm_args &a) {
   // the memory latency overlaps the compute; the conversion / NVFP4 decode happens after, just before the barrier.
   typedef f16 f16x2 __attribute__((ext_vector_type(2)));
   i32x4_ ra_q[AV / 16]; f32x4 ra_f[AV / 4]; u32 rb_q[BS][2], rb_s[BS]; u32x4 rb_w[BV / 8]; f32 xsv = 0.0f;
-  const u32 brow = GU ? (br < BN / 2 ? bidy() * (BN / 2) + br : INK_FF + bidy() * (BN / 2) + br - BN / 2) : n0 + br;
+  const u32 brow = GU ? (br < BN / 2 ? bn * (BN / 2) + br : INK_FF + bn * (BN / 2) + br - BN / 2) : n0 + br;
   const bool bv = bon && brow < a.N, an = arow == 0xffffffffu;
   const u32 xrr = t < BM * 2 ? rows[t / 2] : 0xffffffffu;
   auto load = [&](u32 k0) {
@@ -1186,7 +1189,7 @@ HD_DEV void moe_mm(const moemm_args &a) {
         const f32 am = wave_max(__builtin_fabsf(v));
         const f32 dd = am / 127.0f;
         if (rr != 0xffffffffu) {
-          const u32 col = bidy() * (BN / 2) + c;
+          const u32 col = bn * (BN / 2) + c;
           a.oq[(u64)rr * INK_FF + col] = am == 0.0f ? (i8)0 : (i8)__builtin_roundf(v / dd);
           if (l == 0) a.od[(u64)rr * (INK_FF / 32) + col / 32] = dd;
         }
