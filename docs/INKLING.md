@@ -42,6 +42,7 @@ NPU: `docs/NPU.md`. Opt-in: `INK_MOE_AS=1` (expert GEMMs in assembly, bit-identi
 | prefill 512 / 2048 tokens | 1528 / 1729 | 1695 / 1921 |
 | prompt of 2202 / 11010 tokens | 1528 / 1495 | 1681 / 1634 |
 | 64 sessions: prefill / decode | 1805 / 355 | 2018 / 366 |
+| decode, one session (47 / 255 tokens generated; after a 2202-token prompt) | 42.6 / 42.3; 39.6 | 45.2 / 44.8; 41.7 |
 
 The expert GEMMs run in generated assembly by default (`INK_MOE_AS=0` goes back to the compiled kernels, `=16` the
 16-wave variant): weight decode through an LDS table, leaner K loop, partial tiles in the same kernels.
@@ -75,7 +76,7 @@ The batched multi-session decode is batch-invariant: a session gives exactly the
 
 - Decode (23 ms/token): BF16 attention weights packed losslessly to 12 bits (8.9 ms), NVFP4 experts (7.5 ms), packed BF16
   experts (1.7 ms), lm_head screened by a 5-bit + 3-bit copy with exact recompute of the candidates (1.5 ms), small kernels
-  (~3.4 ms). The big kernels run at ~210-220 GB/s: the remaining headroom is the small kernels (~45-47 tok/s ceiling).
+  (~3.3 -> 2.0 ms: fused mix + norm and conv + prep kernels with their loads up front, see docs/STRIX.md). The big kernels run at ~210-220 GB/s: the remaining headroom is the small kernels (~45-47 tok/s ceiling).
 - Prefill (2048 tokens, 1.25 s): NVFP4 expert GEMMs with SITU + q8 fused in the epilogue (~0.5 s), flash attention
   (0.18 s), dense GEMM in assembly (0.18 s), relative-bias table (0.07 s), small kernels.
 - Multi-session decode: bound by the expert weight reads (all experts are touched beyond ~32 sessions).
