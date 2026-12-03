@@ -9,6 +9,7 @@ Facts measured by halo on strix-002 (gfx1151, 128 GB). Tools: `build/wbench4`, `
 | GPU + CPU readers | 230 GB/s in total: the CPU only takes from the GPU |
 | GPU 32 MB last-level cache | <= 24 MiB: write 670-840, read 730-970 GB/s (write-back); 48 MiB: DRAM rate |
 | WMMA | 28.7 T MAC/s peak; VALU does not overlap it |
+| WMMA f16 rounding (`build/wmma_round`) | not exact: 1 ulp off on 30 % of sums of small integers that any IEEE order gets exactly |
 | Dispatch + barrier | 0.43 us |
 | Sync inside one dispatch | 8.8 us at 40 workgroups; plain cross-workgroup loads are stale |
 | GPU -> CPU -> GPU round trip | 5.6 us |
@@ -43,7 +44,7 @@ They were never bound by the dispatch (0.43 us) but by what a single workgroup d
 - `-ffast-math` re-contracts a specialised kernel differently (softmax of the mix): pin every operation, compare kernels
   on real inputs (`INK_MIXCHK=1 INK_UB=1`). `INK_PROFG=1`: time per group of dispatches, without extra barriers.
 
-## Expert GEMM in assembly (opt-in, `INK_MOE_AS=1`)
+## Expert GEMM in assembly (default; `INK_MOE_AS=0` for the compiled kernels)
 
 `k_moe_gu_as` / `k_moe_dn_as` (`engine/gen_moe_asm.py`): 128-row tiles, full or partial, bit-identical, SITU + q8 epilogue
 included. Per 2048 tokens (`INK_PROF=2`): gate_up 349 -> 276 ms, down 180 -> 136 ms against the compiled kernels (64-row +
@@ -88,16 +89,18 @@ No XRT: DRM ioctls of `amdxdna` on `/dev/accel/accel0` (`npu/npu0.c`, `npu/npu1.
 
 | Data path | `SHARE` BOs addressed by their process address; **the NPU's DMA does not see the CPU caches** (clflush before a run) |
 | Measured | run latency 60-100 us; one stream through a mem tile: ~12 GB/s (16 MiB loopback) |
+| Compute | one core: 0.93 T int8 MAC/s (a 512-MAC product per cycle); 32 cores = 29.7 T MAC/s on paper, the GPU's WMMA peak |
+| GEMM tiles on one core, operands streamed per tile | correct, 0.119 T MAC/s: feed-bound (5.6 GB/s into the core) |
 
-| Compute | one core: 0.93 T int8 MAC/s (a 512-MAC product per cycle); 32 cores = 29.7 T MAC/s, the GPU's WMMA peak |
-
-Status: programs run and return correct data (`docs/NPU.md`). Nothing offloaded: the GPU's f16 matrix instruction is
-not exact (1 ulp off on 30 % of exact integer sums, `build/wmma_round`), so no other device can reproduce the engine's
-results; the NPU would need the expert products redefined as integer sums.
+Status: programs run and return correct data (`docs/NPU.md`). Nothing offloaded. In exact mode nothing can be: the
+GPU's f16 matrix instruction is not exact, so no other device reproduces the engine's results. The fast mode
+(`INK_FAST=1`) allows it; the work left is listed in `docs/NPU.md`. Until then the NPU is a net cost of 5-9 %.
 
 ## Dead ends
 
 - Megakernel (in-dispatch sync 20x a CP barrier).
+- Lower-precision activations in the expert products (x block scale rounded to f16 or bf16): tokens diverge from the
+  references after 26-64 tokens. Allowed only in the fast mode.
 - More bandwidth for decode: CPU readers, VRAM carve-out, 1 GiB pages. A token reads 4.0 GB: 17.9 of 22.5 ms.
 - MoE GEMM: 128-row tiles in the compiled kernel, double staging tile, 256-column tiles with 16 waves, cutting the
   activation or weight traffic (free). NVFP4 matvec: fatter workgroups, table-free decode.

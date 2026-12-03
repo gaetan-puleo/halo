@@ -4,8 +4,10 @@ Everything here was learned on strix-002 on 2026-12-03. Read `docs/STRIX.md` for
 
 ## The loop
 
-1. Measure with the exact profile. 2. Decompose the most expensive kernel by removing one part at a time (timing only).
-3. Attack the biggest part. 4. Prove bit-identity. 5. Keep the change only if the end-to-end number moves.
+1. Measure with the exact profile. 2. Decompose the most expensive kernel with timing variants that run **next to** the
+real kernel on scratch outputs (never instead of it). 3. Attack the biggest part. 4. Prove bit-identity.
+5. Keep the change only if the end-to-end number moves. 6. Before building on a new device or a new arithmetic,
+measure the two or three numbers that decide it (rate, feed, exactness) with throw-away probes.
 
 ## Commands
 
@@ -22,7 +24,14 @@ Everything here was learned on strix-002 on 2026-12-03. Read `docs/STRIX.md` for
 | Server | `./ink-serve --sessions 64 --ctx 4096 --port 8093`, `python3 /tmp/load.py 8093 64 128`, `python3 /tmp/mixtest.py 8093` (needs `INK_SERVE_INVARIANT=1`) |
 | Tile statistics | `INK_TILESTAT=1 ...` (rows per tile class, padding) |
 | Machine benches | `build/wbench4` (dispatch / in-dispatch sync), `build/wbench5` (`cache`, `wg N`, `huge N`, sizes) |
-| Assembly timing knobs | `MOE_EXP=nopre,nowmma,nodec,nofmac,nofrag,nostore,noepi make build/ink_asm.hsaco`, `GEMM_EXP=...` |
+| Timing variants of the expert GEMM | `MOE_VARS="x1:nowmma,nofmac;x2:nodec" make` then `INK_MOE_X=x1,x2` with `INK_PROF=2` (scratch outputs, routing untouched) |
+| Profile on a real prompt | `INK_PPFILE=/tmp/p11k.txt INK_PP=11010 INK_PROF=2 ...` |
+| Time per group of dispatches | `INK_PROFG=1` (no extra barriers) |
+| Layer dumps | `./ink-dump` (short and long context, against `~/dev/halo_base`) |
+| Fast mode acceptance | `./ink-fast` (`INK_FAST=1`: top-1 and KL of the logits against the exact engine; `KL=0.02`) |
+| WMMA rounding | `build/wmma_round` (`WR_MAP=1`, `WR_DIAG=1`) |
+| Waves per CU | `MOE_OCC=1 make build/ink_asm.hsaco build/wbench6` |
+| NPU | `build/npu1` (run a design, loopback, `NPU_N` MAC bench), `build/npu2` (GEMM tiles); designs in `npu/designs/` |
 
 Every GPU run goes through `flock ~/gpu.lock`. `/tmp` is a tmpfs: the reference files live in `~/halo_tmp` too.
 
@@ -30,8 +39,9 @@ Every GPU run goes through `flock ~/gpu.lock`. `/tmp` is a tmpfs: the reference 
 
 - **Grouped dispatches are misattributed** by the default profile (`INK_PROF=1`): the timestamp after a dispatch without
   a barrier is taken at launch. Use `INK_PROF=2`.
-- **Removing a kernel changes the timings downstream** when it feeds the expert routing (garbage activations route
-  everything to a few experts). Decompose inside the kernel instead.
+- **Wrong outputs change the timings downstream**: anything that feeds the expert routing (a removed kernel, but also a
+  timing knob inside the expert GEMM itself) moves the rows between tiles. "262 -> 182 ms without the loads" was this
+  artefact and sent a whole day after operand traffic that costs nothing. Variants run beside the real kernel.
 - **-ffast-math chooses the operations**: fma contractions, `v_rcp`, `v_rsq`, `v_fma_mixlo_f16` (one rounding to f16),
   the association of a 4-term sum. A rewrite of "the same expression" differs in the last bit. Read the assembly of the
   original and force each operation (`__builtin_fmaf`, value barriers `asm("" : "+v"(x))`, inline asm).
@@ -48,6 +58,19 @@ Every GPU run goes through `flock ~/gpu.lock`. `/tmp` is a tmpfs: the reference 
   buffers are flushed. When an outcome changes with timing, suspect a cache or an asynchronous step, and vary one
   delay at a time to locate it.
 
+- **A one-workgroup kernel is slow for its own reasons**: loads interleaved with stores are serialized (aliasing), its
+  code is fetched cold after a weight-streaming kernel, and it reads cold memory at 18-40 GB/s.
+- **A premise in a brief is a hypothesis.** Three of the five sub-agent briefs named a cause that measurement refuted
+  (activation re-reads, dispatch latency, output round trip). Ask for the decomposition first.
+
+## Parallel work (sub-agents)
+
+One problem per agent, each in its own git worktree (`halo-wt/<name>`, branch `<name>`) and its own remote copy
+(`~/dev/halo_<name>`), all GPU runs through `flock ~/gpu.lock`. The brief gives: files, measured facts, the identity
+checks to pass, the numbers to report. The lead re-runs the checks on a clean export of the branch
+(`git archive <branch> | ssh strix-002 'tar x -C ~/dev/halo_v_<name>'`), merges, and re-runs them on the merge.
+Result on 2026-12-03: 3 of 5 merged (prefill +11 %, decode +6 %, +0.6 %), 1 dead end documented, 1 still running.
+
 ## Recipes that worked
 
 - Share the weight reads: decode rows + prompt pieces of several sessions in one forward (`forward_v`).
@@ -56,8 +79,12 @@ Every GPU run goes through `flock ~/gpu.lock`. `/tmp` is a tmpfs: the reference 
 - Replace gathers by contiguous loads by storing the data in the order the lanes consume it (diagonal relative table).
 - Skip work whose result is never stored (waves of padding rows).
 - Generated assembly when the compiler runs out of registers; transcribe the compiled epilogue instruction by instruction.
+- Replace per-element VALU decode by a small LDS table built once per workgroup (NVFP4 scale codes).
+- Issue every global load of a small kernel up front and keep the vectors in registers.
+- Warm the code and inputs of a one-workgroup kernel from the group that precedes it (`k_touch`).
+- Send the odd-sized remainders through the fast kernel with masked stores instead of keeping a second kernel class.
 
 ## What did not pay
 
-See "Dead ends" in `docs/STRIX.md`. The pattern: a kernel that looks slow is usually waiting for operands
-(cache or DRAM traffic), not computing badly. Measure the loads before rewriting the arithmetic.
+See "Dead ends" in `docs/STRIX.md`. Decode streaming is bound by the bus; the prefill expert GEMM was bound by VALU
+work around the WMMAs (decode, per-block scale), not by its loads. Do not assume which: measure each part.
