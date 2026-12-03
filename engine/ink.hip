@@ -982,7 +982,7 @@ HD_DEV u32 fp4_hi4(u32 nib4) {   // 4 nibbles in the low nibble of each byte -> 
 // NVFP4: weights decoded to f16 (exact: fp4 * ue4m3), activations q8 int8 -> f16 (exact), per-32 block x scale applied
 // to the f32 partial of each 32-wide K block. BF16: bf16 weights, f32 activations rounded to bf16.
 // out[a][n] for assignment a; x rows per token (a / 8) or per assignment.
-struct moemm_args { const void *W; const f32 *escale; const u32 *off, *lst, *tl, *ntl; const void *x; const f32 *xd; f32 *out; u32 N, K, per_tok; };
+struct moemm_args { const void *W; const f32 *escale; const u32 *off, *lst, *tl, *ntl; const void *x; const f32 *xd; f32 *out; u32 N, K, per_tok; i8 *oq; f32 *od; };
 // Tile = BM assignment rows of one expert x BN output rows. Cost follows the tile capacity, so the padding is what
 // hurts: full chunks use 64 x 128 tiles, the remainder of each expert 16 x 256 tiles (a 24-token prompt puts ~2 rows
 // per expert). Per-element arithmetic is the same in every shape.
@@ -990,13 +990,16 @@ struct moemm_args { const void *W; const f32 *escale; const u32 *off, *lst, *tl,
 // NT = threads per workgroup. Measured dead ends: 128-row and 256-row tiles (no gain: the kernel is bound by its
 // LDS-staged WMMA structure, ~23 TFLOP/s, not by the weight reads or the NVFP4 decode), direct global fragments (3x slower),
 // 64 x 64 per wave in the dense GEMM (+5 % on the kernel at T = 2048, slower at T = 512).
-template <int NV, int BM, int BN, int NT>
+// GU (gate_up of an NVFP4 layer): the tile holds BN/2 gate columns and the matching BN/2 up columns (B rows
+// g0 + r and FF + g0 + r, g0 = bidy() * BN/2), and the epilogue applies SITU and the q8 quantization of the next GEMM's
+// input (same expressions as k_situ_b and k_q8): the f32 gate_up and activation arrays are never written.
+template <int NV, int BM, int BN, int NT, int GU = 0>
 HD_DEV void moe_mm(const moemm_args &a) {
   constexpr u32 BK = 64, LD = BK + 8, WN = BN / 32, WM = (NT / 32) / WN, MI = BM / (16 * WM), MP = MI < 2 ? MI : 2;
   constexpr u32 AT = BM >= 128 ? 2 : 4, AV = 64 / AT;        // A loader: AT threads per row, AV values each
   constexpr u32 BT = 256 / BN, BV = 64 / BT, BS = BV / 16;   // B loader: BT threads per row, BV values (BS sub-blocks) each (first 256 threads)
-  HD_SHARED u16 As[BM * LD];
-  HD_SHARED u16 Bs[BN * LD];
+  HD_SHARED u16 AB[(BM + BN) * LD];
+  u16 *const As = AB, *const Bs = AB + BM * LD;
   HD_SHARED f32 Xs[BM][2];
   HD_SHARED u32 rows[BM];
   if (bid() >= a.ntl[0]) return;
@@ -1017,13 +1020,14 @@ HD_DEV void moe_mm(const moemm_args &a) {
   // the memory latency overlaps the compute; the conversion / NVFP4 decode happens after, just before the barrier.
   typedef f16 f16x2 __attribute__((ext_vector_type(2)));
   i32x4_ ra_q[AV / 16]; f32x4 ra_f[AV / 4]; u32 rb_q[BS][2], rb_s[BS]; u32x4 rb_w[BV / 8]; f32 xsv = 0.0f;
-  const bool bv = bon && n0 + br < a.N, an = arow == 0xffffffffu;
+  const u32 brow = GU ? (br < BN / 2 ? bidy() * (BN / 2) + br : INK_FF + bidy() * (BN / 2) + br - BN / 2) : n0 + br;
+  const bool bv = bon && brow < a.N, an = arow == 0xffffffffu;
   const u32 xrr = t < BM * 2 ? rows[t / 2] : 0xffffffffu;
   auto load = [&](u32 k0) {
     if constexpr (NV) {
       if (aon) { const i8 *xq = (const i8 *)a.x + (u64)xi * a.K + k0 + ac;
                  for (u32 c = 0; c < AV / 16; c++) ra_q[c] = an ? (i32x4_){0, 0, 0, 0} : *(const i32x4_ *)(xq + c * 16); }
-      const u8 *blk = (const u8 *)a.W + (((u64)e * a.N + n0 + br) * (a.K / 64) + k0 / 64) * INK_NVB;
+      const u8 *blk = (const u8 *)a.W + (((u64)e * a.N + brow) * (a.K / 64) + k0 / 64) * INK_NVB;
       for (u32 sb = 0; sb < BS; sb++) {   // this thread's 16-value sub-blocks
         const u32 s = (t % BT) * BS + sb;
         rb_q[sb][0] = bv ? *(const u32 *)(blk + 4 + s * 8) : 0; rb_q[sb][1] = bv ? *(const u32 *)(blk + 8 + s * 8) : 0;
@@ -1115,6 +1119,37 @@ HD_DEV void moe_mm(const moemm_args &a) {
     }
   }
   const f32 sc = NV ? a.escale[e] : 1.0f;
+  if constexpr (GU) {
+    constexpr u32 LE = BN + 1, P = (BM + BN) * LD / 2 / LE < BM ? 32 : BM, NB = BN / 2 / 32;   // rows per pass (Ep fits in AB)
+    f32 *const Ep = (f32 *)AB;
+    for (u32 p0 = 0; p0 < BM; p0 += P) {
+      sync();
+      for (u32 i = 0; i < MI; i++)
+        for (u32 j = 0; j < 2; j++) {
+          const u32 c = wn * 32 + j * 16 + (l & 15);
+          for (u32 v = 0; v < 8; v++) {
+            const u32 r = wm * (MI * 16) + i * 16 + 2 * v + (l >> 4);
+            if (r >= p0 && r < p0 + P) Ep[(r - p0) * LE + c] = acc[i][j][v] * sc;
+          }
+        }
+      sync();
+      for (u32 u = w; u < P * NB; u += NT / 32) {
+        const u32 r = p0 + u / NB, c = (u % NB) * 32 + l, rr = rows[r];
+        const f32 g = Ep[(r - p0) * LE + c], uu = Ep[(r - p0) * LE + c + BN / 2];
+        const f32 ga = tanh_(g * (1.0f / INK_SITU_B)) * INK_SITU_B * sigmoid(g);
+        const f32 up = tanh_(uu * (1.0f / INK_SITU_LB)) * INK_SITU_LB;
+        const f32 v = ga * up;
+        const f32 am = wave_max(__builtin_fabsf(v));
+        const f32 dd = am / 127.0f;
+        if (rr != 0xffffffffu) {
+          const u32 col = bidy() * (BN / 2) + c;
+          a.oq[(u64)rr * INK_FF + col] = am == 0.0f ? (i8)0 : (i8)__builtin_roundf(v / dd);
+          if (l == 0) a.od[(u64)rr * (INK_FF / 32) + col / 32] = dd;
+        }
+      }
+    }
+    return;
+  }
   for (u32 i = 0; i < MI; i++)
     for (u32 j = 0; j < 2; j++) {
       const u32 n = n0 + wn * 32 + j * 16 + (l & 15);
@@ -1128,6 +1163,8 @@ HD_KERNEL HD_BLOCK(256) void k_moe_mm_nv(moemm_args a) { moe_mm<1, 64, 128, 256>
 HD_KERNEL HD_BLOCK(256) void k_moe_mm_bf(moemm_args a) { moe_mm<0, 64, 128, 256>(a); }
 HD_KERNEL HD_BLOCK(256) void k_moe_mm_nv16(moemm_args a) { moe_mm<1, 16, 256, 256>(a); }
 HD_KERNEL HD_BLOCK(256) void k_moe_mm_bf16(moemm_args a) { moe_mm<0, 16, 256, 256>(a); }
+HD_KERNEL HD_BLOCK(256) void k_moe_gu_nv(moemm_args a) { moe_mm<1, 64, 128, 256, 1>(a); }
+HD_KERNEL HD_BLOCK(256) void k_moe_gu_nv16(moemm_args a) { moe_mm<1, 16, 256, 256, 1>(a); }
 
 // ======================================================================== flash attention (prefill), WMMA f16
 // grid (ceil(T/16), 8 kv groups), 96 threads = 3 waves = the 3 query heads of the group, 16 queries each.
