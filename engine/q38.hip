@@ -513,6 +513,7 @@ struct gq_args {
   f32 *y; f32 *res; const f32 *inj;                  // output rows (stride ldy) / residual update
   const u32 *tl, *ntl, *off, *lst;                   // grouped mode
   u32 M, N, K, ldy, mode, div, nfast;                // nfast (dense v2): grid x = N tile instead of M tile
+  f32 *part; u32 kspl;                               // split K (dense, M <= 64): grid z = K slice, raw sums to part[z][M][N]
 };
 HD_DEV v8i wmma_iu8(v4i a, v4i b, v8i c) { return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false); }
 template <int WT, int BM>
@@ -1128,14 +1129,15 @@ HD_DEV void gemm_q2(const gq_args &a, const hcmix_args *hm = nullptr) {
         }
       }
   }
-  fetch(0);
-  for (u32 k0 = 0; k0 < a.K; k0 += BK) {
+  const u32 kb = a.part ? a.K / a.kspl : a.K, kbeg = a.part ? bidz() * kb : 0, kend = kbeg + kb;
+  fetch(kbeg);
+  for (u32 k0 = kbeg; k0 < kend; k0 += BK) {
     sync();
     *(v4i *)(As + ar * LD + akc) = av;
     if (t < 2 * BM) { Ad[sh * BM + sperm] = adx; Am[sh * BM + sperm] = amx; }
     bstore<WT>(bw, Bs + sr * LD, Bd, Bm, sr, k0, sh);
     sync();
-    if (k0 + BK < a.K) fetch(k0 + BK);
+    if (k0 + BK < kend) fetch(k0 + BK);
     #pragma unroll
     for (u32 h = 0; h < 2; h++) {
       v8i part[MI][NJ];
@@ -1210,6 +1212,23 @@ HD_DEV void gemm_q2(const gq_args &a, const hcmix_args *hm = nullptr) {
       const f32 m = mb[mm * 33 + l] * 0.25f;
       hm->mixed[(u64)rr * Q38_D + d0 + l] = m;
       q81u_store(m, rr * Q38_D + d0 + l, hm->q, hm->d, hm->s, hm->u);
+    }
+    return;
+  }
+  if (a.part) {   // split K: raw partial sums, k_gq_reduce applies the epilogue
+    #pragma unroll
+    for (u32 i = 0; i < MI; i++) {
+      if (i * WM + wm >= nfr) continue;
+      #pragma unroll
+      for (u32 j = 0; j < NJ; j++) {
+        const u32 n = n0 + wn * (BN / WN) + j * 16 + (l & 15);
+        if (n >= a.N) continue;
+        #pragma unroll
+        for (u32 v = 0; v < 8; v++) {
+          const u32 mm = (i * WM + wm) * 16 + 2 * v + (l >> 4), rr = rows[mm];
+          if (rr != 0xffffffffu) a.part[((u64)bidz() * a.M + rr) * a.N + n] = acc[i][j][v];
+        }
+      }
     }
     return;
   }
@@ -1609,5 +1628,41 @@ HD_KERNEL HD_BLOCK(1024) void k_argmax_m(const f32 *lg, u32 *tok) {
   if (t == 0) {
     for (u32 w = 0; w < 32; w++) if (bv[w] > best || (bv[w] == best && bi[w] < bidx)) { best = bv[w]; bidx = bi[w]; }
     tok[r] = bidx;
+  }
+}
+
+// split-K reduction (slices summed in order) + the GEMM epilogue: grid (ceil(N / 256), M)
+HD_KERNEL HD_BLOCK(256) void k_gq_reduce(const f32 *part, u32 M, u32 N, u32 kspl, u32 mode, f32 *y, u32 ldy, f32 *res, const f32 *inj) {
+  const u32 n = bid() * 256 + tid(), rr = bidy();
+  if (n >= N) return;
+  f32 x = part[(u64)rr * N + n];
+  for (u32 z = 1; z < kspl; z++) x += part[((u64)z * M + rr) * N + n];
+  if (mode == GE_STORE) y[(u64)rr * ldy + n] = x;
+  else if (mode == GE_SILU4) y[(u64)rr * ldy + n] = silu(x * 0.25f);
+  else {
+    f32 *r = res + (u64)rr * Q38_HCD;
+    for (u32 s = 0; s < Q38_HC; s++) r[s * Q38_D + n] = r[s * Q38_D + n] + x * (2.0f * sigmoid(inj[rr * 4 + s]));
+  }
+}
+// f32 weights x few rows (decode batches): grid (N / 8, ceil(T / 8)); a wave = one weight row (in registers, K = 2560)
+// x 8 tokens. Same per-row sum order as k_mvf_b (lane-strided f32x4, wave tree).
+struct mvfm_args { const f32 *W; const f32 *x; f32 *y; u32 N, K, mode, ldx, T; };
+HD_KERNEL HD_BLOCK(256) void k_mvf_m(mvfm_args a) {
+  const u32 n = bid() * 8 + tid() / 32, l = lane(), t0 = bidy() * 8;
+  if (n >= a.N) return;
+  const f32 *row = a.W + (u64)n * a.K;
+  f32x4 w[20];
+  #pragma unroll
+  for (u32 i = 0; i < 20; i++) w[i] = *(const f32x4 *)(row + l * 4 + i * 128);
+  for (u32 tk = t0; tk < t0 + 8 && tk < a.T; tk++) {
+    const f32 *x = a.x + (u64)tk * a.ldx;
+    f32 acc = 0;
+    #pragma unroll
+    for (u32 i = 0; i < 20; i++) {
+      const f32x4 xv = *(const f32x4 *)(x + l * 4 + i * 128);
+      acc += w[i].x * xv.x; acc += w[i].y * xv.y; acc += w[i].z * xv.z; acc += w[i].w * xv.w;
+    }
+    acc = wave_sum(acc);
+    if (l == 0) epilogue(a.mode, acc, n, a.y + (u64)tk * a.N, nullptr, nullptr, a.N);
   }
 }

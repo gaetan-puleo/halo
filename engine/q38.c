@@ -290,7 +290,8 @@ static hd_kernel k_q81, k_embed, k_hcnorm, k_hcmix, k_mvq8, k_mvq8_8, k_mvq8_4, 
                  k_aprep, k_adec, k_route, k_moe_act, k_moe_comb, k_ple, k_argmax,
                  k_q81u, k_embed_b, k_hcnorm_b, k_hcmix_b, k_mvf_b, k_gq8, k_gq8_16, k_gq51, k_gq51_16, k_gq4k, k_gq4k_16, k_gq5k, k_gq5k_16,
                  k_gconv_b, k_gl2_b, k_gscan, k_gnorm_b, k_aprep_b, k_adec_b, k_route_b, k_sort_count, k_sort_scan, k_sort_scatter,
-                 k_moe_tiles, k_moe_act_b, k_moe_comb_b, k_ple_b1, k_ple_b2, k_ple_hist, k_touch, k_gemm_f32, k_gl2_t, k_g2q8, k_g2q51, k_g2q4k, k_g2q5k, k_attn_b, k_gscan2, k_attn_b_x1, k_attn_b_x3, k_hcnorm_inj, k_g2hcmix, k_g2hcmix_x;
+                 k_moe_tiles, k_moe_act_b, k_moe_comb_b, k_ple_b1, k_ple_b2, k_ple_hist, k_touch, k_gemm_f32, k_gl2_t, k_g2q8, k_g2q51, k_g2q4k, k_g2q5k, k_attn_b, k_gscan2, k_attn_b_x1, k_attn_b_x3, k_hcnorm_inj, k_g2hcmix, k_g2hcmix_x,
+                 k_gconv_m, k_grec_m, k_aprep_m, k_adec_m, k_ple_m, k_argmax_m, k_gq_reduce, k_mvf_m;
 static int g1, old_att, old_scan;   // Q38_G1: first GEMM version (64 + 16-row expert tiles); Q38_OLDATT / Q38_OLDSCAN
 static int grp;
 static uint64_t *prof_ts; static const char *prof_nm[262144]; static int prof_n = -1;
@@ -408,7 +409,9 @@ static void reset_state(void) {
 // ---- per-layer n-gram embedding rows (host): hash of the token and its 2 predecessors, EOS cuts the window
 #define Q38_EOS 248044u
 static const int8_t kv_iq4nl[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
-static void ple_embed(const uint32_t *toks, uint32_t pos, float *out) {
+// The table is a file mapping (28.8 GB): a row not in the page cache is a random NVMe read, so callers gather many rows
+// in parallel (OpenMP): 16 per token, one task per (token, head).
+static void ple_head(const uint32_t *toks, uint32_t pos, uint32_t h, float *out) {
   int64_t ctx[3]; ctx[0] = toks[pos];
   int cut = 0;
   for (uint32_t s = 1; s < 3; s++) {
@@ -416,11 +419,11 @@ static void ple_embed(const uint32_t *toks, uint32_t pos, float *out) {
     cut = cut || t < 0 || t == Q38_EOS;
     ctx[s] = cut ? Q38_EOS : t;
   }
-  for (uint32_t n = 2; n <= 3; n++) {
+  {
+    const uint32_t n = 2 + h / 8;
     uint64_t mx = (uint64_t)ctx[0] * ple_mult[0];
     for (uint32_t j = 1; j < n; j++) mx ^= (uint64_t)ctx[j] * ple_mult[j];
-    for (uint32_t g = 0; g < 8; g++) {
-      const uint32_t h = (n - 2) * 8 + g;
+    {
       const uint64_t row = mx % ple_vs[h] + ple_off[h];
       const uint8_t *r = ple_tab + row * (Q38_PLE_HD / 32) * 18;
       for (uint32_t b = 0; b < Q38_PLE_HD / 32; b++) {
@@ -433,6 +436,15 @@ static void ple_embed(const uint32_t *toks, uint32_t pos, float *out) {
       }
     }
   }
+}
+static void ple_embed(const uint32_t *toks, uint32_t pos, float *out) {
+  #pragma omp parallel for schedule(static, 1) num_threads(16)
+  for (uint32_t h = 0; h < Q38_PLE_NH; h++) ple_head(toks, pos, h, out);
+}
+// rows r < n: token positions pos[r] of token arrays tk[r]
+static void ple_embed_rows(const uint32_t *const *tk, const uint32_t *pos, uint32_t n, float *out) {
+  #pragma omp parallel for schedule(dynamic, 4)
+  for (uint32_t i = 0; i < n * Q38_PLE_NH; i++) ple_head(tk[i / Q38_PLE_NH], pos[i / Q38_PLE_NH], i % Q38_PLE_NH, out + (size_t)(i / Q38_PLE_NH) * Q38_D);
 }
 
 // ---- debug: Q38_DUMP=1 prints buffer sums (first token)
@@ -450,7 +462,7 @@ static void dsum(const char *name, int il, const float *p, uint32_t n) {
 typedef struct { int8_t *q; float *d, *s, *u; } q8u;   // q8_1 + integer block sums
 static q8u q8u_alloc(size_t n) { return (q8u){ dalloc(n), dalloc(n / 32 * 4), dalloc(n / 32 * 4), dalloc(n / 32 * 4) }; }
 static float *P_res, *P_xn, *P_lo, *P_gate, *P_mixed, *P_inj_a, *P_inj_f, *P_qkv, *P_z, *P_al, *P_be, *P_cv, *P_o, *P_qf, *P_k, *P_v, *P_qr;
-static float *P_lg, *P_sg, *P_shg, *P_shu, *P_w, *P_gu, *P_dn, *P_sh, *P_key, *P_val, *P_nx, *P_gv, *P_cs, *P_emb, *P_hsc;
+static float *P_lg, *P_sg, *P_shg, *P_shu, *P_w, *P_gu, *P_dn, *P_sh, *P_key, *P_val, *P_nx, *P_gv, *P_cs, *P_emb, *P_hsc, *P_part;
 static uint32_t *P_tok, *P_sel, *P_cc, *P_off, *P_lst, *P_tl, *P_ntl, *P_tl16, *P_ntl16;
 static q8u P_xq, P_loq, P_mq, P_yq, P_oq, P_aq, P_embq;
 static void prefill_alloc(void) {
@@ -459,6 +471,7 @@ static void prefill_alloc(void) {
   if (getenv("Q38_VRAM_RES") && hd_alloc(dev, T * Q38_HCD * 4, HD_MEM_VRAM, &vb) == 0) { P_res = vb.ptr; fprintf(stderr, "P_res in VRAM\n"); }
   else P_res = dalloc(T * Q38_HCD * 4); P_xn = dalloc(T * Q38_HCD * 4); P_lo = dalloc(T * Q38_HCR * 4); P_gate = dalloc(T * Q38_HCD * 4);
   P_mixed = dalloc(T * Q38_D * 4); P_inj_a = dalloc(T * 16); P_inj_f = dalloc(T * 16); P_hsc = dalloc(T * 16);
+  P_part = dalloc((size_t)192 * 64 * 128 * 4);   // split-K partial sums (M <= 64, slices x tiles <= 192)
   P_xq = q8u_alloc(T * Q38_HCD); P_loq = q8u_alloc(T * Q38_HCR); P_mq = q8u_alloc(T * Q38_D); P_yq = q8u_alloc(T * Q38_GZ);
   P_oq = q8u_alloc(T * Q38_AH * Q38_AHD); P_aq = q8u_alloc((NA + T) * Q38_FF); P_embq = q8u_alloc(T * Q38_D);
   P_qkv = dalloc(T * Q38_GQKV * 4); P_z = dalloc(T * Q38_GZ * 4); P_al = dalloc(T * Q38_GVH * 4); P_be = dalloc(T * Q38_GVH * 4);
@@ -477,7 +490,7 @@ static void quant_u(const float *x, q8u o, uint32_t n) {
   D(&k_q81u, (n + 255) / 256, 1, 256, &a, sizeof a);
 }
 typedef struct { const void *w; const uint16_t *wd; const int8_t *xq; const float *xd, *xs, *xu; float *y, *res; const float *inj;
-                 const uint32_t *tl, *ntl, *off, *lst; uint32_t m, n, k, ldy, mode, div, nfast; } gqa;
+                 const uint32_t *tl, *ntl, *off, *lst; uint32_t m, n, k, ldy, mode, div, nfast; float *part; uint32_t kspl; } gqa;
 enum { WT_Q8 = 0, WT_Q51 = 1, WT_Q4K = 2, WT_Q5K = 3 };
 enum { GE_STORE = 0, GE_SILU4 = 1, GE_RES = 2 };
 static hd_kernel *gq_kernel(int wt, int small) {
@@ -491,10 +504,25 @@ static void gq(int wt, const void *w, const uint16_t *wd, q8u x, float *y, uint3
   // grid order: Q38_NFAST = bit mask over modes (1 store, 2 silu, 4 residual) choosing N-tile-fastest
   static int nfm = -1; if (nfm < 0) nfm = getenv("Q38_NFAST") ? atoi(getenv("Q38_NFAST")) : 0;
   const uint32_t nfast = !g1 && ((nfm >> mode) & 1);
-  gqa a = { w, wd, x.q, x.d, x.s, x.u, y, res, inj, NULL, NULL, NULL, NULL, M, N, K, ldy, mode, 1, nfast };
+  gqa a = { w, wd, x.q, x.d, x.s, x.u, y, res, inj, NULL, NULL, NULL, NULL, M, N, K, ldy, mode, 1, nfast, NULL, 1 };
   const int small = g1 && M <= 16;
   if (prof_n >= 0) plabel = mklabel(wt == WT_Q8 ? "q8" : wt == WT_Q51 ? "q51" : wt == WT_Q4K ? "q4k" : "q5k", N, K);
   const uint32_t mt = (M + (small ? 15 : 63)) / (small ? 16 : 64), nt = (N + 127) / 128;
+  if (!g1 && M <= 64 && !getenv("Q38_NOSPLIT")) {   // decode batch: split K so that ~160 workgroups stream the weights.
+    uint32_t kspl = 1;                              // The split depends on (N, K) only: a row's result is batch-invariant.
+    for (uint32_t d = 1; d <= K / 64; d++) if ((K / 64) % d == 0 && nt * d <= 192) kspl = d;
+    if (kspl > 1) {
+      a.part = P_part; a.kspl = kspl;
+      GB();
+      a.nfast = 1;   // grid x = N tile, y = the single M tile, z = K slice
+      hd_dispatch(q, gq_kernel(wt, 0), &a, sizeof a, nt, 1, kspl, 256, 1, 1);
+      GE();
+      struct { const float *p; uint32_t m, n, kspl, mode; float *y; uint32_t ldy; float *res; const float *inj; } r = { P_part, M, N, kspl, mode, y, ldy, res, inj };
+      if (prof_n >= 0) plabel = mklabel("splitK-reduce", N, K);
+      D(&k_gq_reduce, (N + 255) / 256, M, 256, &r, sizeof r);
+      return;
+    }
+  }
   if (nfast) D(gq_kernel(wt, small), nt, mt, 256, &a, sizeof a); else D(gq_kernel(wt, small), mt, nt, 256, &a, sizeof a);
 }
 static void gq8(const q8w *w, q8u x, float *y, uint32_t ldy, float *res, const float *inj, uint32_t M, uint32_t N, uint32_t K, uint32_t mode) {
@@ -502,7 +530,7 @@ static void gq8(const q8w *w, q8u x, float *y, uint32_t ldy, float *res, const f
 }
 // grouped (expert) GEMM over the na assignments: 64-row tiles then 16-row tiles
 static void gq_grouped(int wt, const void *w, const uint16_t *wd, q8u x, uint32_t div, float *y, uint32_t ldy, uint32_t N, uint32_t K, uint32_t na) {
-  gqa a = { w, wd, x.q, x.d, x.s, x.u, y, NULL, NULL, P_tl, P_ntl, P_off, P_lst, na, N, K, ldy, GE_STORE, div, 0 };
+  gqa a = { w, wd, x.q, x.d, x.s, x.u, y, NULL, NULL, P_tl, P_ntl, P_off, P_lst, na, N, K, ldy, GE_STORE, div, 0, NULL, 1 };
   GB();
   if (prof_n >= 0) plabel = mklabel(wt == WT_Q8 ? "moe-q8" : wt == WT_Q51 ? "moe-q51" : wt == WT_Q4K ? "moe-q4k" : "moe-q5k", N, K);
   if (g1) D(gq_kernel(wt, 0), na / 64 + Q38_NE, (N + 127) / 128, 256, &a, sizeof a);
@@ -514,6 +542,11 @@ static void gq_grouped(int wt, const void *w, const uint16_t *wd, q8u x, uint32_
   GE();
 }
 static void mvf_b(const float *w, const float *x, uint32_t ldx, float *y, uint32_t N, uint32_t K, uint32_t mode, uint32_t T) {
+  if (!g1 && T <= 64 && K == 2560) {   // decode batches: a wave holds one weight row, 8 tokens per workgroup row
+    struct { const float *w, *x; float *y; uint32_t n, k, mode, ldx, t; } a = { w, x, y, N, K, mode, ldx, T };
+    D(&k_mvf_m, (N + 7) / 8, (T + 7) / 8, 256, &a, sizeof a);
+    return;
+  }
   if (T > 4 && N >= 32) {   // tiled f32 GEMM (64 x 64 tiles); narrow outputs (N = 1 shared-expert gate) stay a wave per row
     struct { const float *w, *x; float *y; uint32_t t, n, k, ldx, mode; } a = { w, x, y, T, N, K, ldx, mode };
     D(&k_gemm_f32, (T + 63) / 64, (N + 63) / 64, 256, &a, sizeof a);
@@ -537,7 +570,7 @@ static void hc_mix_b(const float *nw, const q8w *down, const q8w *up, const floa
     gq8(down, P_xq, P_lo, Q38_HCR, NULL, NULL, T, Q38_HCR, Q38_HCD, GE_SILU4);
     quant_u(P_lo, P_loq, T * Q38_HCR);
     struct { gqa g; const float *res, *hsc, *nw; float *mixed; int8_t *q; float *d, *s, *u; } b =
-      { { up->qs, up->d, P_loq.q, P_loq.d, P_loq.s, P_loq.u, NULL, NULL, NULL, NULL, NULL, NULL, NULL, T, Q38_HCD, Q38_HCR, 0, GE_STORE, 1, 1 },
+      { { up->qs, up->d, P_loq.q, P_loq.d, P_loq.s, P_loq.u, NULL, NULL, NULL, NULL, NULL, NULL, NULL, T, Q38_HCD, Q38_HCR, 0, GE_STORE, 1, 1, NULL, 1 },
         P_res, P_hsc, nw, P_mixed, P_mq.q, P_mq.d, P_mq.s, P_mq.u };
     if (prof_n >= 0) plabel = mklabel("q8+hcmix", Q38_HCD, Q38_HCR);
     D(getenv("Q38_X_HC") ? &k_g2hcmix_x : &k_g2hcmix, Q38_HCD / 128, (T + 63) / 64, 256, &b, sizeof b);
@@ -613,7 +646,8 @@ static void moe_b(uint32_t il, uint32_t T) {
     D(&k_moe_comb_b, Q38_D / 256, T, 256, &a, sizeof a); }
 }
 static void ple_b(const uint32_t *toks, uint32_t pos0, uint32_t T) {
-  for (uint32_t t = 0; t < T; t++) ple_embed(toks, pos0 + t, P_emb + (size_t)t * Q38_D);
+  #pragma omp parallel for schedule(dynamic, 16)
+  for (uint32_t i = 0; i < T * Q38_PLE_NH; i++) ple_head(toks, pos0 + i / Q38_PLE_NH, i % Q38_PLE_NH, P_emb + (size_t)(i / Q38_PLE_NH) * Q38_D);
   quant_u(P_emb, P_embq, T * Q38_D);
   GB();
   gq8(&ple_key, P_embq, P_key, Q38_HCD, NULL, NULL, T, Q38_HCD, Q38_D, GE_STORE);
@@ -646,6 +680,120 @@ static void prefill_chunk(const uint32_t *toks, uint32_t pos0, uint32_t T) {
 }
 static void prefill(const uint32_t *toks, uint32_t pos0, uint32_t n) {
   for (uint32_t off = 0; off < n; off += PT) { prefill_chunk(toks, pos0 + off, n - off < PT ? n - off : PT); hd_finish(q); }
+}
+
+
+// ============================================================ sessions (independent sequences) + batched decode
+// A session owns its recurrent states, caches, n-gram history and token history; sess_use() points the single-sequence
+// globals at it (prefill / forward run unchanged). step() decodes the pending token of S sessions as S rows of the
+// batched kernels: GEMMs / MoE shared, per-row state through pointer tables.
+typedef struct { float *S[Q38_NL], *C[Q38_NL], *hist; _Float16 *kc[Q38_NL], *vc[Q38_NL]; uint32_t *toks; uint32_t pos, pend; } q38s;
+static q38s *SS; static uint32_t NSESS;
+static uint64_t *M_S, *M_C, *M_K, *M_V, *M_H; static uint32_t *M_pos, *M_tok; static float *M_lg;
+static size_t sess_bytes(void) {
+  return (size_t)36 * (Q38_GVH * 128 * 128 * 4 + Q38_GQKV * 3 * 4) + (size_t)12 * 2 * Q38_MAXCTX * 512 * 2 + (size_t)Q38_PLE_HIST * Q38_HCD * 4 + 65536;
+}
+static void sess_alloc(uint32_t n) {
+  SS = calloc(n, sizeof *SS); NSESS = n;
+  for (uint32_t i = 0; i < n; i++) {
+    hd_buf b; if (hd_alloc(dev, sess_bytes(), HD_MEM_CACHED, &b)) DIE("session %u state (%zu MiB)", i, sess_bytes() >> 20);
+    uint8_t *p = b.ptr;
+    for (uint32_t l = 0; l < Q38_NL; l++) {
+      if (q38_is_attn(l)) { SS[i].kc[l] = (_Float16 *)p; p += (size_t)Q38_MAXCTX * 512 * 2; SS[i].vc[l] = (_Float16 *)p; p += (size_t)Q38_MAXCTX * 512 * 2; }
+      else { SS[i].S[l] = (float *)p; p += (size_t)Q38_GVH * 128 * 128 * 4; SS[i].C[l] = (float *)p; p += (size_t)Q38_GQKV * 3 * 4; }
+    }
+    SS[i].hist = (float *)p;
+    SS[i].toks = malloc((size_t)Q38_MAXCTX * 4);
+  }
+  hd_buf tb; const size_t tsz = (size_t)Q38_NL * n * 8;
+  if (hd_alloc(dev, 4 * tsz + (size_t)n * 8 + (size_t)n * 8 + 4096, HD_MEM_UNCACHED, &tb)) DIE("session tables");
+  M_S = tb.ptr; M_C = M_S + (size_t)Q38_NL * n; M_K = M_C + (size_t)Q38_NL * n; M_V = M_K + (size_t)Q38_NL * n; M_H = M_V + (size_t)Q38_NL * n;
+  M_pos = (uint32_t *)(M_H + n); M_tok = M_pos + n;
+  M_lg = dalloc((size_t)n * Q38_V * 4);
+}
+static void sess_use(uint32_t i) {
+  for (uint32_t l = 0; l < Q38_NL; l++) { gS[l] = SS[i].S[l]; gC[l] = SS[i].C[l]; kc[l] = SS[i].kc[l]; vc[l] = SS[i].vc[l]; }
+  ple_hist = SS[i].hist;
+}
+static void sess_reset(uint32_t i) {
+  sess_use(i); reset_state(); SS[i].pos = 0;
+}
+// prompt: all but the last token through the prefill; the last one is the pending input of the next step
+static void sess_feed(uint32_t i, const uint32_t *tk, uint32_t n) {
+  sess_use(i);
+  memcpy(SS[i].toks + SS[i].pos, tk, (size_t)n * 4);
+  if (n > 1) { prefill(SS[i].toks, SS[i].pos, n - 1); }
+  SS[i].pos += n - 1; SS[i].pend = tk[n - 1];
+}
+static void forward_m(uint32_t S) {   // rows = sessions; P_tok, P_cs, P_emb, tables set by step()
+  { struct { const int8_t *qs; const uint16_t *d; const uint32_t *t; float *r; } a = { tok_embd.qs, tok_embd.d, P_tok, P_res }; D(&k_embed_b, S, 1, 256, &a, sizeof a); }
+  for (uint32_t il = 0; il < Q38_NL; il++) {
+    const layer *y = &L[il];
+    if (il == Q38_PLE_L) {
+      quant_u(P_emb, P_embq, S * Q38_D);
+      GB();
+      gq8(&ple_key, P_embq, P_key, Q38_HCD, NULL, NULL, S, Q38_HCD, Q38_D, GE_STORE);
+      gq8(&ple_val, P_embq, P_val, Q38_D, NULL, NULL, S, Q38_D, Q38_D, GE_STORE);
+      GE();
+      struct { const float *k, *v; float *r; const float *nk, *nq, *nc, *cw; const uint64_t *hp; const uint32_t *pos; } a =
+        { P_key, P_val, P_res, ple_nk, ple_nq, ple_nc, ple_cw, M_H, M_pos };
+      D(&k_ple_m, Q38_HC, S, 256, &a, sizeof a);
+    }
+    hc_mix_b(y->hca_norm, &y->hca_down, &y->hca_up, y->hca_inj, P_inj_a, S);
+    if (q38_is_attn(il)) {
+      GB();
+      gq8(&y->wq, P_mq, P_qf, Q38_AQF, NULL, NULL, S, Q38_AQF, Q38_D, GE_STORE);
+      gq8(&y->wk, P_mq, P_k, 512, NULL, NULL, S, 512, Q38_D, GE_STORE);
+      gq8(&y->wv, P_mq, P_v, 512, NULL, NULL, S, 512, Q38_D, GE_STORE);
+      GE();
+      { struct { const float *qf, *k, *v, *qn, *kn, *cs; float *qr; const uint64_t *kcp, *vcp; const uint32_t *pos; } a =
+          { P_qf, P_k, P_v, y->qn, y->kn, P_cs, P_qr, M_K + (size_t)il * NSESS, M_V + (size_t)il * NSESS, M_pos };
+        D(&k_aprep_m, Q38_AH + Q38_AKV, S, 256, &a, sizeof a); }
+      { struct { const float *qr; const uint64_t *kcp, *vcp; const float *qf; const uint32_t *pos; int8_t *oq; float *od, *os; } a =
+          { P_qr, M_K + (size_t)il * NSESS, M_V + (size_t)il * NSESS, P_qf, M_pos, P_oq.q, P_oq.d, P_oq.s };
+        D(&k_adec_m, Q38_AH, S, 256, &a, sizeof a); }
+      gq8(&y->wo, P_oq, NULL, 0, P_res, P_inj_a, S, Q38_D, Q38_AH * Q38_AHD, GE_RES);
+    } else {
+      GB();
+      gq8(&y->qkv, P_mq, P_qkv, Q38_GQKV, NULL, NULL, S, Q38_GQKV, Q38_D, GE_STORE);
+      gq8(&y->z, P_mq, P_z, Q38_GZ, NULL, NULL, S, Q38_GZ, Q38_D, GE_STORE);
+      mvf_b(y->alpha, P_mixed, Q38_D, P_al, Q38_GVH, Q38_D, EP_STORE, S);
+      mvf_b(y->beta, P_mixed, Q38_D, P_be, Q38_GVH, Q38_D, EP_STORE, S);
+      GE();
+      { struct { const float *x, *w; const uint64_t *st; float *cv; } a = { P_qkv, y->conv1d, M_C + (size_t)il * NSESS, P_cv };
+        D(&k_gconv_m, Q38_GQKV / 256, S, 256, &a, sizeof a); }
+      { struct { const float *cv, *al, *be, *dt, *A; const uint64_t *Sp; const float *z, *nw; int8_t *yq; float *yd, *ys; } a =
+          { P_cv, P_al, P_be, y->dt, y->A, M_S + (size_t)il * NSESS, P_z, y->ssm_norm, P_yq.q, P_yq.d, P_yq.s };
+        D(&k_grec_m, Q38_GVH, S, 256, &a, sizeof a); }
+      gq8(&y->ssm_out, P_yq, NULL, 0, P_res, P_inj_a, S, Q38_D, Q38_GZ, GE_RES);
+    }
+    hc_mix_b(y->hcf_norm, &y->hcf_down, &y->hcf_up, y->hcf_inj, P_inj_f, S);
+    moe_b(il, S);
+    if (prof_n < 0) hd_submit(q);
+  }
+  hc_mix_b(ohc_norm, &ohc_down, &ohc_up, NULL, NULL, S);
+  gq8(&lm_head, P_mq, M_lg, Q38_V, NULL, NULL, S, Q38_V, Q38_D, GE_STORE);
+  { struct { const float *l; uint32_t *t; } a = { M_lg, M_tok }; D(&k_argmax_m, S, 1, 1024, &a, sizeof a); }
+}
+// one greedy step for the sessions sid[0..S): feeds each pending token, leaves the next one pending
+static void step(const uint32_t *sid, uint32_t S) {
+  const float ts = powf(Q38_THETA, -2.0f / (float)Q38_AROT);
+  for (uint32_t r = 0; r < S; r++) {
+    q38s *e = &SS[sid[r]];
+    e->toks[e->pos] = e->pend;
+    P_tok[r] = e->pend; M_pos[r] = e->pos;
+    for (uint32_t i = 0; i < Q38_AROT / 2; i++) { const float th = (float)e->pos * powf(ts, (float)i); P_cs[r * 64 + i] = cosf(th); P_cs[r * 64 + 32 + i] = sinf(th); }
+    for (uint32_t l = 0; l < Q38_NL; l++) {
+      M_S[(size_t)l * NSESS + r] = (uint64_t)(uintptr_t)e->S[l]; M_C[(size_t)l * NSESS + r] = (uint64_t)(uintptr_t)e->C[l];
+      M_K[(size_t)l * NSESS + r] = (uint64_t)(uintptr_t)e->kc[l]; M_V[(size_t)l * NSESS + r] = (uint64_t)(uintptr_t)e->vc[l];
+    }
+    M_H[r] = (uint64_t)(uintptr_t)e->hist;
+  }
+  { const uint32_t *tk[64]; uint32_t ps[64];
+    for (uint32_t r = 0; r < S; r++) { tk[r] = SS[sid[r]].toks; ps[r] = SS[sid[r]].pos; }
+    ple_embed_rows(tk, ps, S, P_emb); }
+  forward_m(S); hd_finish(q);
+  for (uint32_t r = 0; r < S; r++) { q38s *e = &SS[sid[r]]; e->pos++; e->pend = M_tok[r]; }
 }
 
 // ============================================================ forward (one token)
@@ -790,7 +938,9 @@ int main(int argc, char **argv) {
     { &k_gscan, "k_gscan" }, { &k_gnorm_b, "k_gnorm_b" }, { &k_aprep_b, "k_aprep_b" }, { &k_adec_b, "k_adec_b" }, { &k_route_b, "k_route_b" },
     { &k_sort_count, "k_sort_count" }, { &k_sort_scan, "k_sort_scan" }, { &k_sort_scatter, "k_sort_scatter" }, { &k_moe_tiles, "k_moe_tiles" },
     { &k_moe_act_b, "k_moe_act_b" }, { &k_moe_comb_b, "k_moe_comb_b" }, { &k_ple_b1, "k_ple_b1" }, { &k_ple_b2, "k_ple_b2" }, { &k_ple_hist, "k_ple_hist" }, { &k_touch, "k_touch" }, { &k_gemm_f32, "k_gemm_f32" }, { &k_gl2_t, "k_gl2_t" },
-    { &k_g2q8, "k_g2q8" }, { &k_g2q51, "k_g2q51" }, { &k_g2q4k, "k_g2q4k" }, { &k_g2q5k, "k_g2q5k" }, { &k_attn_b, "k_attn_b" }, { &k_gscan2, "k_gscan2" }, { &k_attn_b_x1, "k_attn_b_x1" }, { &k_attn_b_x3, "k_attn_b_x3" }, { &k_hcnorm_inj, "k_hcnorm_inj" }, { &k_g2hcmix, "k_g2hcmix" }, { &k_g2hcmix_x, "k_g2hcmix_x" } };
+    { &k_g2q8, "k_g2q8" }, { &k_g2q51, "k_g2q51" }, { &k_g2q4k, "k_g2q4k" }, { &k_g2q5k, "k_g2q5k" }, { &k_attn_b, "k_attn_b" }, { &k_gscan2, "k_gscan2" }, { &k_attn_b_x1, "k_attn_b_x1" }, { &k_attn_b_x3, "k_attn_b_x3" }, { &k_hcnorm_inj, "k_hcnorm_inj" }, { &k_g2hcmix, "k_g2hcmix" }, { &k_g2hcmix_x, "k_g2hcmix_x" },
+    { &k_gconv_m, "k_gconv_m" }, { &k_grec_m, "k_grec_m" }, { &k_aprep_m, "k_aprep_m" }, { &k_adec_m, "k_adec_m" }, { &k_ple_m, "k_ple_m" },
+    { &k_argmax_m, "k_argmax_m" }, { &k_gq_reduce, "k_gq_reduce" }, { &k_mvf_m, "k_mvf_m" } };
   for (size_t i = 0; i < sizeof ks / sizeof *ks; i++) if (hd_kernel_get(code, ks[i].n, ks[i].k)) DIE("kernel %s missing", ks[i].n);
   { const hd_buf b[5] = { wbuf, arena, hostbuf, phostbuf, *hd_code_mem(code) }; hd_probe(q, &k_touch, b, 5); }
 
@@ -837,6 +987,40 @@ int main(int argc, char **argv) {
       fprintf(stderr, "prefill %u tok: %.1f ms -> %.1f tok/s | res hash %016lx\n", n, (b - a) * 1e3, n / (b - a), (unsigned long)hh);
       if (prof) prof_report();
     }
+    return 0;
+  }
+  if (getenv("Q38_MS")) {   // Q38_MS=S: S sessions with prompts cut from the given tokens, n_gen batched greedy steps
+    const uint32_t S = (uint32_t)atoi(getenv("Q38_MS")), ng = (uint32_t)atoi(argv[3]), np = (uint32_t)(argc - 4);
+    sess_alloc(S);
+    static uint32_t pool[Q38_MAXCTX]; for (uint32_t i = 0; i < np && i < Q38_MAXCTX; i++) pool[i] = (uint32_t)atoi(argv[4 + i]);
+    static uint32_t sid[64]; static uint32_t outs[64][512];
+    const double t0 = now();
+    for (uint32_t i = 0; i < S; i++) {   // prompt i: pool[i % 7 ..] of length 16 + 8 (i % 5)
+      const uint32_t off = i % 7, len = 16 + 8 * (i % 5) < np - off ? 16 + 8 * (i % 5) : np - off;
+      sess_reset(i); sess_feed(i, pool + off, len); sid[i] = i;
+    }
+    hd_finish(q);
+    const double t1 = now();
+    for (uint32_t k = 0; k < ng && k < 512; k++) {
+      const int prof = getenv("Q38_PROF") && k + 1 == ng;
+      if (prof) prof_start();
+      step(sid, S); for (uint32_t i = 0; i < S; i++) outs[i][k] = SS[i].pend;
+      if (prof) prof_report();
+    }
+    const double t2 = now();
+    fprintf(stderr, "MS %u sessions: prompts %.1f ms | %u steps %.1f ms -> %.1f tok/s aggregate (%.1f ms / step)\n", S, (t1 - t0) * 1e3, ng,
+            (t2 - t1) * 1e3, S * ng / (t2 - t1), (t2 - t1) * 1e3 / ng);
+    if (getenv("Q38_MS_CHECK")) {   // batch invariance: sessions 0, S/2, S-1 alone (S = 1 batched steps) give the same tokens
+      const uint32_t chk[3] = { 0, S / 2, S - 1 };
+      for (int c = 0; c < 3; c++) {
+        const uint32_t i = chk[c], off = i % 7, len = 16 + 8 * (i % 5) < np - off ? 16 + 8 * (i % 5) : np - off;
+        sess_reset(i); sess_feed(i, pool + off, len);
+        uint32_t one = i, same = 1;
+        for (uint32_t k = 0; k < ng && k < 512; k++) { step(&one, 1); if (SS[i].pend != outs[i][k]) { same = 0; fprintf(stderr, "session %u differs at step %u\n", i, k); break; } }
+        fprintf(stderr, "session %u alone: %s\n", i, same ? "same tokens" : "DIFFERENT");
+      }
+    }
+    if (getenv("Q38_MS_PRINT")) for (uint32_t i = 0; i < S; i++) { printf("s%u:", i); for (uint32_t k = 0; k < ng && k < 512; k++) printf(" %u", outs[i][k]); printf("\n"); }
     return 0;
   }
   if (getenv("Q38_TG")) {   // decode profile of one token after a short context
