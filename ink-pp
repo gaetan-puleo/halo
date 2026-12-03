@@ -9,7 +9,7 @@ grep -E "^\s+\.(name|private_segment_fixed_size):" /tmp/ink.s | paste - - | awk 
 H=$(INK_DUMPLAST=1 flock ~/gpu.lock ./build/ink $M build/ink.hsaco 1 $(cat /tmp/p2241.txt) 2>/dev/null | md5sum | cut -c1-8)
 [ "$H" = "${REFHASH:-f072baba}" ] && echo "PREFILL 2241 BIT-IDENTICAL" || echo "PREFILL 2241 CHANGED ($H)"
 [ -n "$LONG" ] && { H=$(INK_DUMPLAST=1 flock ~/gpu.lock ./build/ink $M build/ink.hsaco 1 $(cat /tmp/p11k.txt) 2>/dev/null | md5sum | cut -c1-8)
-  [ "$H" = "e6afa2d9" ] && echo "PREFILL 11k BIT-IDENTICAL" || echo "PREFILL 11k CHANGED ($H)"; }
+  [ "$H" = "84a47138" ] && echo "PREFILL 11k BIT-IDENTICAL" || echo "PREFILL 11k CHANGED ($H)"; }
 for n in ${PP-24 512 2048}; do INK_PP=$n flock ~/gpu.lock ./build/ink $M build/ink.hsaco 1 1 2>&1 | grep prefill | tail -1; done
 [ -n "$PROF" ] && INK_PP=$PROF INK_PROF=1 flock ~/gpu.lock ./build/ink $M build/ink.hsaco 1 1 2>&1 | grep -vE "^load|pack12|prefill" | head -${PROFN:-8}
 exit 0

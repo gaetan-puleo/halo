@@ -1009,14 +1009,16 @@ struct moemm_args { const void *W; const f32 *escale; const u32 *off, *lst, *tl,
 // GU (gate_up of an NVFP4 layer): the tile holds BN/2 gate columns and the matching BN/2 up columns (B rows
 // g0 + r and FF + g0 + r, g0 = bidy() * BN/2), and the epilogue applies SITU and the q8 quantization of the next GEMM's
 // input (same expressions as k_situ_b and k_q8): the f32 gate_up and activation arrays are never written.
-template <int NV, int BM, int BN, int NT, int GU = 0>
+template <int NV, int BM, int BN, int NT, int GU = 0, int EXP = 0, int DB = 0>
 HD_DEV void moe_mm(const moemm_args &a) {
   constexpr u32 BK = 64, LD = BK + 8, WN = BN / 32, WM = (NT / 32) / WN, MI = BM / (16 * WM), MP = MI < 2 ? MI : 2;
   constexpr u32 AT = BM >= 128 ? 2 : 4, AV = 64 / AT;        // A loader: AT threads per row, AV values each
   constexpr u32 BT = 256 / BN, BV = 64 / BT, BS = BV / 16;   // B loader: BT threads per row, BV values (BS sub-blocks) each (first 256 threads)
-  HD_SHARED u16 AB[(BM + BN) * LD];
-  u16 *const As = AB, *const Bs = AB + BM * LD;
-  HD_SHARED f32 Xs[BM][2];
+  // DB: two staging tiles; block k + 1 is stored while block k is read, one barrier per K block instead of two
+  HD_SHARED u16 AB[(DB ? 2 : 1) * (BM + BN) * LD];
+  u16 *As = AB, *Bs = AB + BM * LD;
+  HD_SHARED f32 Xs2[DB ? 2 : 1][BM][2];
+  f32 (*Xs)[2] = Xs2[0];
   HD_SHARED u32 rows[BM];
   if (bid() >= a.ntl[0]) return;
   const u32 tv = a.tl[bid()], e = tv >> 16, m0 = tv & 0xffff;
@@ -1058,57 +1060,83 @@ HD_DEV void moe_mm(const moemm_args &a) {
     }
   };
   load(0);
-  for (u32 k0 = 0; k0 < a.K; k0 += BK) {
-    u32 ap[AV / 2], bp[BV / 2];
-    const f32 xs_now = xsv;
-    if constexpr (NV) {
-      if (aon)
-        for (u32 c = 0; c < AV / 16; c++)
-          for (u32 b = 0; b < 4; b++) {
-            const i32 d = ra_q[c][b];
-            const f16 h0 = (f16)(f32)(i8)(d), h1 = (f16)(f32)(i8)(d >> 8), h2 = (f16)(f32)(i8)(d >> 16), h3 = (f16)(f32)(i8)(d >> 24);
-            ap[c * 8 + b * 2] = (u32)__builtin_bit_cast(u16, h0) | ((u32)__builtin_bit_cast(u16, h1) << 16);
-            ap[c * 8 + b * 2 + 1] = (u32)__builtin_bit_cast(u16, h2) | ((u32)__builtin_bit_cast(u16, h3) << 16);
-          }
-      for (u32 sb = 0; sb < BS; sb++) {
-        const u32 q0 = rb_q[sb][0], q1 = rb_q[sb][1];
-        // f16 bits of the sub-block scale ue4m3(x) / 2 = (8 + m) 2^(e-11), or m 2^-10 when e == 0 (exact in f16)
-        const u32 x = rb_s[sb], e4 = (x >> 3) & 15u, m3 = x & 7u;
-        u32 s16 = e4 ? (((e4 + 7u) << 10) | (m3 << 7)) : (u32)__builtin_bit_cast(u16, (f16)((f32)m3 * (1.0f / 1024.0f)));
-        if (x == 0x7Fu || !bv) s16 = 0;
-        const u32 t16 = (u32)__builtin_bit_cast(u16, (f16)(__builtin_bit_cast(f16, (u16)s16) * (f16)3.0f));   // 3 s, exact
-        // weight = fp4 magnitude {0,1,2,3,4,6,8,12} x s = {0, s, 2s, 3s, 4s, 2(3s), 8s, 4(3s)}: s or 3s with an exponent bump.
-        // Byte tables indexed by the 3-bit magnitude (low byte, high byte), looked up with v_perm: no multiply per weight.
-        const u32 nz = s16 ? 0xffffffffu : 0u;
-        const u32 sl = s16 & 0xffu, sh = s16 >> 8, tl = t16 & 0xffu, th = t16 >> 8;
-        const u32 LBlo = sl * 0x00010100u + tl * 0x01000000u, LBhi = sl * 0x00010001u + tl * 0x01000100u;
-        const u32 HBlo = (sh * 0x00010100u + th * 0x01000000u + 0x00040000u) & nz, HBhi = (sh * 0x00010001u + th * 0x01000100u + 0x080C0408u) & nz;
-        // element j (0..7) = low nibble of byte j, element j+8 = high nibble of byte j
-        const u32 srcs[4] = { q0 & 0x0f0f0f0fu, q1 & 0x0f0f0f0fu, (q0 >> 4) & 0x0f0f0f0fu, (q1 >> 4) & 0x0f0f0f0fu };   // elements 0-3, 4-7, 8-11, 12-15
-        for (u32 c = 0; c < 4; c++) {
-          const u32 mag = srcs[c] & 0x07070707u, sg = (srcs[c] & 0x08080808u) << 4;
-          const u32 lob = __builtin_amdgcn_perm(LBhi, LBlo, mag), hib = __builtin_amdgcn_perm(HBhi, HBlo, mag) | sg;
-          bp[sb * 8 + c * 2] = __builtin_amdgcn_perm(hib, lob, 0x05010400u);       // f16 pairs: [lo0 hi0 lo1 hi1]
-          bp[sb * 8 + c * 2 + 1] = __builtin_amdgcn_perm(hib, lob, 0x07030602u);   //            [lo2 hi2 lo3 hi3]
+  u32 ap[AV / 2], bp[BV / 2];
+  auto decode = [&]() {
+  if constexpr (EXP & 4) {
+    for (u32 c = 0; c < AV / 2; c++) ap[c] = (u32)ra_q[c / 8][c % 4];
+    for (u32 c = 0; c < BV / 2; c++) bp[c] = rb_q[c / 8][c % 2];
+  } else if constexpr (NV) {
+    if (aon)
+      for (u32 c = 0; c < AV / 16; c++)
+        for (u32 b = 0; b < 4; b++) {
+          const i32 d = ra_q[c][b];
+          const f16 h0 = (f16)(f32)(i8)(d), h1 = (f16)(f32)(i8)(d >> 8), h2 = (f16)(f32)(i8)(d >> 16), h3 = (f16)(f32)(i8)(d >> 24);
+          ap[c * 8 + b * 2] = (u32)__builtin_bit_cast(u16, h0) | ((u32)__builtin_bit_cast(u16, h1) << 16);
+          ap[c * 8 + b * 2 + 1] = (u32)__builtin_bit_cast(u16, h2) | ((u32)__builtin_bit_cast(u16, h3) << 16);
         }
+    for (u32 sb = 0; sb < BS; sb++) {
+      const u32 q0 = rb_q[sb][0], q1 = rb_q[sb][1];
+      // f16 bits of the sub-block scale ue4m3(x) / 2 = (8 + m) 2^(e-11), or m 2^-10 when e == 0 (exact in f16)
+      const u32 x = rb_s[sb], e4 = (x >> 3) & 15u, m3 = x & 7u;
+      u32 s16 = e4 ? (((e4 + 7u) << 10) | (m3 << 7)) : (u32)__builtin_bit_cast(u16, (f16)((f32)m3 * (1.0f / 1024.0f)));
+      if (x == 0x7Fu || !bv) s16 = 0;
+      const u32 t16 = (u32)__builtin_bit_cast(u16, (f16)(__builtin_bit_cast(f16, (u16)s16) * (f16)3.0f));   // 3 s, exact
+      // weight = fp4 magnitude {0,1,2,3,4,6,8,12} x s = {0, s, 2s, 3s, 4s, 2(3s), 8s, 4(3s)}: s or 3s with an exponent bump.
+      // Byte tables indexed by the 3-bit magnitude (low byte, high byte), looked up with v_perm: no multiply per weight.
+      const u32 nz = s16 ? 0xffffffffu : 0u;
+      const u32 sl = s16 & 0xffu, sh = s16 >> 8, tl = t16 & 0xffu, th = t16 >> 8;
+      const u32 LBlo = sl * 0x00010100u + tl * 0x01000000u, LBhi = sl * 0x00010001u + tl * 0x01000100u;
+      const u32 HBlo = (sh * 0x00010100u + th * 0x01000000u + 0x00040000u) & nz, HBhi = (sh * 0x00010001u + th * 0x01000100u + 0x080C0408u) & nz;
+      // element j (0..7) = low nibble of byte j, element j+8 = high nibble of byte j
+      const u32 srcs[4] = { q0 & 0x0f0f0f0fu, q1 & 0x0f0f0f0fu, (q0 >> 4) & 0x0f0f0f0fu, (q1 >> 4) & 0x0f0f0f0fu };   // elements 0-3, 4-7, 8-11, 12-15
+      for (u32 c = 0; c < 4; c++) {
+        const u32 mag = srcs[c] & 0x07070707u, sg = (srcs[c] & 0x08080808u) << 4;
+        const u32 lob = __builtin_amdgcn_perm(LBhi, LBlo, mag), hib = __builtin_amdgcn_perm(HBhi, HBlo, mag) | sg;
+        bp[sb * 8 + c * 2] = __builtin_amdgcn_perm(hib, lob, 0x05010400u);       // f16 pairs: [lo0 hi0 lo1 hi1]
+        bp[sb * 8 + c * 2 + 1] = __builtin_amdgcn_perm(hib, lob, 0x07030602u);   //            [lo2 hi2 lo3 hi3]
       }
-    } else {
-      if (aon)
-        for (u32 b = 0; b < AV / 4; b++) {
-          const f32x4 v = ra_f[b];
-          ap[b * 2] = f2bf(v.x) | (f2bf(v.y) << 16);
-          ap[b * 2 + 1] = f2bf(v.z) | (f2bf(v.w) << 16);
-        }
-      for (u32 b = 0; b < BV / 8; b++) { bp[b * 4] = rb_w[b].x; bp[b * 4 + 1] = rb_w[b].y; bp[b * 4 + 2] = rb_w[b].z; bp[b * 4 + 3] = rb_w[b].w; }
     }
-    sync();
-    if (NV && t < BM * 2) Xs[t / 2][t % 2] = xs_now;
-    if (aon) for (u32 c = 0; c < AV / 8; c++) *(u32x4 *)(As + ar * LD + ac + c * 8) = (u32x4){ap[c * 4], ap[c * 4 + 1], ap[c * 4 + 2], ap[c * 4 + 3]};
-    if (bon) for (u32 b = 0; b < BV / 8; b++) *(u32x4 *)(Bs + br * LD + bc + b * 8) = (u32x4){bp[b * 4], bp[b * 4 + 1], bp[b * 4 + 2], bp[b * 4 + 3]};
-    sync();
-    if (k0 + BK < a.K) load(k0 + BK);
+  } else {
+    if (aon)
+      for (u32 b = 0; b < AV / 4; b++) {
+        const f32x4 v = ra_f[b];
+        ap[b * 2] = f2bf(v.x) | (f2bf(v.y) << 16);
+        ap[b * 2 + 1] = f2bf(v.z) | (f2bf(v.w) << 16);
+      }
+    for (u32 b = 0; b < BV / 8; b++) { bp[b * 4] = rb_w[b].x; bp[b * 4 + 1] = rb_w[b].y; bp[b * 4 + 2] = rb_w[b].z; bp[b * 4 + 3] = rb_w[b].w; }
+  }
+  };
+  auto stage = [&](u32 buf) {   // staged block -> LDS tile buf
+    u16 *const A_ = AB + buf * (BM + BN) * LD, *const B_ = A_ + BM * LD;
+    if (NV && t < BM * 2) Xs2[buf][t / 2][t % 2] = xsv;
+    if (aon) for (u32 c = 0; c < AV / 8; c++) *(u32x4 *)(A_ + ar * LD + ac + c * 8) = (u32x4){ap[c * 4], ap[c * 4 + 1], ap[c * 4 + 2], ap[c * 4 + 3]};
+    if (bon) for (u32 b = 0; b < BV / 8; b++) *(u32x4 *)(B_ + br * LD + bc + b * 8) = (u32x4){bp[b * 4], bp[b * 4 + 1], bp[b * 4 + 2], bp[b * 4 + 3]};
+  };
+  if constexpr (DB) { decode(); stage(0); if (BK < a.K) load(BK); }
+  for (u32 k0 = 0; k0 < a.K; k0 += BK) {
+    if constexpr (DB) {
+      const u32 kb = k0 / BK;
+      if (k0 + BK < a.K) decode();
+      sync();   // block k0 is in tile kb & 1, nobody reads the other tile any more
+      if (k0 + BK < a.K) stage((kb + 1) & 1);
+      if (!(EXP & 8) && k0 + 2 * BK < a.K) load(k0 + 2 * BK);
+      As = AB + (kb & 1) * (BM + BN) * LD; Bs = As + BM * LD; Xs = Xs2[kb & 1];
+    } else {
+      decode();
+      sync();
+      stage(0);
+      sync();
+      if (!(EXP & 8) && k0 + BK < a.K) load(k0 + BK);
+    }
     const u32 mrow = wm * (MI * 16);
-    if constexpr (NV) {
+    if constexpr (EXP & 2) { } else if constexpr (EXP & 1) {
+      for (u32 kk = 0; kk < BK; kk += 16) {
+        i32x8 fa[MI], fb[2];
+        for (u32 i = 0; i < MI; i++) fa[i] = *(const i32x8 *)(As + (mrow + i * 16 + (l & 15)) * LD + kk);
+        for (u32 j = 0; j < 2; j++) fb[j] = *(const i32x8 *)(Bs + (wn * 32 + j * 16 + (l & 15)) * LD + kk);
+        for (u32 i = 0; i < MI; i++) for (u32 j = 0; j < 2; j++) acc[i][j] = wmma_f16(fa[i], fb[j], acc[i][j]);
+      }
+    } else if constexpr (NV) {
       for (u32 h = 0; h < 2; h++)     // two 32-wide q8 blocks
         for (u32 i0 = 0; i0 < MI; i0 += MP) {   // at most two A fragments at a time (VGPR budget)
           v8f part[MP][2];
@@ -1181,6 +1209,14 @@ HD_KERNEL HD_BLOCK(256) void k_moe_mm_nv16(moemm_args a) { moe_mm<1, 16, 256, 25
 HD_KERNEL HD_BLOCK(256) void k_moe_mm_bf16(moemm_args a) { moe_mm<0, 16, 256, 256>(a); }
 HD_KERNEL HD_BLOCK(256) void k_moe_gu_nv(moemm_args a) { moe_mm<1, 64, 128, 256, 1>(a); }
 HD_KERNEL HD_BLOCK(256) void k_moe_gu_nv16(moemm_args a) { moe_mm<1, 16, 256, 256, 1>(a); }
+HD_KERNEL HD_BLOCK(256) void k_mmx1(moemm_args a) { moe_mm<1, 64, 128, 256, 0, 1>(a); }
+HD_KERNEL HD_BLOCK(256) void k_mmx2(moemm_args a) { moe_mm<1, 64, 128, 256, 0, 2>(a); }
+HD_KERNEL HD_BLOCK(256) void k_mmx4(moemm_args a) { moe_mm<1, 64, 128, 256, 0, 4>(a); }
+HD_KERNEL HD_BLOCK(256) void k_mmx5(moemm_args a) { moe_mm<1, 64, 128, 256, 0, 5>(a); }
+HD_KERNEL HD_BLOCK(256) void k_mmx8(moemm_args a) { moe_mm<1, 64, 128, 256, 0, 8>(a); }
+HD_KERNEL HD_BLOCK(256) void k_mmx14(moemm_args a) { moe_mm<1, 64, 128, 256, 0, 14>(a); }
+HD_KERNEL HD_BLOCK(256) void k_mmxd(moemm_args a) { moe_mm<1, 64, 128, 256, 0, 0, 1>(a); }
+HD_KERNEL HD_BLOCK(256) void k_mmxd2(moemm_args a) { moe_mm<1, 64, 128, 256, 0, 2, 1>(a); }
 // (128-row tiles: moe_mm<1, 128, 128, 256> needs more VGPRs than the compiler manages without scratch)
 
 // ======================================================================== flash attention (prefill), WMMA f16

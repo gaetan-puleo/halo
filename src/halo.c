@@ -552,13 +552,21 @@ void hd_reexec(void) {
   const char *c = getenv("HALO_REEXEC");
   const int n = c ? atoi(c) : 0;
   if (n >= 100 || getenv("HALO_NO_REEXEC")) return;
-  char buf[65536]; int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+  int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);   // the whole command line, any length / argument count
   if (fd < 0) return;
-  const ssize_t k = read(fd, buf, sizeof buf - 1); close(fd);
-  if (k <= 0) return;
+  size_t cap = 1 << 16, k = 0; char *buf = malloc(cap);
+  for (;;) {
+    const ssize_t r = read(fd, buf + k, cap - k - 1);
+    if (r <= 0) break;
+    k += (size_t)r;
+    if (k + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
+  }
+  close(fd);
+  if (!k) return;
   buf[k] = 0;
-  static char *av[4096]; int na = 0;
-  for (char *p = buf; p < buf + k && na < 4095; p += strlen(p) + 1) av[na++] = p;
+  size_t na = 0, nc = 0; for (size_t i = 0; i < k; i++) nc += buf[i] == 0;
+  char **av = malloc((nc + 2) * sizeof *av);
+  for (char *p = buf; p < buf + k; p += strlen(p) + 1) av[na++] = p;
   av[na] = NULL;
   char v[16]; snprintf(v, sizeof v, "%d", n + 1); setenv("HALO_REEXEC", v, 1);
   if (getenv("HALO_DEBUG")) fprintf(stderr, "halo: queue faulted at start, re-exec %d\n", n + 1);

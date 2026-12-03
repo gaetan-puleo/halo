@@ -68,7 +68,7 @@ static const gtensor *gt(gguf *g, const char *fmt, ...) {
 }
 
 // ============================================================ device memory
-static hd_dev *dev;
+static hd_dev *dev; static hd_code *g_code;
 static hd_queue *q;
 static hd_buf arena; static size_t arena_off;
 static uint8_t *wbase;   // model data section copied into the arena
@@ -716,7 +716,9 @@ static float *visit_b(uint32_t il, uint32_t slot, uint32_t ip, float *cur, blist
         GB(); D(&k_moe_gu_nv, mt, INK_FF / 64, 256, &a_, sizeof a_);
         a_.tl = P_tl16; a_.ntl = P_ntl16; D(&k_moe_gu_nv16, mt16, INK_FF / 128, 256, &a_, sizeof a_); GE();
       }
-      MOE_MM(&k_moe_mm_nv, &k_moe_mm_nv16, y->dn, y->dn_s, P_xq2, P_xd2, P_dn, INK_D, INK_FF, 0);
+      static hd_kernel kx, *kxp; if (!kxp) { kxp = &k_moe_mm_nv; if (getenv("INK_MMX")) { char nm[32]; snprintf(nm, 32, "k_mmx%s", getenv("INK_MMX")); if (hd_kernel_get(g_code, nm, &kx)) DIE("mmx"); kxp = &kx; } }
+      { mma a_ = { y->dn, y->dn_s, P_off, P_lst, P_tl, P_ntl, P_xq2, P_xd2, P_dn, INK_D, INK_FF, 0, NULL, NULL }; GB(); D(kxp, mt, INK_D / 128, 256, &a_, sizeof a_);
+        a_.tl = P_tl16; a_.ntl = P_ntl16; D(&k_moe_mm_nv16, mt16, INK_D / 256, 256, &a_, sizeof a_); GE(); }
     }
   }
   conv_v(NULL, 0, y->fconv, NULL, slot, INK_CS_F, out, INK_D, 1, P_dn, P_ew, ffn_inp);   // combine + conv + residual
@@ -1084,7 +1086,7 @@ int main(int argc, char **argv) {
   hd_buf ub; if (hd_alloc(dev, 4096, HD_MEM_UNCACHED, &ub)) DIE("ub"); tokb = ub.ptr; outtok = tokb + 16;
   prefill_alloc();
 
-  hd_code *code = hd_load(dev, argv[2]);
+  hd_code *code = hd_load(dev, argv[2]); g_code = code;
   struct { hd_kernel *k; const char *n; } ks[] = {
     { &k_embed, "k_embed" }, { &k_rmsnorm, "k_rmsnorm" }, { &k_mix, "k_mix" }, { &k_control, "k_control" }, { &k_mv_bf16, "k_mv_bf16" },
     { &k_mv_f32, "k_mv_f32" }, { &k_conv, "k_conv" }, { &k_prep, "k_prep" }, { &k_attn, "k_attn" }, { &k_gate, "k_gate" }, { &k_add, "k_add" },
