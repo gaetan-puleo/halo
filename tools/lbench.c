@@ -55,13 +55,13 @@ int main(int argc, char **argv) {
     printf("\n");
   }
   // barriers: SIMD cycles per iteration (16 WMMAs = 512 cycles)
-  const struct { int sz, nt; } bc[] = { {35840, 96}, {16384, 96}, {16384, 32}, {35840, 192}, {63488, 192} };
-  for (unsigned ci = 0; ci < 5; ci++) {
+  const struct { int sz, nt; } bc[] = { {12288, 96}, {16384, 96}, {20480, 96}, {21504, 96}, {24576, 96}, {28672, 96}, {31744, 96}, {32768, 96}, {35840, 96}, {43008, 96}, {63488, 96}, {16384, 32}, {21504, 192}, {32768, 192}, {35840, 192}, {63488, 192} };
+  for (unsigned ci = 0; ci < 16; ci++) {
     printf("barriers, LDS %5d, %3d threads:", bc[ci].sz, bc[ci].nt);
     for (int m = 9; m < 13; m++) {
       char nm[64]; snprintf(nm, sizeof nm, "k_lb%d_%d_%d", m, bc[ci].sz, bc[ci].nt);
       hd_kernel k; if (hd_kernel_get(c, nm, &k)) return 1;
-      const uint32_t nwg = 4096, iters = 256;
+      const uint32_t nwg = getenv("LB_NWG") ? (uint32_t)atoi(getenv("LB_NWG")) : 4096, iters = 256;
       struct { uint32_t *out; uint32_t iters, stride, half, woff; } a = { ob.ptr, iters, 272, 0, 5008 };
       hd_dispatch(q, &k, &a, sizeof a, nwg, 1, 1, bc[ci].nt, 1, 1); hd_finish(q);
       const double t0 = now();

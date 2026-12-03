@@ -64,3 +64,4 @@ template <int MODE, int SZ, int NT> HD_DEV void lb_body(lb_args a) {
 #define LB(M, SZ, NT) HD_KERNEL HD_BLOCK(NT) void k_lb##M##_##SZ##_##NT(lb_args a) { lb_body<M, SZ, NT>(a); }
 #define LBS(SZ, NT) LB(0, SZ, NT) LB(1, SZ, NT) LB(2, SZ, NT) LB(3, SZ, NT) LB(4, SZ, NT) LB(5, SZ, NT) LB(6, SZ, NT) LB(7, SZ, NT) LB(8, SZ, NT) LB(9, SZ, NT) LB(10, SZ, NT) LB(11, SZ, NT) LB(12, SZ, NT)
 LBS(35840, 96) LBS(16384, 96) LBS(16384, 32) LBS(35840, 192) LBS(63488, 192)
+LBS(32768, 96) LBS(31744, 96) LBS(28672, 96) LBS(24576, 96) LBS(21504, 96) LBS(20480, 96) LBS(12288, 96) LBS(43008, 96) LBS(63488, 96) LBS(32768, 192) LBS(21504, 192)

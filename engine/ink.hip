@@ -1291,12 +1291,26 @@ struct fab_args { const f32 *q, *table; const f16 *kc, *vc; f32 *out; u32 pos0, 
 #ifndef FA_X
 #define FA_X 0
 #endif
+#ifndef FA_FM
+#define FA_FM 1
+#endif
 template <int DG> HD_DEV void fa_body(fab_args a) {
-  constexpr u32 BQ = 16, BK = 32, D = INK_HD, LDQ = D + 8, LDK = D + 8, LDV = BK + 8, LDP = BK + 8;
-  HD_SHARED u16 Qs[3][BQ * LDQ];
-  HD_SHARED u16 Ks[BK * LDK];
-  HD_SHARED u16 VTs[D * LDV];
-  HD_SHARED u16 Ps[3][BQ * LDP];
+  constexpr u32 BQ = 16, BK = 32, D = INK_HD;
+  constexpr bool FM = FA_FM;
+  // LDS: 31824 bytes. Two workgroups fit in the 64 KB of a compute unit only up to 32768 bytes each (with the padded
+  // rows this kernel had 35840: one workgroup = 3 waves per compute unit). The LDS serves the lanes of an access one
+  // after the other when their addresses are equal modulo 256 bytes, so the 16 rows a WMMA fragment reads must differ
+  // modulo 256 without a padding per row: everything is stored as 32-byte blocks (16 f16 of one row), the blocks of
+  // even rows in the first half of the LDS and those of odd rows in the second half, which starts at 16 modulo 32;
+  // within a half the 8 rows of a fragment are 8 consecutive blocks. Block index within a half:
+  //   Q  (head w, row r, 16 dims c)      w * 64 + c * 8 + r / 2
+  //   K  (key k, 16 dims c)              192 + c * 16 + k / 2
+  //   V^T (dim d, 16 keys kc)            320 + kc * 65 + d / 2   (65: the two key halves of a V^T store differ mod 256)
+  //   P  (head w, row r, 16 keys kc)     449 + w * 16 + kc * 8 + r / 2
+  constexpr u32 LH = 497, LO = LH * 32 + 16, LQ = 0, LK = 192, LV = 320, LP = 449;
+  HD_SHARED u32x4 LS[(LO + LH * 32) / 16];
+  u8 *const lsb = (u8 *)LS;
+  auto blk = [&](u32 idx, u32 odd) { return lsb + odd * LO + idx * 32; };
   const u32 g = bidy(), t = tid(), w = t / 32, l = lane(), h = g * 3 + w;
   const u32 q0 = bid() * BQ;
   const u32 qlast = (q0 + BQ < a.T ? q0 + BQ : a.T) - 1;
@@ -1305,7 +1319,7 @@ template <int DG> HD_DEV void fa_body(fab_args a) {
     const u32 r = e / (D / 4), c = (e % (D / 4)) * 4;
     f32x4 v = {0, 0, 0, 0};
     if (q0 + r < a.T) v = *(const f32x4 *)(a.q + (u64)(q0 + r) * INK_QD + h * D + c);
-    u16 *d = Qs[w] + r * LDQ + c;
+    u16 *d = (u16 *)blk(LQ + w * 64 + (c / 16) * 8 + r / 2, r & 1) + c % 16;
     d[0] = __builtin_bit_cast(u16, (f16)v.x); d[1] = __builtin_bit_cast(u16, (f16)v.y);
     d[2] = __builtin_bit_cast(u16, (f16)v.z); d[3] = __builtin_bit_cast(u16, (f16)v.w);
   }
@@ -1344,10 +1358,10 @@ template <int DG> HD_DEV void fa_body(fab_args a) {
     for (u32 i = 0; i < NS; i++) {   // K rows and V^T
       const u32 e = t + i * 96, kr = e % BK, c = (e / BK) * 8;
       if (e < BK * (D / 8)) {
-        if (!(FA_X & 128) || k0 == klo) *(u32x4 *)(Ks + kr * LDK + c) = rk[i];
+        if (!(FA_X & 128) || k0 == klo) *(u32x4 *)(blk(LK + (c / 16) * 16 + kr / 2, kr & 1) + (c % 16) * 2) = rk[i];
         if (!(FA_X & 64) || k0 == klo) {
           #pragma unroll
-          for (u32 i2 = 0; i2 < 8; i2++) VTs[(c + i2) * LDV + kr] = (u16)(rv[i][i2 / 2] >> (16 * (i2 & 1)));
+          for (u32 i2 = 0; i2 < 8; i2++) ((u16 *)blk(LV + (kr / 16) * 65 + (c + i2) / 2, i2 & 1))[kr % 16] = (u16)(rv[i][i2 / 2] >> (16 * (i2 & 1)));
         }
       }
     }
@@ -1357,10 +1371,10 @@ template <int DG> HD_DEV void fa_body(fab_args a) {
     i32x8 xa = fin(o[0]), xb = fin(o[1]);
     for (u32 d0 = 0; d0 < D; d0 += 16) {
       i32x8 fa = xa;
-      if (!(FA_X & 4)) fa = *(const i32x8 *)(Qs[w] + (l & 15) * LDQ + d0);
+      if (!(FA_X & 4)) fa = *(const i32x8 *)blk(LQ + w * 64 + (d0 / 16) * 8 + (l & 15) / 2, l & 1);
       for (u32 j = 0; j < 2; j++) {
         i32x8 fb = xb;
-        if (!(FA_X & 4)) fb = *(const i32x8 *)(Ks + (j * 16 + (l & 15)) * LDK + d0);
+        if (!(FA_X & 4)) fb = *(const i32x8 *)blk(LK + (d0 / 16) * 16 + j * 8 + (l & 15) / 2, l & 1);
         if (FA_X & 1) sc[j] = xr(fa, fb, sc[j]); else sc[j] = wmma_f16(fa, fb, sc[j]);
       }
     }
@@ -1377,27 +1391,47 @@ template <int DG> HD_DEV void fa_body(fab_args a) {
         tv[j][0] = lo.x; tv[j][1] = lo.y; tv[j][2] = lo.z; tv[j][3] = lo.w; tv[j][4] = hi.x; tv[j][5] = hi.y; tv[j][6] = hi.z; tv[j][7] = hi.w;
       }
     }
+    // scores. FA_FM: a block that every query of the tile sees entirely (causal, window, valid rows) needs no masks:
+    // all the blocks of a tile but the last one or two (and the first ones of a sliding window)
+    f32 s2[2][DG ? 8 : 1];
+    if constexpr (DG) {
+      if (FM && q0 + BQ <= a.T && k0 + BK - 1 <= pfirst && !(a.swa && plast - k0 >= INK_SWA)) {
+        for (u32 v = 0; v < 8; v++) for (u32 j = 0; j < 2; j++) s2[j][v] = sc[j][v] * scale + tv[j][v];
+      } else
+        for (u32 v = 0; v < 8; v++) {
+          const u32 r = 2 * v + (l >> 4), qi = q0 + r, pq = a.pos0 + qi;
+          for (u32 j = 0; j < 2; j++) {
+            const u32 kp = k0 + j * 16 + (l & 15);
+            const bool ok = qi < a.T && kp <= pq && !(a.swa && pq - kp >= INK_SWA);
+            s2[j][v] = ok ? sc[j][v] * scale + tv[j][v] : -3.0e38f;
+          }
+        }
+    }
     f32 al[8];
     for (u32 v = 0; v < 8; v++) {
-      const u32 r = 2 * v + (l >> 4), qi = q0 + r, pq = a.pos0 + qi;
-      const f32 *tb = a.table + ((u64)(qi < a.T ? qi : 0) * INK_NH + h) * (INK_EXT + 1);
-      f32 s2[2];
-      for (u32 j = 0; j < 2; j++) {
-        const u32 kp = k0 + j * 16 + (l & 15);
-        const bool ok = qi < a.T && kp <= pq && !(a.swa && pq - kp >= INK_SWA);
-        const u32 dist = pq - kp;
-        f32 tval; if constexpr (DG) tval = tv[j][v]; else tval = tb[dist < INK_EXT ? dist : INK_EXT];
-        s2[j] = ok ? sc[j][v] * scale + tval : -3.0e38f;
+      f32 s0, s1;
+      if constexpr (DG) { s0 = s2[0][v]; s1 = s2[1][v]; }
+      else {   // gather form: the scores of a row pair just before its softmax (no registers for 16 scores at once)
+        const u32 r = 2 * v + (l >> 4), qi = q0 + r, pq = a.pos0 + qi;
+        const f32 *tb = a.table + ((u64)(qi < a.T ? qi : 0) * INK_NH + h) * (INK_EXT + 1);
+        f32 sg[2];
+        for (u32 j = 0; j < 2; j++) {
+          const u32 kp = k0 + j * 16 + (l & 15);
+          const bool ok = qi < a.T && kp <= pq && !(a.swa && pq - kp >= INK_SWA);
+          const u32 dist = pq - kp;
+          sg[j] = ok ? sc[j][v] * scale + tb[dist < INK_EXT ? dist : INK_EXT] : -3.0e38f;
+        }
+        s0 = sg[0]; s1 = sg[1];
       }
       f32 p0, p1;
-      if (FA_X & 256) { al[v] = 0.5f; p0 = s2[0] > -1.0e30f ? 0.01f : 0.0f; p1 = s2[1] > -1.0e30f ? 0.01f : 0.0f; ls[v] += p0; m[v] += p1; }
+      if (FA_X & 256) { al[v] = 0.5f; p0 = s0 > -1.0e30f ? 0.01f : 0.0f; p1 = s1 > -1.0e30f ? 0.01f : 0.0f; ls[v] += p0; m[v] += p1; }
       else {
-        f32 mx = __builtin_fmaxf(s2[0], s2[1]);
+        f32 mx = __builtin_fmaxf(s0, s1);
         mx = __builtin_fmaxf(mx, shfl_xor(mx, 1)); mx = __builtin_fmaxf(mx, shfl_xor(mx, 2));
         mx = __builtin_fmaxf(mx, shfl_xor(mx, 4)); mx = __builtin_fmaxf(mx, shfl_xor(mx, 8));
         const f32 mn = __builtin_fmaxf(m[v], mx);
         al[v] = exp_(m[v] - mn);
-        p0 = exp_(s2[0] - mn); p1 = exp_(s2[1] - mn);
+        p0 = exp_(s0 - mn); p1 = exp_(s1 - mn);
         f32 rs = p0 + p1;
         rs += shfl_xor(rs, 1); rs += shfl_xor(rs, 2); rs += shfl_xor(rs, 4); rs += shfl_xor(rs, 8);
         ls[v] = ls[v] * al[v] + rs;
@@ -1405,8 +1439,8 @@ template <int DG> HD_DEV void fa_body(fab_args a) {
       }
       if ((FA_X & 512) && k0 != klo) { o[0][v] += p0; o[1][v] += p1; }
       else {
-        Ps[w][r * LDP + (l & 15)] = __builtin_bit_cast(u16, (f16)p0);
-        Ps[w][r * LDP + 16 + (l & 15)] = __builtin_bit_cast(u16, (f16)p1);
+        ((u16 *)blk(LP + w * 16 + v, l >> 4))[l & 15] = __builtin_bit_cast(u16, (f16)p0);   // row r = 2 v + (l >> 4): r / 2 = v, r & 1 = l >> 4
+        ((u16 *)blk(LP + w * 16 + 8 + v, l >> 4))[l & 15] = __builtin_bit_cast(u16, (f16)p1);
       }
     }
     for (u32 v = 0; v < 8; v++) for (u32 dt = 0; dt < 8; dt++) o[dt][v] *= al[v];
@@ -1416,10 +1450,10 @@ template <int DG> HD_DEV void fa_body(fab_args a) {
     xa = fin(sc[0]); xb = fin(sc[1]);
     for (u32 kc2 = 0; kc2 < 2; kc2++) {
       i32x8 pa = xa;
-      if (!(FA_X & 8)) pa = *(const i32x8 *)(Ps[w] + (l & 15) * LDP + kc2 * 16);
+      if (!(FA_X & 8)) pa = *(const i32x8 *)blk(LP + w * 16 + kc2 * 8 + (l & 15) / 2, l & 1);
       for (u32 dt = 0; dt < 8; dt++) {
         i32x8 fb = xb;
-        if (!(FA_X & 8)) fb = *(const i32x8 *)(VTs + (dt * 16 + (l & 15)) * LDV + kc2 * 16);
+        if (!(FA_X & 8)) fb = *(const i32x8 *)blk(LV + kc2 * 65 + dt * 8 + (l & 15) / 2, l & 1);
         if (FA_X & 2) o[dt] = xr(pa, fb, o[dt]); else o[dt] = wmma_f16(pa, fb, o[dt]);
       }
     }
@@ -1427,7 +1461,7 @@ template <int DG> HD_DEV void fa_body(fab_args a) {
   if (FA_X) {   // keep every LDS store of the variants alive
     sync();
     u32 z = t * 7; asm("" : "+v"(z));
-    o[0][0] += (f32)((Qs[w][z % (BQ * LDQ)] + Ks[z % (BK * LDK)] + VTs[z % (D * LDV)] + Ps[w][z % (BQ * LDP)]) & 3);
+    for (u32 i = 0; i < 4; i++) o[0][0] += (f32)(((const u16 *)lsb)[(z + i * 7919) % (LO + LH * 32) / 2] & 3);
   }
   for (u32 v = 0; v < 8; v++) {
     const u32 r = 2 * v + (l >> 4), qi = q0 + r;
@@ -1465,9 +1499,13 @@ HD_KERNEL HD_BLOCK(256) void k_tab_d(tabd_args a) {
   const i32 pq = (i32)(a.pos0 + q), wbase = (i32)(a.pos0 + q0) - 1055;
   f32 *dg = a.D + ((u64)bid() * INK_NH + h) * (FA_DW * 16);
   for (u32 x = t; x < FA_DW * 16; x += 256) {
-    const i32 e = pq - (wbase + (i32)(x / 16));
-    if (e < 0) continue;
+    const i32 kpos = wbase + (i32)(x / 16), e = pq - kpos;
+    if (e < 0 || kpos < 0) continue;   // a key after the query, or before position 0 (never read: half of the slots of the first 1055 positions)
     f32 v = nf(0.0f);
+#ifdef TAB_X   // timing only (./fax.sh with FAXD=-DTAB_X=n): 1 = the stores without the chains, 2 = the chains without the stores
+    if (TAB_X == 1) { dg[x] = nf((f32)e - sk); continue; }
+    if (TAB_X == 2) { const u32 ee = e < (i32)INK_EXT ? (u32)e : 0u; v = nf(a.relbias[ee * INK_NREL] * r[0]); for (u32 i = 1; i < INK_NREL; i++) v = nf(__builtin_fmaf(a.relbias[ee * INK_NREL + i], r[i], v)); if (x == t) dg[x] = v; continue; }
+#endif
     if (e < (i32)INK_EXT) {
       const f32 *b = a.relbias + (u32)e * INK_NREL;
       v = nf(b[0] * r[0]);
