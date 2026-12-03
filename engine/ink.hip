@@ -331,7 +331,55 @@ HD_KERNEL HD_BLOCK(128) void k_prep(prep_args a) {
 // ---------------------------------------------------------------- attention (decode): grid 24 heads, 256 threads
 struct attn_args { const f32 *q, *table; const f16 *kc, *vc; f32 *out; u32 pos, swa; };
 HD_KERNEL HD_BLOCK(256) void k_attn(attn_args a) {
-  HD_SHARED f32 s[INK_MAXCTX];
+  HD_SHARED f32 s[INK_ATTN_LDS];
+  HD_SHARED f32 qs[INK_HD];
+  HD_SHARED f32 red[8];
+  HD_SHARED f32 part[2][INK_HD];
+  const u32 h = bid(), t = tid(), g = h / (INK_NH / INK_NKV);
+  const u32 lo = a.swa && a.pos >= INK_SWA ? a.pos - (INK_SWA - 1) : 0, n = a.pos + 1 - lo;
+  if (t < INK_HD) qs[t] = a.q[h * INK_HD + t];
+  sync();
+  const f32 scale = 0.08838834764831845f;
+  f32 mx = -3.0e38f;
+  for (u32 j = t; j < n; j += 256) {
+    const u32 kp = lo + j;
+    const f16 *k = a.kc + (u64)kp * INK_KVD + g * INK_HD;
+    f32 d = 0;
+    for (u32 i = 0; i < INK_HD; i++) d += qs[i] * (f32)k[i];
+    const u32 dist = a.pos - kp;
+    const f32 v = d * scale + a.table[h * (INK_EXT + 1) + (dist < INK_EXT ? dist : INK_EXT)];
+    s[j] = v;
+    mx = __builtin_fmaxf(mx, v);
+  }
+  mx = wave_max(mx);
+  sync();
+  if (lane() == 0) red[t / 32] = mx;
+  sync();
+  mx = red[0];
+  for (u32 i = 1; i < 8; i++) mx = __builtin_fmaxf(mx, red[i]);
+  mx = __builtin_fmaxf(mx, 0.0f);   // zero sink logit
+  f32 sum = 0;
+  for (u32 j = t; j < n; j += 256) { const f32 e = exp_(s[j] - mx); s[j] = e; sum += e; }
+  sum = block_sum256(sum, red) + exp_(0.0f - mx);
+  // output: 2 halves of keys x 128 dims
+  const u32 d = t % INK_HD, hf = t / INK_HD;
+  // same serial fma chain as before, but 16 loads issued together: one 2-byte load per step made it latency-bound
+  f32 o = 0;
+  u32 j = hf;
+  for (; j + 30 < n; j += 32) {
+    f32 sv[16]; f16 vv[16];
+    for (u32 i = 0; i < 16; i++) { sv[i] = s[j + 2 * i]; vv[i] = a.vc[(u64)(lo + j + 2 * i) * INK_KVD + g * INK_HD + d]; }
+    for (u32 i = 0; i < 16; i++) o = __builtin_fmaf(sv[i], (f32)vv[i], o);
+  }
+  for (; j < n; j += 2) o = __builtin_fmaf(s[j], (f32)a.vc[(u64)(lo + j) * INK_KVD + g * INK_HD + d], o);
+  part[hf][d] = o;
+  sync();
+  if (t < INK_HD) a.out[h * INK_HD + t] = (part[0][t] + part[1][t]) / sum;
+}
+// same kernel with the scores in a global buffer [head][MAXCTX] instead of the LDS: contexts above INK_ATTN_LDS keys
+struct attng_args { const f32 *q, *table; const f16 *kc, *vc; f32 *out; u32 pos, swa; f32 *sbuf; };
+HD_KERNEL HD_BLOCK(256) void k_attn_g(attng_args a) {
+  f32 *s = a.sbuf + (u64)bid() * INK_MAXCTX;
   HD_SHARED f32 qs[INK_HD];
   HD_SHARED f32 red[8];
   HD_SHARED f32 part[2][INK_HD];
@@ -744,7 +792,7 @@ HD_KERNEL HD_BLOCK(128) void k_prep_b(prepb_args a) {
 // attention: grid (24, T); same math as k_attn per query
 struct attnb_args { const f32 *q, *table; const f16 *kc, *vc; f32 *out; u32 pos0, swa; };
 HD_KERNEL HD_BLOCK(256) void k_attn_b(attnb_args a) {
-  HD_SHARED f32 s[INK_MAXCTX];
+  HD_SHARED f32 s[INK_ATTN_LDS];
   HD_SHARED f32 qs[INK_HD];
   HD_SHARED f32 red[8];
   HD_SHARED f32 part[2][INK_HD];
@@ -940,7 +988,8 @@ struct moemm_args { const void *W; const f32 *escale; const u32 *off, *lst, *tl,
 // per expert). Per-element arithmetic is the same in every shape.
 // 8 waves = WM x WN; a wave owns MI x 2 fragments of 16 x 16.
 // NT = threads per workgroup. Measured dead ends: 128-row and 256-row tiles (no gain: the kernel is bound by its
-// LDS-staged WMMA structure, ~23 TFLOP/s, not by the weight reads or the NVFP4 decode), direct global fragments (3x slower).
+// LDS-staged WMMA structure, ~23 TFLOP/s, not by the weight reads or the NVFP4 decode), direct global fragments (3x slower),
+// 64 x 64 per wave in the dense GEMM (+5 % on the kernel at T = 2048, slower at T = 512).
 template <int NV, int BM, int BN, int NT>
 HD_DEV void moe_mm(const moemm_args &a) {
   constexpr u32 BK = 64, LD = BK + 8, WN = BN / 32, WM = (NT / 32) / WN, MI = BM / (16 * WM), MP = MI < 2 ? MI : 2;

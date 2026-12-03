@@ -26,12 +26,17 @@ int main(int argc, char **argv) {
   llama_model *model = llama_model_load_from_file(argv[1], mp);
   const llama_vocab *vocab = llama_model_get_vocab(model);
   llama_context_params cp = llama_context_default_params();
-  cp.n_ctx = 4096; cp.n_batch = 4096; cp.n_ubatch = 512;
+  cp.n_ctx = getenv("REF_CTX") ? atoi(getenv("REF_CTX")) : 4096; cp.n_batch = cp.n_ctx; cp.n_ubatch = 512;
   llama_context *ctx = llama_init_from_model(model, cp);
 
-  std::vector<llama_token> toks(4096);
-  int n = llama_tokenize(vocab, argv[3], (int)strlen(argv[3]), toks.data(), (int)toks.size(), false, true);
-  toks.resize(n);
+  std::vector<llama_token> toks(cp.n_ctx);
+  if (getenv("REF_TOKENS")) {   // argv[3..] are token ids
+    toks.clear();
+    for (int i = 3; i < argc; i++) toks.push_back(atoi(argv[i]));
+  } else {
+    int n = llama_tokenize(vocab, argv[3], (int)strlen(argv[3]), toks.data(), (int)toks.size(), false, true);
+    toks.resize(n);
+  }
   printf("prompt:");
   for (auto t : toks) printf(" %d", t);
   printf("\n");

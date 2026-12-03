@@ -33,7 +33,8 @@
 #define INK_SITU_B   4.0f
 #define INK_SITU_LB  25.0f
 #define INK_EWS      8.0f       // expert weights scale
-#define INK_MAXCTX   8192u
+#define INK_MAXCTX   32768u
+#define INK_ATTN_LDS 8192u      // keys whose scores fit in the LDS of the decode attention; above, a global score buffer
 
 // conv state channel offsets (per slot): K | V | attn out | ffn out, 3 past inputs each
 #define INK_CS_K     0u
